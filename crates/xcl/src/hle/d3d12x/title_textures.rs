@@ -1557,6 +1557,22 @@ pub(super) unsafe fn read_memory(at: usize, len: usize) -> (Vec<u8>, bool) {
     (out, all)
 }
 
+/// Local fix: the title texture whose console memory covers all of `[va, va + len)` – its PC
+/// resource, the title's address of it and its console layout – for a copy out of it that has
+/// to see what the GPU drew there (render targets and UAVs are not marked `gpu_written`).
+pub(super) fn covering(va: usize, len: usize) -> Option<(ID3D12Resource, usize, Arc<xg::Texture>)> {
+    let end = va.checked_add(len)?;
+    let t = TEXTURES.lock().unwrap();
+    for (&res, e) in t.by_res.iter() {
+        if e.va <= va && end <= e.va.saturating_add(e.tex.size() as usize) {
+            let p = res as *mut c_void;
+            let r = unsafe { ID3D12Resource::from_raw_borrowed(&p) }?.clone();
+            return Some((r, e.va, Arc::clone(&e.tex)));
+        }
+    }
+    None
+}
+
 /// Whether a title texture the GPU wrote lies over `[va, va + len)`: the memory there is stale.
 pub(super) fn gpu_written_over(va: usize, len: usize) -> bool {
     TEXTURES.lock().unwrap().by_res.values().any(|e| e.gpu_written && e.va < va + len && va < e.va + e.tex.size() as usize)

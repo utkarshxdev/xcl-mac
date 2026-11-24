@@ -206,6 +206,65 @@ pub fn install_crash_handler() {
                 let _ = std::thread::Builder::new().name("xcl-probe".into()).spawn(move || arm_probes(&offsets));
             }
         }
+        // local diagnostic `XCL_WATCHDOG_PROBE=<file>` (GTA VI 1.0.2.1 only): every 2 s, the
+        // state of the title's stall watchdog – its active-scope counter, flags, callback, the
+        // QPC scale it uses, and the age of every open scope in its 64-group table, measured
+        // with the same QueryPerformanceCounter – appended to <file> (not the log).
+        if let Ok(path) = std::env::var("XCL_WATCHDOG_PROBE") {
+            let _ = std::thread::Builder::new().name("xcl-watchdog-probe".into()).spawn(move || {
+                use std::io::Write;
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn QueryPerformanceCounter(c: *mut i64) -> i32;
+                }
+                let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+                let m = loop {
+                    match modules::main_module() {
+                        Some(m) => break m,
+                        None => std::thread::sleep(std::time::Duration::from_millis(200)),
+                    }
+                };
+                let at = |va: usize| m.base + (va - 0x1_4000_0000);
+                let _ = writeln!(out, "=== watchdog probe: title at {:#x} ===", m.base);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let mut now = 0i64;
+                    QueryPerformanceCounter(&mut now);
+                    let scale = (at(0x1_49e4_f5c0) as *const f32).read_volatile();
+                    let active = (at(0x1_471b_6334) as *const i32).read_volatile();
+                    let (f30, f31, f40) = (
+                        (at(0x1_471b_6330) as *const u8).read_volatile(),
+                        (at(0x1_471b_6331) as *const u8).read_volatile(),
+                        (at(0x1_471b_6340) as *const u8).read_volatile(),
+                    );
+                    let last = (at(0x1_471b_6338) as *const i64).read_volatile();
+                    let cb = (at(0x1_471b_6348) as *const usize).read_volatile();
+                    let mut ages = Vec::new();
+                    for g in 0..64usize {
+                        let count = (at(0x1_4684_4a20 + 72 * g + 4) as *const u32).read_volatile();
+                        if count == 0 {
+                            continue;
+                        }
+                        let mut e = Vec::new();
+                        for i in 0..(count as usize).min(8) {
+                            let ts = (at(0x1_4684_4a28 + 72 * g + 8 * i) as *const i64).read_volatile();
+                            e.push(if ts == 0 { "0".to_string() } else { format!("{:.1}s", (now - ts) as f32 * scale) });
+                        }
+                        ages.push(format!("g{g} n={count}{} [{}]", if count > 8 { " OVERFLOW" } else { "" }, e.join(" ")));
+                    }
+                    let _ = writeln!(out, "t={:.1} {}", crate::log::uptime(), crate::hle::d3d12x::cpu_writes_probe());
+                    let _ = writeln!(
+                        out,
+                        "t={:.1} qpc={now} scale={scale:e} active={active} flags={f30}/{f31}/{f40} last_age={:.1}s cb={} | {}",
+                        crate::log::uptime(),
+                        if last == 0 { -1.0 } else { (now - last) as f32 * scale },
+                        if cb == 0 { "none".to_string() } else { modules::image_base_for_addr(cb).map_or(format!("{cb:#x}"), |b| format!("title+{:#x}", cb - b)) },
+                        ages.join("; ")
+                    );
+                    let _ = out.flush();
+                }
+            });
+        }
         // `XCL_DUMP_THREADS_ON=<file>`: the same each time that file is written (its time
         // changes) – for a stall whose time is not known beforehand; what is in the file is
         // logged with the dump
@@ -213,11 +272,16 @@ pub fn install_crash_handler() {
             let _ = std::thread::Builder::new().name("xcl-thread-dump".into()).spawn(move || {
                 let modified = |p: &str| std::fs::metadata(p).and_then(|m| m.modified()).ok();
                 let mut seen = modified(&path);
+                // local diagnostic: opened now, while nothing is stuck
+                let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(format!("{path}.raw.txt")).ok();
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(500));
                     let now = modified(&path);
                     if now.is_some() && now != seen {
                         seen = now;
+                        if let Some(f) = raw.as_mut() {
+                            dump_threads_raw(f);
+                        }
                         crate::xlog_info!("thread stacks {:.1} s into the run (XCL_DUMP_THREADS_ON: {}):", crate::log::uptime(), std::fs::read_to_string(&path).unwrap_or_default().trim());
                         dump_threads();
                         crate::log::flush();
@@ -1237,6 +1301,114 @@ unsafe fn unwind(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTE
 
 /// `XCL_THREAD_DUMP_AT`: every other thread of the process stopped for a moment – where it is
 /// (RIP) and the calls on its stack that lead there, in the log.
+/// Local diagnostic (stall hunting): every thread's RIP and the module return addresses found
+/// by scanning 16 KiB of its stack, logged one line per thread. Unlike `dump_threads` it takes
+/// no lock a stuck thread may hold: no unwinder (RtlLookupFunctionEntry), no loader
+/// (GetModuleHandleEx) – module ranges come from XCL's mapped modules and the PEB loader list,
+/// read without the loader lock before any thread is suspended.
+pub fn dump_threads_raw(out: &mut std::fs::File) {
+    use std::io::Write;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationThread(h: *mut c_void, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    }
+    unsafe {
+        let t0 = crate::log::uptime();
+        // module ranges, all lock-free: XCL's title modules (atomic range table) and the PEB list
+        let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+        let peb: usize;
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly, preserves_flags));
+        let ldr = *((peb + 0x18) as *const usize);
+        if ldr != 0 {
+            let head = ldr + 0x10;
+            let mut e = *(head as *const usize);
+            let mut guard = 0;
+            while e != 0 && e != head && guard < 1024 {
+                guard += 1;
+                let base = *((e + 0x30) as *const usize);
+                let size = *((e + 0x40) as *const u32) as usize;
+                let len = (*((e + 0x58) as *const u16) / 2) as usize;
+                let buf = *((e + 0x60) as *const usize) as *const u16;
+                let name = if !buf.is_null() && len > 0 && len < 260 { String::from_utf16_lossy(std::slice::from_raw_parts(buf, len)).to_ascii_lowercase() } else { format!("{base:#x}") };
+                if base != 0 && size != 0 {
+                    ranges.push((base, size, name));
+                }
+                e = *(e as *const usize);
+            }
+        }
+        let classify = |a: usize| -> Option<String> {
+            if let Some(b) = modules::image_base_for_addr(a) {
+                return Some(format!("title@{b:#x}+{:#x}", a - b));
+            }
+            ranges.iter().find(|r| a >= r.0 && a < r.0 + r.1).map(|r| format!("{}+{:#x}", r.2, a - r.0))
+        };
+        let _ = writeln!(out, "=== raw thread dump at {t0:.1} s ({} PEB modules) ===", ranges.len());
+        let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            let _ = writeln!(out, "no snapshot");
+            return;
+        }
+        let mut te: THREADENTRY32 = std::mem::zeroed();
+        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut ok = Thread32First(snap, &mut te) != 0;
+        let mut stack = vec![0usize; 4096];
+        while ok {
+            if te.th32OwnerProcessID == pid && te.th32ThreadID != me {
+                let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, te.th32ThreadID);
+                if !h.is_null() {
+                    #[repr(align(16))]
+                    struct Aligned(CONTEXT);
+                    let mut c: Aligned = std::mem::zeroed();
+                    c.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+                    let susp = SuspendThread(h);
+                    let got = susp != u32::MAX && {
+                        let ok = GetThreadContext(h, &mut c.0) != 0;
+                        ResumeThread(h);
+                        ok
+                    };
+                    // ThreadBasicInformation: TebBaseAddress at +8; NT_TIB StackBase at TEB+8
+                    let mut tbi = [0usize; 6];
+                    let teb = if NtQueryInformationThread(h, 0, tbi.as_mut_ptr() as *mut c_void, 48, std::ptr::null_mut()) >= 0 { tbi[1] } else { 0 };
+                    let stack_base = if teb != 0 { *((teb + 8) as *const usize) } else { 0 };
+                    if got {
+                        let rsp = c.0.Rsp as usize;
+                        let n = if stack_base > rsp { ((stack_base - rsp) / 8).min(stack.len()) } else { 0 };
+                        if n > 0 {
+                            std::ptr::copy_nonoverlapping(rsp as *const usize, stack.as_mut_ptr(), n);
+                        }
+                        let rip = classify(c.0.Rip as usize).unwrap_or_else(|| format!("{:#x}", c.0.Rip));
+                        let mut hits: Vec<String> = Vec::new();
+                        for &v in &stack[..n] {
+                            if let Some(d) = classify(v) {
+                                if hits.last() != Some(&d) {
+                                    hits.push(d);
+                                }
+                                if hits.len() == 28 {
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = writeln!(out, "thread {} (suspend count {}) rip {} rsp {:#x} [{} qwords] | {}", te.th32ThreadID, susp, rip, rsp, n, hits.join(" < "));
+                    } else {
+                        let _ = writeln!(out, "thread {}: no context (suspend returned {:#x})", te.th32ThreadID, susp);
+                    }
+                    let _ = out.flush();
+                    CloseHandle(h);
+                }
+            }
+            ok = Thread32Next(snap, &mut te) != 0;
+        }
+        CloseHandle(snap);
+        let _ = writeln!(out, "=== done ===");
+        let _ = out.flush();
+    }
+}
+
 pub fn dump_threads() {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64};

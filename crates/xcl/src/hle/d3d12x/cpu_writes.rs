@@ -33,6 +33,25 @@ pub(super) enum Write {
     /// the GPU would see them (`title_textures::read_memory`: a GPU view's pages where the CPU
     /// has them), to `dst` in the title's own memory
     Copy { dst: usize, src: usize, len: usize },
+    /// Local fix: `len` bytes the GPU copied into a persistently mapped READBACK buffer (`src`:
+    /// its mapped address), written to `dst` in the title's own memory once the queue is past
+    /// the copy – CopyMemoryToMemoryX whose source is a PC resource standing for title memory.
+    ReadbackCopy { dst: usize, src: usize, len: usize, _buf: ID3D12Resource },
+    /// Local fix: a title texture's subresources the GPU copied into a mapped READBACK buffer
+    /// (`mapped`, one D3D12 footprint each, mip-major within an array slice), laid out again as
+    /// the console has the texture in memory (`tex`), of which `len` bytes from `skip` go to `dst`.
+    TextureReadback {
+        dst: usize,
+        len: usize,
+        skip: usize,
+        mapped: usize,
+        footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+        mips: u32,
+        array: u32,
+        side: u32,
+        tex: std::sync::Arc<crate::hle::xg::Texture>,
+        _buf: ID3D12Resource,
+    },
 }
 
 /// copies done so far, and those whose source had no memory for some of its bytes (zeros)
@@ -43,10 +62,50 @@ pub fn copies() -> (u64, u64) {
     (COPIES[0].load(Ordering::Relaxed), COPIES[1].load(Ordering::Relaxed))
 }
 
+/// local diagnostic: where the worker is (0 waiting for a job, 1 waiting for the fence,
+/// 2 immediate/readback writes, 3 copy: writable(), 4 copy: read_memory(), 5 copy: memcpy),
+/// since when (ms of the log clock), and job counters – read by `probe_line`.
+static PHASE: AtomicU32 = AtomicU32::new(0);
+static PHASE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static JOBS_IN: AtomicU64 = AtomicU64::new(0);
+static JOBS_DONE: AtomicU64 = AtomicU64::new(0);
+static LAST_WANTED: AtomicU64 = AtomicU64::new(0);
+static LAST_SEEN: AtomicU64 = AtomicU64::new(0);
+static LAST_COPY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn phase(p: u32) {
+    PHASE.store(p, Ordering::Relaxed);
+    PHASE_SINCE_MS.store((crate::log::uptime() * 1000.0) as u64, Ordering::Relaxed);
+}
+
+/// One line for the local probe: the worker's phase and how long it has been in it.
+pub(super) fn probe_line() -> String {
+    let now = (crate::log::uptime() * 1000.0) as u64;
+    let since = PHASE_SINCE_MS.load(Ordering::Relaxed);
+    let names = ["idle", "fence-wait", "writes", "copy:writable", "copy:read_memory", "copy:memcpy"];
+    let p = PHASE.load(Ordering::Relaxed) as usize;
+    format!(
+        "cpu_writes: {} for {:.1}s | jobs in {} done {} | fence wanted {} seen {} | copies {} | last copy {:#x}<-{:#x} ({:#x} B)",
+        names.get(p).copied().unwrap_or("?"),
+        now.saturating_sub(since) as f64 / 1000.0,
+        JOBS_IN.load(Ordering::Relaxed),
+        JOBS_DONE.load(Ordering::Relaxed),
+        LAST_WANTED.load(Ordering::Relaxed),
+        LAST_SEEN.load(Ordering::Relaxed),
+        COPIES[0].load(Ordering::Relaxed),
+        LAST_COPY[0].load(Ordering::Relaxed),
+        LAST_COPY[1].load(Ordering::Relaxed),
+        LAST_COPY[2].load(Ordering::Relaxed),
+    )
+}
+
 struct Job {
     fence: ID3D12Fence,
     value: u64,
     writes: Vec<Write>,
+    /// signalled to `value` by the worker once the writes are done (jobs with a CPU copy, see
+    /// `copy_ordered`)
+    done: Option<ID3D12Fence>,
 }
 
 // SAFETY: the fence is a free-threaded COM object; the writes are plain data
@@ -56,6 +115,19 @@ unsafe impl Send for Job {}
 struct QueueFence {
     fence: ID3D12Fence,
     value: u64,
+    /// what the queue waits on after a submission with a CPU copy (made on first use)
+    done: Option<ID3D12Fence>,
+}
+
+/// Local fix (`XCL_CPU_COPY_ORDERED`, on unless "0"): a submission whose lists carry a
+/// CopyMemoryToMemoryX done by the CPU makes its queue wait – on the GPU timeline, right after
+/// XCL's own signal – until the worker has done the copy. Without it the title saw its own
+/// fence complete (the queue's later Signal) before the worker had written the destination, read
+/// it too early and waited for ever: GTA VI 1.0.2.1 stopped submitting at its first loading
+/// screen, right after "copied by the CPU once the GPU is there".
+fn copy_ordered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_CPU_COPY_ORDERED").map_or(true, |v| v.trim() != "0"))
 }
 
 unsafe impl Send for QueueFence {}
@@ -73,6 +145,8 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
         let spawned = std::thread::Builder::new().name("xcl-cpu-writes".into()).spawn(move || unsafe {
             let event = th::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             for job in rx {
+                phase(1);
+                LAST_WANTED.store(job.value, Ordering::Relaxed);
                 if job.fence.GetCompletedValue() < job.value && job.fence.SetEventOnCompletion(job.value, HANDLE(event as *mut c_void)).is_ok() {
                     th::WaitForSingleObject(event, WAIT_MS);
                     if job.fence.GetCompletedValue() < job.value {
@@ -83,6 +157,8 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
                         }
                     }
                 }
+                LAST_SEEN.store(job.fence.GetCompletedValue(), Ordering::Relaxed);
+                phase(2);
                 for w in &job.writes {
                     match w {
                         Write::Immediate(va, words) => write_now(*va, words),
@@ -91,8 +167,28 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
                             write_u64_now(*va, value);
                         }
                         Write::Copy { dst, src, len } => copy_now(*dst, *src, *len),
+                        Write::TextureReadback { dst, len, skip, mapped, footprints, mips, array, side, tex, .. } => {
+                            texture_readback(*dst, *len, *skip, *mapped, footprints, *mips, *array, *side, tex);
+                        }
+                        Write::ReadbackCopy { dst, src, len, .. } => {
+                            if writable(*dst, *len) {
+                                std::ptr::copy_nonoverlapping(*src as *const u8, *dst as *mut u8, *len);
+                                let n = COPIES[0].fetch_add(1, Ordering::Relaxed);
+                                if n < 4 {
+                                    let data = std::slice::from_raw_parts(*src as *const u8, *len);
+                                    let nonzero = data.iter().filter(|&&b| b != 0).count();
+                                    let head: String = data.iter().take(32).map(|b| format!("{b:02x}")).collect();
+                                    crate::xlog_info!("D3D12.X: GPU copy read back into {:#x} ({:#x} B, {nonzero} non-zero bytes): {head}", *dst, *len);
+                                }
+                            }
+                        }
                     }
                 }
+                if let Some(done) = &job.done {
+                    let _ = done.Signal(job.value);
+                }
+                JOBS_DONE.fetch_add(1, Ordering::Relaxed);
+                phase(0);
             }
         });
         if let Err(e) = spawned {
@@ -102,14 +198,26 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
     })
 }
 
+/// local diagnostic: bottom-of-pipe writes dropped because their memory was not committed and
+/// writable (the title then never sees its marker), logged for the first few
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+fn note_dropped(kind: &str, va: usize, state: u32, protect: u32) {
+    let k = DROPPED.fetch_add(1, Ordering::Relaxed);
+    if k < 16 || k.is_power_of_two() {
+        crate::xlog_warn!("D3D12.X: [diag] bottom-of-pipe {kind} to {va:#x} dropped (#{k}): state {state:#x} protect {protect:#x}");
+    }
+}
+
 /// The dwords at `va`, if the memory is still there and writable.
 unsafe fn write_now(va: usize, words: &[u32]) {
     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
     let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
     if VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.State != MEM_COMMIT {
+        note_dropped("dwords", va, m.State, m.Protect);
         return;
     }
     if m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 || (m.BaseAddress as usize + m.RegionSize) < va + 4 * words.len() {
+        note_dropped("dwords", va, m.State, m.Protect);
         return;
     }
     for (i, &w) in words.iter().enumerate() {
@@ -123,21 +231,87 @@ unsafe fn write_u64_now(va: usize, value: u64) {
     let Some(end) = va.checked_add(8) else { return };
     let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
     if VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.State != MEM_COMMIT {
+        note_dropped("u64", va, m.State, m.Protect);
         return;
     }
     if m.Protect & PAGE_GUARD != 0 || m.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0 || (m.BaseAddress as usize).saturating_add(m.RegionSize) < end {
+        note_dropped("u64", va, m.State, m.Protect);
         return;
     }
     (*(va as *const AtomicU64)).store(value, Ordering::Release);
 }
 
-/// `len` bytes from `src` as the GPU would see them to `dst`, if `dst` is still writable.
-unsafe fn copy_now(dst: usize, src: usize, len: usize) {
+/// The texture the GPU copied out (`TextureReadback`) in the console's layout, then `len` bytes of
+/// it from `skip` to `dst`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn texture_readback(dst: usize, len: usize, skip: usize, mapped: usize, footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], mips: u32, array: u32, side: u32, tex: &crate::hle::xg::Texture) {
     if !writable(dst, len) {
         return;
     }
+    let size = tex.size() as usize;
+    let Some(end) = skip.checked_add(len) else { return };
+    if end > size {
+        return;
+    }
+    let mut img = vec![0u8; size];
+    let side = side.max(1) as usize;
+    for slice in 0..array as usize {
+        for mip in 0..mips as usize {
+            let Some(fp) = footprints.get(mip + slice * mips as usize) else { continue };
+            let w = (fp.Footprint.Width as usize).div_ceil(side);
+            let h = (fp.Footprint.Height as usize).div_ceil(side);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let pitch = fp.Footprint.RowPitch as usize;
+            // bytes per element: what a footprint row holds per element (rows are padded to 256)
+            let e = pitch / w;
+            let e = [16usize, 8, 4, 2, 1].into_iter().find(|&b| b <= e && w * b <= pitch).unwrap_or(1);
+            let base = mapped + fp.Offset as usize;
+            for y in 0..h {
+                let row = (base + y * pitch) as *const u8;
+                for x in 0..w {
+                    let o = tex.element_offset(mip, x, y, slice) as usize;
+                    if o + e <= size {
+                        std::ptr::copy_nonoverlapping(row.add(x * e), img.as_mut_ptr().add(o), e);
+                    }
+                }
+            }
+        }
+    }
+    std::ptr::copy_nonoverlapping(img.as_ptr().add(skip), dst as *mut u8, len);
+    let n = COPIES[0].fetch_add(1, Ordering::Relaxed);
+    if n < 4 {
+        let nonzero = img[skip..end].iter().filter(|&&b| b != 0).count();
+        let head: String = img[skip..end].iter().take(32).map(|b| format!("{b:02x}")).collect();
+        crate::xlog_info!("D3D12.X: texture read back into {dst:#x} ({len:#x} B from +{skip:#x} of {size:#x}; {nonzero} non-zero bytes): {head}");
+    }
+}
+
+/// `len` bytes from `src` as the GPU would see them to `dst`, if `dst` is still writable.
+unsafe fn copy_now(dst: usize, src: usize, len: usize) {
+    LAST_COPY[0].store(dst as u64, Ordering::Relaxed);
+    LAST_COPY[1].store(src as u64, Ordering::Relaxed);
+    LAST_COPY[2].store(len as u64, Ordering::Relaxed);
+    phase(3);
+    if !writable(dst, len) {
+        phase(2);
+        return;
+    }
+    phase(4);
     let (data, all) = super::title_textures::read_memory(src, len);
+    phase(5);
+    {
+        static SHOWN: AtomicU64 = AtomicU64::new(0);
+        if SHOWN.fetch_add(1, Ordering::Relaxed) < 8 {
+            let nonzero = data.iter().filter(|&&b| b != 0).count();
+            let head: String = data.iter().take(64).map(|b| format!("{b:02x}")).collect();
+            let before: String = std::slice::from_raw_parts(dst as *const u8, len.min(32)).iter().map(|b| format!("{b:02x}")).collect();
+            crate::xlog_info!("D3D12.X: [diag] CPU copy {src:#x} → {dst:#x} ({len:#x} B): all source present {all}, {nonzero} non-zero bytes; dst before {before}; data {head}");
+        }
+    }
     std::ptr::copy_nonoverlapping(data.as_ptr(), dst as *mut u8, len);
+    phase(2);
     let n = COPIES[0].fetch_add(1, Ordering::Relaxed);
     if !all && COPIES[1].fetch_add(1, Ordering::Relaxed) < 4 {
         crate::xlog_warn!("D3D12.X: CopyMemoryToMemoryX {src:#x} → {dst:#x} ({len:#x} bytes), copy #{n} by the CPU: part of the source has no memory (zeros there)");
@@ -162,6 +336,7 @@ pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
         return;
     }
     let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return };
+    let ordered = copy_ordered() && writes.iter().any(|w| matches!(w, Write::Copy { .. } | Write::ReadbackCopy { .. } | Write::TextureReadback { .. }));
     let job = {
         let mut g = FENCES.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);
@@ -174,17 +349,37 @@ pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
                 }
                 let Some(dev) = dev else { return };
                 let Ok(fence) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return };
-                v.insert(QueueFence { fence, value: 0 })
+                v.insert(QueueFence { fence, value: 0, done: None })
             }
         };
+        if ordered && entry.done.is_none() {
+            let mut dev: Option<ID3D12Device> = None;
+            if q.GetDevice(&mut dev).is_ok() {
+                if let Some(dev) = dev {
+                    entry.done = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok();
+                }
+            }
+        }
         entry.value += 1;
         if q.Signal(&entry.fence, entry.value).is_err() {
             return;
         }
-        Job { fence: entry.fence.clone(), value: entry.value, writes }
+        let done = if ordered { entry.done.clone() } else { None };
+        if let Some(d) = &done {
+            // the queue goes on (and the title's own later signals complete) only once the
+            // worker has done this submission's copy
+            if q.Wait(d, entry.value).is_err() {
+                crate::xlog_warn!("D3D12.X: CPU copy: the queue cannot wait for it (Wait failed) – it may be seen late");
+            } else {
+                static FIRST_ORDERED: std::sync::Once = std::sync::Once::new();
+                FIRST_ORDERED.call_once(|| crate::xlog_info!("D3D12.X: CPU copies are ordered on their queue: its later work waits until the copy has landed (XCL_CPU_COPY_ORDERED=0: not)"));
+            }
+        }
+        Job { fence: entry.fence.clone(), value: entry.value, writes, done }
     };
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| crate::xlog_info!("D3D12.X: bottom-of-pipe writes outside unified memory are done by the CPU after the GPU ({} in the first submission)", job.writes.len()));
+    JOBS_IN.fetch_add(1, Ordering::Relaxed);
     let _ = worker().lock().unwrap().send(job);
 }
 
@@ -221,6 +416,47 @@ mod tests {
             }
             assert_eq!(*cell, [7, 9]);
             assert_eq!(*to, *from);
+        }
+    }
+
+    /// The title's own signal on the queue, made right after a submission with a CPU copy,
+    /// completes only once the copy has landed (`copy_ordered`) – what GTA VI 1.0.2.1 relies on
+    /// when it reads the destination as soon as its fence says the work is done.
+    #[test]
+    fn a_titles_later_signal_completes_after_the_copy() {
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+                    crate::gpu::recomp::runner::skip_test("no GPU");
+                    return;
+                };
+                let Ok(warp) = factory.EnumWarpAdapter::<IDXGIAdapter>() else {
+                    crate::gpu::recomp::runner::skip_test("no GPU");
+                    return;
+                };
+                if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                    crate::gpu::recomp::runner::skip_test("no GPU");
+                    return;
+                }
+            }
+            let dev = dev.unwrap();
+            let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let title_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            for round in 1..=32u64 {
+                // a 16 KiB header, as the title copies it, with a pattern that differs per round
+                let from: Vec<u8> = (0..0x4000u32).map(|i| (i as u64 * 31 + round * 7) as u8).collect();
+                let to = vec![0u8; 0x4000];
+                let (src, dst) = (from.as_ptr() as usize, to.as_ptr() as usize);
+                after(q.as_raw(), vec![Write::Copy { dst, src, len: from.len() }]);
+                q.Signal(&title_fence, round).unwrap();
+                let t = std::time::Instant::now();
+                while title_fence.GetCompletedValue() < round {
+                    assert!(t.elapsed().as_secs() < 15, "the title's signal never completed (round {round})");
+                    std::thread::yield_now();
+                }
+                assert!(to == from, "round {round}: the title's signal completed before the copy landed");
+            }
         }
     }
 

@@ -16,6 +16,10 @@ pub mod console_list;
 pub mod device_x;
 pub mod dxgi_device;
 mod cpu_writes;
+/// local diagnostic (see `cpu_writes::probe_line`)
+pub fn cpu_writes_probe() -> String {
+    cpu_writes::probe_line()
+}
 mod fence_x;
 pub mod frame;
 pub mod gpu_views;

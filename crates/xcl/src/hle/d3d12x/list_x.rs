@@ -1968,6 +1968,9 @@ pub(super) unsafe extern "system" fn copy_memory_x(this: *mut c_void, dst: u64, 
     }
     let (Some((d, doff)), Some((s, soff))) = (real::uma_window_buffer(dst as usize, size as usize), real::uma_window_buffer(src as usize, size as usize)) else {
         note_gpu_write("CopyMemoryToMemoryX", dst as usize, size);
+        if readback_copy(this, dst as usize, src as usize, size as usize) {
+            return;
+        }
         if crate::util::mac_host() && cpu_copy(this, dst as usize, src as usize, size as usize) {
             return;
         }
@@ -2024,6 +2027,162 @@ unsafe fn cpu_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -> boo
         );
     }
     true
+}
+
+/// Local fix (`XCL_GPU_READBACK_COPY`, on unless "0"): CopyMemoryToMemoryX into the title's own
+/// writable memory from a buffer the title placed at its own address that has a PC resource of
+/// its own (`real::title_buffer_at`). What the GPU wrote there (ResolveQueryData, copies, UAVs)
+/// is only in that PC resource – the title's memory at that address holds nothing (GTA VI
+/// 1.0.2.1 copied 16 KiB of zeros at its first loading screen and waited for ever). The copy is
+/// recorded on the GPU at this point of the list, into a READBACK buffer, and the worker writes
+/// the bytes to `dst` once the queue is past it (`cpu_writes`, ordered before the title's own
+/// later signals). Whether the copy was taken.
+unsafe fn readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("XCL_GPU_READBACK_COPY").map_or(true, |v| v.trim() != "0")) {
+        return false;
+    }
+    if len == 0 || !super::cpu_writes::writable(dst, len) {
+        return false;
+    }
+    if let Some(done) = texture_readback_copy(list, dst, src, len) {
+        return done;
+    }
+    let Some((res, off)) = real::title_buffer_at(src, len) else {
+        static DIAG: AtomicU64 = AtomicU64::new(0);
+        if DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::xlog_info!(
+                "D3D12.X: [diag] copy source {src:#x} ({len:#x} B): no placed buffer covers it; textures over it {:x?}; {}",
+                super::title_textures::overlapping(src, len),
+                real::describe_near(src)
+            );
+        }
+        return false;
+    };
+    let Some(dev) = device_of(list) else { return false };
+    let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let rd = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut rb: Option<ID3D12Resource> = None;
+    if dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).is_err() {
+        return false;
+    }
+    let Some(rb) = rb else { return false };
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    if rb.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+        return false;
+    }
+    let rb_raw = rb.as_raw() as usize;
+    {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return false };
+        s.cpu_writes.push(super::cpu_writes::Write::ReadbackCopy { dst, src: mapped as usize, len, _buf: rb });
+    }
+    transition(list, res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy_buffer_region(list, rb_raw, 0, res, off, len as u64);
+    transition(list, res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 4 || n.is_power_of_two() {
+        crate::xlog_info!("D3D12.X: CopyMemoryToMemoryX: {src:#x} → {dst:#x} ({len:#x} bytes): the source is a title buffer with a PC resource of its own – copied on the GPU and read back (#{n})");
+    }
+    true
+}
+
+/// Local fix: CopyMemoryToMemoryX out of a title texture's memory (`title_textures::covering`).
+/// On the console the bytes there are what the GPU drew; here they are in the PC texture. Its
+/// subresources are copied on the GPU (at this point of the list) into a READBACK buffer and
+/// the worker lays them out as the console has the texture, writing the copied range to `dst`.
+/// None: not a texture (the caller goes on); Some(taken).
+unsafe fn texture_readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -> Option<bool> {
+    let (tres, tva, tex) = super::title_textures::covering(src, len)?;
+    let surf = tex.texels()?;
+    let desc = tres.GetDesc();
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return Some(false);
+    }
+    let (mips, array) = (desc.MipLevels.max(1) as u32, desc.DepthOrArraySize.max(1) as u32);
+    let n = (mips * array) as usize;
+    if n == 0 || n > 512 {
+        return Some(false);
+    }
+    let dev = device_of(list)?;
+    let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+    let mut total = 0u64;
+    dev.GetCopyableFootprints(&desc, 0, n as u32, 0, Some(fps.as_mut_ptr()), None, None, Some(&mut total));
+    if total == 0 || total > 64 << 20 {
+        return Some(false);
+    }
+    let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let rd = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: total,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut rb: Option<ID3D12Resource> = None;
+    if dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).is_err() {
+        return Some(false);
+    }
+    let rb = rb?;
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    if rb.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+        return Some(false);
+    }
+    {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return Some(false) };
+        s.cpu_writes.push(super::cpu_writes::Write::TextureReadback {
+            dst,
+            len,
+            skip: src - tva,
+            mapped: mapped as usize,
+            footprints: fps.clone(),
+            mips,
+            array,
+            side: surf.side,
+            tex: std::sync::Arc::clone(&tex),
+            _buf: rb.clone(),
+        });
+    }
+    let tres_raw = tres.as_raw() as usize;
+    transition(list, tres_raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    type Ctr = unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX);
+    for (k, fp) in fps.iter().enumerate() {
+        let d = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&rb),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp },
+        };
+        let s = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&tres),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k as u32 },
+        };
+        pc::<Ctr>(list, PC_COPY_TEXTURE_REGION)(list, &d, 0, 0, 0, &s, std::ptr::null());
+    }
+    transition(list, tres_raw, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    static N: AtomicU64 = AtomicU64::new(0);
+    let k = N.fetch_add(1, Ordering::Relaxed);
+    if k < 4 || k.is_power_of_two() {
+        crate::xlog_info!(
+            "D3D12.X: CopyMemoryToMemoryX: {src:#x} → {dst:#x} ({len:#x} bytes) out of a title texture at {tva:#x} ({}x{}, {mips} mips, {array} slices, format {}) – copied on the GPU and read back (#{k})",
+            desc.Width, desc.Height, desc.Format.0
+        );
+    }
+    Some(true)
 }
 
 unsafe fn device_of(list: *mut c_void) -> Option<ID3D12Device> {
@@ -3889,6 +4048,13 @@ pub(super) unsafe extern "system" fn end_query_x(this: *mut c_void, heap: usize,
 /// `buffer_delta(dest)` to the destination offset.
 pub(super) unsafe extern "system" fn resolve_query_data_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, first: u32, count: u32, dest: usize, offset: u64) {
     let pc_offset = offset.saturating_add(real::buffer_delta(dest));
+    {
+        static DIAG: AtomicU64 = AtomicU64::new(0);
+        let k = DIAG.fetch_add(1, Ordering::Relaxed);
+        if k < 6 || k.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: [diag] ResolveQueryData #{k}: type {} first {first} count {count} → dest title address {:x?} + {offset:#x}", ty.0, real::title_address(dest));
+        }
+    }
     type F = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32, u32, usize, u64);
     // (8 bytes a query; pipeline statistics, the largest, are 11 values)
     note_copy_into(this as usize, dest, offset, count as u64 * if ty == D3D12_QUERY_TYPE_PIPELINE_STATISTICS { 88 } else { 8 });

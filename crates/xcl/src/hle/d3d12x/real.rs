@@ -1687,6 +1687,48 @@ pub(super) fn title_address(res: usize) -> Option<usize> {
     console_buffer(res).map(|b| b.0).or_else(|| TITLE_ADDRESS.lock().unwrap().as_ref().and_then(|m| m.get(&res).copied()))
 }
 
+/// Local fix: the PC buffer resource that stands for title memory `[va, va + len)` – a buffer
+/// the title placed at its own address that got a PC resource of its own (`TITLE_ADDRESS`) –
+/// and the PC offset of `va` in it. GPU work on that buffer (ResolveQueryData, copies, UAV
+/// writes) lands in the PC resource, not in the title's memory.
+pub(super) unsafe fn title_buffer_at(va: usize, len: usize) -> Option<(usize, u64)> {
+    let end = va.checked_add(len)?;
+    let g = TITLE_ADDRESS.lock().unwrap();
+    let m = g.as_ref()?;
+    for (&res, &at) in m.iter() {
+        if va < at || res == 0 {
+            continue;
+        }
+        let p = res as *mut c_void;
+        let Some(r) = ID3D12Resource::from_raw_borrowed(&p) else { continue };
+        let d = r.GetDesc();
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            continue;
+        }
+        let delta = buffer_delta(res);
+        let size = (d.Width as usize).saturating_sub(delta as usize);
+        if end <= at.saturating_add(size) {
+            return Some((res, (va - at) as u64 + delta));
+        }
+    }
+    None
+}
+
+/// Local diagnostic: the placed title resources nearest to `va` (res, address, PC width, delta).
+pub(super) unsafe fn describe_near(va: usize) -> String {
+    let g = TITLE_ADDRESS.lock().unwrap();
+    let Some(m) = g.as_ref() else { return "no placed resources".into() };
+    let mut v: Vec<(usize, usize, usize)> = m.iter().map(|(&r, &a)| (a.abs_diff(va), r, a)).collect();
+    v.sort_unstable();
+    let total = v.len();
+    let near: Vec<String> = v.iter().take(4).map(|&(dist, r, a)| {
+        let p = r as *mut c_void;
+        let (dim, w) = ID3D12Resource::from_raw_borrowed(&p).map_or((0, 0), |x| { let d = x.GetDesc(); (d.Dimension.0, d.Width) });
+        format!("{a:#x} (dist {dist:#x}, dim {dim}, width {w:#x}, delta {:#x})", buffer_delta(r))
+    }).collect();
+    format!("{total} placed resources; nearest: {}", near.join("; "))
+}
+
 pub(super) fn note_title_address(res: usize, va: usize) {
     TITLE_ADDRESS.lock().unwrap().get_or_insert_with(HashMap::new).insert(res, va);
 }
