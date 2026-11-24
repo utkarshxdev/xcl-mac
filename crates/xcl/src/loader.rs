@@ -140,6 +140,9 @@ fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String>
     }
 
     let exports = OwnedExports::from_pe(&pe).unwrap_or_default();
+    if runtime_copies() && RUNTIME_COPY_DLLS.contains(&name.as_str()) {
+        unsafe { replace_runtime_copies(base, size, &exports, &name) };
+    }
     let module = Arc::new(MappedModule {
         name: name.clone(),
         path: path.to_path_buf(),
@@ -246,6 +249,81 @@ fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String>
 /// Whether a title's AVX masked stores are replaced by calls to helpers (`maskmov`):
 /// Enabled where the title's code runs through Rosetta 2, unless disabled by
 /// `XCL_MASKED_STORES=0`.
+/// The title runtimes whose memcpy / memmove / memset are replaced on a Rosetta host.
+const RUNTIME_COPY_DLLS: [&str; 2] = ["vcruntime140.dll", "vcruntime140d.dll"];
+
+fn runtime_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::util::rosetta() && std::env::var("XCL_RUNTIME_COPIES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Rosetta cannot resume a 256-bit store that faults past its first half: it stores the two
+/// halves apart, and when the second one faults after the first has landed it prints "rosetta
+/// error: unexpectedly need to EmulateForward on a synchronous exception" and the faulting
+/// thread never gets its exception. Rosetta's exception server stays with it, so every later
+/// exception of the process – XCL's own emulation, Wine's write-watch faults, the title's –
+/// waits for ever too. The title runtime's memmove (= memcpy) and memset copy with unaligned
+/// 32-byte VMOVDQU, and one of them crossing into a write-watched page of unified memory
+/// (`gpu::uma`, `title_textures`) is enough: GTA VI 1.0.2.1 froze 5-10 s into its first
+/// loading screen at vcruntime140.dll+0x1597 in every run. On a Rosetta host their entry points
+/// jump to `title_memmove` / `title_memset` instead: `rep movsb` / `rep stosb`, which stop at
+/// the exact byte that faults and go on from it. Done while the image is mapped and none of its
+/// code has run. `XCL_RUNTIME_COPIES=0` leaves them.
+unsafe fn replace_runtime_copies(base: usize, size: usize, exports: &OwnedExports, name: &str) {
+    let targets: [(&str, usize); 3] = [("memmove", title_memmove as usize), ("memcpy", title_memmove as usize), ("memset", title_memset as usize)];
+    let mut done: Vec<String> = Vec::new();
+    let mut patched: Vec<u32> = Vec::new();
+    for (export, to) in targets {
+        let Some(pe::ExportTarget::Rva(rva)) = exports.by_name.get(export) else { continue };
+        if patched.contains(rva) {
+            done.push(export.to_string());
+            continue;
+        }
+        let at = base + *rva as usize;
+        if *rva as usize + 14 > size {
+            continue;
+        }
+        // jmp qword [rip + 0]; dq to
+        let mut jump = [0u8; 14];
+        jump[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        jump[6..].copy_from_slice(&(to as u64).to_le_bytes());
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
+        patched.push(*rva);
+        done.push(export.to_string());
+    }
+    if !done.is_empty() {
+        crate::xlog_info!(
+            "{name}: {} go to XCL's rep movsb / rep stosb – Rosetta cannot resume the runtime's 32-byte stores when one faults past its first half (XCL_RUNTIME_COPIES=0 leaves them)",
+            done.join(", ")
+        );
+    }
+}
+
+/// memmove / memcpy for a title runtime on Rosetta (`replace_runtime_copies`): forward, or
+/// backward when the destination overlaps the source from above.
+pub(crate) unsafe extern "C" fn title_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if (dst as usize).wrapping_sub(src as usize) >= n {
+        core::arch::asm!("rep movsb", inout("rdi") dst => _, inout("rsi") src => _, inout("rcx") n => _, options(nostack, preserves_flags));
+    } else {
+        core::arch::asm!(
+            "std",
+            "rep movsb",
+            "cld",
+            inout("rdi") dst.add(n - 1) => _,
+            inout("rsi") src.add(n - 1) => _,
+            inout("rcx") n => _,
+            options(nostack),
+        );
+    }
+    dst
+}
+
+/// memset for a title runtime on Rosetta (`replace_runtime_copies`).
+pub(crate) unsafe extern "C" fn title_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+    core::arch::asm!("rep stosb", inout("rdi") dst => _, inout("rcx") n => _, in("al") c as u8, options(nostack, preserves_flags));
+    dst
+}
+
 fn masked_store_helpers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -543,6 +621,58 @@ pub fn on_tls_event(reason: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime's copies on Rosetta: memmove forward and backward over every overlap and
+    /// length up to 300 bytes (as `copy` would do it), memset, and the value both return.
+    #[test]
+    fn title_memmove_and_memset_match_the_runtime_semantics() {
+        for n in [0usize, 1, 7, 31, 32, 33, 255, 300] {
+            for (from, to) in [(0usize, 400usize), (400, 0), (10, 20), (20, 10), (50, 50), (0, 1), (1, 0)] {
+                let mut want: Vec<u8> = (0..800u32).map(|i| (i * 7 + 3) as u8).collect();
+                let mut got = want.clone();
+                want.copy_within(from..from + n, to);
+                let p = got.as_mut_ptr();
+                let r = unsafe { title_memmove(p.add(to), p.add(from), n) };
+                assert_eq!(r, unsafe { p.add(to) });
+                assert_eq!(got, want, "n {n}, {from} -> {to}");
+            }
+            let mut buf = vec![0xA5u8; 400];
+            let r = unsafe { title_memset(buf.as_mut_ptr().add(9), 0x1C3, n) };
+            assert_eq!(r, unsafe { buf.as_mut_ptr().add(9) });
+            assert!(buf[..9].iter().all(|&b| b == 0xA5) && buf[9..9 + n].iter().all(|&b| b == 0xC3) && buf[9 + n..].iter().all(|&b| b == 0xA5));
+        }
+    }
+
+    /// The exports' entry points become `jmp [rip + 0]` to XCL's copies (memcpy shares
+    /// memmove's code: patched once); the bytes around them are left as they were.
+    #[test]
+    fn runtime_copy_entry_points_jump_to_xcls() {
+        let mut image = vec![0xCCu8; 0x100];
+        let base = image.as_mut_ptr() as usize;
+        let mut exports = OwnedExports::default();
+        exports.by_name.insert("memmove".into(), pe::ExportTarget::Rva(0x10));
+        exports.by_name.insert("memcpy".into(), pe::ExportTarget::Rva(0x10));
+        exports.by_name.insert("memset".into(), pe::ExportTarget::Rva(0x40));
+        exports.by_name.insert("memchr".into(), pe::ExportTarget::Rva(0x80));
+        unsafe { replace_runtime_copies(base, image.len(), &exports, "vcruntime140.dll") };
+        // (a function's address is not unique in Rust: what the jumps reach is run instead)
+        let target = |at: usize| {
+            assert_eq!(image[at..at + 6], [0xFF, 0x25, 0, 0, 0, 0]);
+            u64::from_le_bytes(image[at + 6..at + 14].try_into().unwrap()) as usize
+        };
+        let (mv, set) = (target(0x10), target(0x40));
+        assert!(image[..0x10].iter().chain(&image[0x1E..0x40]).chain(&image[0x4E..]).all(|&b| b == 0xCC));
+        unsafe {
+            let mv: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = std::mem::transmute(mv);
+            let set: unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8 = std::mem::transmute(set);
+            let mut b: Vec<u8> = (0..64).collect();
+            let p = b.as_mut_ptr();
+            assert_eq!(mv(p.add(4), p, 40), p.add(4));
+            assert_eq!(b[4..44], (0..40).collect::<Vec<u8>>()[..]);
+            assert_eq!(set(p, 0xEE, 3), p);
+            assert_eq!(b[..5], [0xEE, 0xEE, 0xEE, 3, 0]);
+        }
+    }
 
     #[test]
     fn masked_store_override_cannot_enable_rewriting_without_rosetta() {
