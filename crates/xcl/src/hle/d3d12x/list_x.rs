@@ -1968,6 +1968,7 @@ pub(super) unsafe extern "system" fn copy_memory_x(this: *mut c_void, dst: u64, 
     }
     let (Some((d, doff)), Some((s, soff))) = (real::uma_window_buffer(dst as usize, size as usize), real::uma_window_buffer(src as usize, size as usize)) else {
         note_gpu_write("CopyMemoryToMemoryX", dst as usize, size);
+        note_view_copy(dst as usize, src as usize, size as usize);
         if readback_copy(this, dst as usize, src as usize, size as usize) {
             return;
         }
@@ -1977,6 +1978,13 @@ pub(super) unsafe extern "system" fn copy_memory_x(this: *mut c_void, dst: u64, 
         return warn(&N, W, format_args!("{src:#x} → {dst:#x} ({size:#x} bytes) is not in unified memory"));
     };
     note_gpu_write("CopyMemoryToMemoryX", dst as usize, size);
+    {
+        static U: AtomicU64 = AtomicU64::new(0);
+        let k = U.fetch_add(1, Ordering::Relaxed);
+        if k < 6 || k.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: [diag] CopyMemoryToMemoryX #{k} in unified memory: {src:#x} → {dst:#x} ({size:#x} B, flags {_flags:#x})");
+        }
+    }
     if d == s && dst < src + size && src < dst + size {
         return warn(&N, W, format_args!("{src:#x} → {dst:#x} ({size:#x} bytes) overlap"));
     }
@@ -2029,6 +2037,54 @@ unsafe fn cpu_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -> boo
     true
 }
 
+/// Whether `[src, src + len)` is in a GPU view of the title's memory (its page pool's: what the
+/// title streams in, through the CPU's view of the same pages).
+fn in_gpu_view(src: usize, len: usize) -> bool {
+    crate::hle::kernelx::mirrors::source(src).is_some() || super::gpu_views::in_range(src, len)
+}
+
+/// Local diagnostic: a CopyMemoryToMemoryX out of a GPU view of the title's memory – the
+/// physical page the GPU sees there, where the CPU has it and what is there now, the CPU-view
+/// address paired with it and its page, and the DirectStorage request that last wrote either.
+unsafe fn note_view_copy(dst: usize, src: usize, len: usize) {
+    if in_gpu_view(dst, len) {
+        static M: AtomicU64 = AtomicU64::new(0);
+        if M.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_info!("D3D12.X: [diag] CopyMemoryToMemoryX into a GPU view: {src:#x} → {dst:#x} ({len:#x} B); from {}", crate::hle::kernelx::callers(2));
+        }
+    }
+    if !in_gpu_view(src, len) {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let phys = super::gpu_views::physical_page_at(src);
+    let place = super::gpu_views::memory_at(src);
+    let paired = crate::hle::kernelx::mirrors::source(src);
+    let nonzero = |a: Option<usize>| a.filter(|&a| crate::gpu::shader::readable(a, len)).map(|a| std::slice::from_raw_parts(a as *const u8, len).iter().filter(|&&b| b != 0).count());
+    let (seen, all) = super::title_textures::read_memory(src, len);
+    let dst_nonzero = crate::gpu::shader::readable(dst, len).then(|| std::slice::from_raw_parts(dst as *const u8, len).iter().filter(|&&b| b != 0).count());
+    let dst_head: String = if crate::gpu::shader::readable(dst, len) { std::slice::from_raw_parts(dst as *const u8, len.min(128)).iter().map(|b| format!("{b:02x}")).collect() } else { String::new() };
+    crate::xlog_info!("D3D12.X: [diag] that copy's other end {dst:#x} holds {dst_nonzero:?} non-zero bytes of {len:#x} now: {dst_head}; called from {}", crate::hle::kernelx::callers(2));
+    crate::xlog_info!(
+        "D3D12.X: [diag] copy out of a GPU view {src:#x} → {dst:#x} ({len:#x} B): the GPU's page {} ({}); the CPU has it at {:x?}: {:?} non-zero bytes, last written by {}; the paired CPU address {:x?} (page there {:x?}): {:?} non-zero bytes, last written by {}; as the GPU would read it: {} non-zero (all there {all}); textures over it {:x?}; {}",
+        phys.map_or("none".into(), |p| format!("{p:#x}")),
+        phys.map_or(String::new(), crate::hle::kernelx::describe_physical_page),
+        place,
+        nonzero(place),
+        place.map_or("-".into(), crate::hle::dstorage::last_write_at),
+        paired,
+        paired.and_then(crate::hle::kernelx::page_at),
+        nonzero(paired),
+        paired.map_or("-".into(), crate::hle::dstorage::last_write_at),
+        seen.iter().filter(|&&b| b != 0).count(),
+        super::title_textures::overlapping(src, len),
+        crate::hle::dstorage::probe_line()
+    );
+}
+
 /// Local fix (`XCL_GPU_READBACK_COPY`, on unless "0"): CopyMemoryToMemoryX into the title's own
 /// writable memory from a buffer the title placed at its own address that has a PC resource of
 /// its own (`real::title_buffer_at`). What the GPU wrote there (ResolveQueryData, copies, UAVs)
@@ -2043,6 +2099,13 @@ unsafe fn readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -
         return false;
     }
     if len == 0 || !super::cpu_writes::writable(dst, len) {
+        return false;
+    }
+    // a GPU view of the title's memory (its page pool: streamed data) is read where the CPU has
+    // its pages (`cpu_copy`, as upstream), unless the GPU wrote a texture there –
+    // `XCL_GPU_VIEW_READBACK=1`: read back the PC texture over it instead
+    static VIEW_READBACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if in_gpu_view(src, len) && !super::title_textures::gpu_written_over(src, len) && !*VIEW_READBACK.get_or_init(|| std::env::var("XCL_GPU_VIEW_READBACK").is_ok_and(|v| v.trim() == "1")) {
         return false;
     }
     if let Some(done) = texture_readback_copy(list, dst, src, len) {
@@ -2965,6 +3028,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
 
     let q_raw = queue as *mut c_void;
+    sync_view_mirrors();
     super::title_textures::refresh(q_raw);
     type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let exec: ExecFn = transmute_copy(&real::orig_fn(q_raw, PC_QUEUE_EXECUTE_COMMAND_LISTS));
@@ -3315,6 +3379,86 @@ unsafe fn gpu_va(list: *mut c_void, va: u64, bytes: usize, what: &str, mirror: b
 static MIRRORS: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
 /// bytes of mirrors made (never freed)
 static MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Local fix (`XCL_VIEW_MIRRORS=1`, off by default): buffer views the title made of its own
+/// memory outside unified memory (SRVs, CBVs) read through a mirror (`mirror_of`), refreshed
+/// from the title's memory before every submit (`sync_view_mirrors`). Translated shaders reach
+/// buffers through unified memory only; these got an empty V# before and read zeros (GTA VI
+/// 1.0.2.1: over 64 such buffers by its first loading screen, up to 5.7 MB each).
+static VIEW_MIRRORS: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
+
+pub(super) fn view_mirrors_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VIEW_MIRRORS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The mirror address standing for the title's buffer `[va, va + bytes)` in a view (made and
+/// filled the first time, refreshed before each submit), if mirrors are on and it is readable.
+pub(super) unsafe fn view_mirror(va: u64, bytes: usize, what: &str) -> Option<usize> {
+    if !view_mirrors_on() || va == 0 || bytes == 0 || !crate::gpu::shader::readable(va as usize, bytes) {
+        return None;
+    }
+    let p = mirror_of(va, bytes, what)?;
+    let range = MIRRORS.lock().unwrap().iter().find(|&&(s, l, _)| va >= s && va + bytes as u64 <= s + l as u64).copied();
+    if let Some(r) = range {
+        let mut g = VIEW_MIRRORS.lock().unwrap();
+        if !g.iter().any(|&(s, _, _)| s == r.0) {
+            g.push(r);
+            let total: usize = g.iter().map(|&(_, l, _)| l).sum();
+            if g.len() <= 4 || g.len().is_power_of_two() {
+                crate::xlog_info!("D3D12.X: buffer views outside unified memory read through mirrors: {} range(s), {} KB refreshed before each submit", g.len(), total >> 10);
+            }
+        }
+    }
+    Some(p)
+}
+
+/// Before a title submit: the mirrors of buffer views refreshed from the title's memory.
+pub(super) unsafe fn sync_view_mirrors() {
+    if !view_mirrors_on() {
+        return;
+    }
+    let v = VIEW_MIRRORS.lock().unwrap().clone();
+    if v.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut bytes = 0usize;
+    for (s, l, m) in v {
+        if crate::gpu::shader::readable(s as usize, l) {
+            bytes += refresh_changed(s as usize, m, l);
+        }
+    }
+    // (what it costs: every 2^k-th refresh logs the totals)
+    static N: AtomicU64 = AtomicU64::new(0);
+    static NANOS: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    let ns = NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed) + t0.elapsed().as_nanos() as u64;
+    if n.is_power_of_two() && n >= 16 {
+        crate::xlog_info!("D3D12.X: view mirrors refreshed {n} times, {} KB written this time, {:.2} ms on average", bytes >> 10, ns as f64 / n as f64 / 1e6);
+    }
+}
+
+/// `[m, m + len)` made equal to `[s, s + len)`, page by page, writing only the pages that differ
+/// (a mirror is in write-watched unified memory: every page written faults once after each look
+/// for CPU writes and is uploaded again – 576 KiB written whole before each submit cost 13 ms
+/// a submit under Wine). Returns the bytes written.
+unsafe fn refresh_changed(s: usize, m: usize, len: usize) -> usize {
+    const PAGE: usize = 0x1000;
+    let mut written = 0;
+    let mut at = 0;
+    while at < len {
+        let n = (PAGE - (m + at) % PAGE).min(len - at);
+        let src = std::slice::from_raw_parts((s + at) as *const u8, n);
+        let dst = std::slice::from_raw_parts_mut((m + at) as *mut u8, n);
+        if src != &*dst {
+            dst.copy_from_slice(src);
+            written += n;
+        }
+        at += n;
+    }
+    written
+}
 
 /// Where `[va, va + bytes)` is in a mirror, if it is in one.
 fn mirrored(va: u64, bytes: usize) -> Option<usize> {
@@ -3793,6 +3937,9 @@ fn note_gpu_write(what: &str, va: usize, n: u64) {
 }
 
 pub(super) unsafe extern "system" fn copy_buffer_region_x(this: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
+    if real::traced_res(dst).is_some() || real::traced_res(src).is_some() {
+        crate::xlog_info!("[trace] CopyBufferRegion {src:#x}+{src_off:#x} (at {:x?}) → {dst:#x}+{dst_off:#x} (at {:x?}), {n:#x} bytes; from {}", real::traced_res(src), real::traced_res(dst), crate::hle::kernelx::callers(1));
+    }
     if super::present::trace_frame() {
         if let Some(a) = real::title_address(dst) {
             note_gpu_write("CopyBufferRegion", a + dst_off as usize, n);
@@ -3828,6 +3975,12 @@ unsafe fn trace_watched_copy(what: &str, dst: usize, src: usize) {
 
 /// CopyTextureRegion(dst, x, y, z, src, box) (PC #16; DMA list #12)
 pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
+    if let (Some(d), Some(sl)) = (dst.as_ref(), src.as_ref()) {
+        let (dr, sr): (usize, usize) = (transmute_copy(&d.pResource), transmute_copy(&sl.pResource));
+        if real::traced_res(dr).is_some() || real::traced_res(sr).is_some() {
+            crate::xlog_info!("[trace] CopyTextureRegion {sr:#x} (at {:x?}, type {}) → {dr:#x} (at {:x?}, type {}); from {}", real::traced_res(sr), sl.Type.0, real::traced_res(dr), d.Type.0, crate::hle::kernelx::callers(1));
+        }
+    }
     if let Some(d) = dst.as_ref() {
         let r: usize = transmute_copy(&d.pResource);
         super::present::note_use(r, super::present::USE_COPY);
@@ -3983,6 +4136,9 @@ pub(super) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_v
 /// CopyResource(dst, src) (PC #17; DMA list #13): buffers placed below their console address
 /// are copied as their own bytes (the PC resources also hold what lies before them)
 pub(super) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usize, src: usize) {
+    if real::traced_res(dst).is_some() || real::traced_res(src).is_some() {
+        crate::xlog_info!("[trace] CopyResource {src:#x} (at {:x?}) → {dst:#x} (at {:x?}); from {}", real::traced_res(src), real::traced_res(dst), crate::hle::kernelx::callers(1));
+    }
     super::present::note_use(dst, super::present::USE_COPY);
     super::title_textures::note_gpu_write(dst);
     if super::present::trace_frame() {

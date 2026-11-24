@@ -536,6 +536,18 @@ pub unsafe fn resync_title_writes(_queue: *mut std::ffi::c_void) {
                     }
                 }
 
+                // (diagnostic `XCL_TRACE_PAGES`) a descriptor the title wrote naming a traced page
+                {
+                    let buffer_base = (w[0] as usize) | (((w[1] & 0xFFFF) as usize) << 32);
+                    let image_base = ((w[0] as usize) | (((w[1] & 0xFF) as usize) << 32)) << 8;
+                    let (kind, base) = if w[3] >> 28 >= 8 { ("image", image_base) } else { ("buffer", buffer_base) };
+                    if crate::hle::kernelx::traced_range(base, 16) {
+                        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                            crate::xlog_info!("[trace] the title wrote a {kind} descriptor naming {base:#x} into slot {k} of heap {:#x}: {:08x?}", h.obj, w);
+                        }
+                    }
+                }
                 let dst_cpu = g.cpu + (own_idx as u64) * (g.inc as u64);
                 if w.iter().all(|&x| x == 0) || (w[3] >> 28 < 8) {
                     // Overwritten with buffer / CBV or cleared: install null raw buffer SRV

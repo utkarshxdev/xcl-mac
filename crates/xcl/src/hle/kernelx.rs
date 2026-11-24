@@ -883,6 +883,77 @@ struct Away {
 }
 static AWAY: std::sync::Mutex<Option<Away>> = std::sync::Mutex::new(None);
 
+/// Local diagnostic `XCL_TRACE_PAGES=a,b,…` (hex): every mapping, unmapping, move, allocation and
+/// free of these 64 KiB pages, and the DirectStorage writes and GPU-view mappings that reach
+/// them, is logged with what the page holds – an entry above 4 GiB is an address, any other a
+/// physical page number. Pages the GPU view of a traced address shows are traced too.
+static TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn trace_init() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let l: Vec<usize> = std::env::var("XCL_TRACE_PAGES").ok().map(|v| v.split(',').filter_map(|s| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+        if !l.is_empty() {
+            crate::xlog_info!("[trace] pages traced: {l:x?}");
+            *TRACED.lock().unwrap() = l;
+            TRACE_ON.store(true, Ordering::Release);
+        }
+    });
+}
+
+/// Whether `XCL_TRACE_PAGES` is on (every trace hook returns at once when it is not).
+pub fn tracing() -> bool {
+    trace_init();
+    TRACE_ON.load(Ordering::Acquire)
+}
+
+/// Whether `x` (an address above 4 GiB, or a physical page number) is traced.
+pub fn traced(x: usize) -> bool {
+    trace_init();
+    if !TRACE_ON.load(Ordering::Acquire) || x == 0 {
+        return false;
+    }
+    let va = x > 0xFFFF_FFFF;
+    TRACED.lock().unwrap().iter().any(|&t| if va { t > 0xFFFF_FFFF && t & !(PHYS_PAGE - 1) == x & !(PHYS_PAGE - 1) } else { t <= 0xFFFF_FFFF && t == x })
+}
+
+/// Whether `[va, va + len)` touches a traced address's 64 KiB page.
+pub fn traced_range(va: usize, len: usize) -> bool {
+    trace_init();
+    if !TRACE_ON.load(Ordering::Acquire) || va == 0 {
+        return false;
+    }
+    let end = va.saturating_add(len.max(1));
+    TRACED.lock().unwrap().iter().any(|&t| t > 0xFFFF_FFFF && t < end && va < (t & !(PHYS_PAGE - 1)) + PHYS_PAGE)
+}
+
+/// (diagnostic) The return addresses above the caller, as `module+offset`.
+pub fn callers(skip: u32) -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut::<c_void>(); 10];
+    let n = unsafe { RtlCaptureStackBackTrace(skip, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    frames[..n as usize].iter().map(|&f| crate::modules::describe_address(f as usize)).collect::<Vec<_>>().join(" < ")
+}
+
+/// `x` traced from now on (while tracing is on).
+pub fn trace_add(x: usize) {
+    if x != 0 && TRACE_ON.load(Ordering::Acquire) && !traced(x) {
+        TRACED.lock().unwrap().push(if x > 0xFFFF_FFFF { x & !(PHYS_PAGE - 1) } else { x });
+        crate::xlog_info!("[trace] now also tracing {x:#x}");
+    }
+}
+
+/// Non-zero bytes of the 64 KiB page at `a`, if it is committed (and where the first is).
+pub fn page_nonzero(a: usize) -> Option<(usize, Option<usize>)> {
+    let a = a & !(PHYS_PAGE - 1);
+    if !committed_page(a) {
+        return None;
+    }
+    let b = unsafe { std::slice::from_raw_parts(a as *const u8, PHYS_PAGE) };
+    Some((b.iter().filter(|&&x| x != 0).count(), b.iter().position(|&x| x != 0)))
+}
+
 /// The physical page (its number) the title mapped at the 64 KiB page of `view`: the one that
 /// is there now, or the last one that was there before the title mapped it somewhere else
 /// (on the console it would still show there).
@@ -1207,6 +1278,9 @@ thread_local! {
 /// never used, or none mapped at `at`, leaves it as it was).
 unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usize>) -> bool {
     if let Some(page) = away.at.remove(&at) {
+        if traced(at) || traced(page) {
+            crate::xlog_info!("[trace] unmap page {page:#x} at {at:#x}: {:?} non-zero bytes there; its home {:x?} (lazy here: {})", page_nonzero(at), page_home(page), lazy::is_marked(at));
+        }
         away.page.remove(&page);
         // never used where it was mapped: its home still holds the page (zeros)
         if lazy::unmark(at) {
@@ -1265,6 +1339,9 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
     }
     away.at.remove(&old);
     away.page.remove(&page);
+    if traced(old) || traced(at) || traced(page) {
+        crate::xlog_info!("[trace] move page {page:#x} from {old:#x} to {at:#x}: {:?} non-zero bytes moved", page_nonzero(old));
+    }
     std::ptr::copy_nonoverlapping(old as *const u8, at as *mut u8, PHYS_PAGE);
     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
         crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
@@ -1326,6 +1403,9 @@ pub unsafe extern "system" fn AllocateTitlePhysicalPages(_p: HANDLE, _t: u32, nu
     let first = NEXT_PAGE_INDEX.fetch_add(n, Ordering::Relaxed);
     for i in 0..n {
         *arr.add(i) = page_number(first + i);
+        if traced(page_number(first + i)) {
+            crate::xlog_info!("[trace] page {:#x} allocated (page {i} of {n}, home {:#x})", page_number(first + i), block + i * PHYS_PAGE);
+        }
     }
     PHYS_BLOCKS.lock().unwrap().insert(first, (n, n, block));
     1
@@ -1336,6 +1416,12 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
     if arr.is_null() {
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    for i in 0..n {
+        let p = *arr.add(i);
+        if traced(p) {
+            crate::xlog_info!("[trace] page {p:#x} freed (mapped at {:x?})", AWAY.lock().unwrap().as_ref().and_then(|a| a.page.get(&p).copied()));
+        }
     }
     // freed pages mapped elsewhere: that address keeps whatever it holds, the mapping goes
     if let Some(away) = AWAY.lock().unwrap().as_mut() {
@@ -1437,6 +1523,20 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
     let (mut at_run, mut home_run) = (StateRun::default(), StateRun::default());
     for (i, &p) in pages.iter().enumerate() {
         let at = base + i * PHYS_PAGE;
+        if traced(at) || traced(p) {
+            let prev = away.at.get(&at).copied();
+            let old = if p != 0 { away.page.get(&p).copied() } else { None };
+            crate::xlog_info!(
+                "[trace] map page {p:#x} at {at:#x}: there was page {prev:x?} ({:?} non-zero bytes, first at); the page was at {old:x?} ({:?}), its home {:x?}",
+                page_nonzero(at),
+                old.and_then(page_nonzero),
+                (p != 0).then(|| page_home(p)).flatten()
+            );
+            if p != 0 {
+                trace_add(p);
+                trace_add(at);
+            }
+        }
         if unmap_away(away, at, &(0..0)) {
             (at_run, home_run) = Default::default();
         }

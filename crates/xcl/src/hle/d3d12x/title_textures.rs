@@ -1182,6 +1182,19 @@ unsafe fn upload_all(todo: Vec<(ID3D12Resource, Upload)>) {
     if todo.is_empty() {
         return;
     }
+    for (r, u) in &todo {
+        if crate::hle::kernelx::traced_range(u.1, 1) {
+            let (data, all) = read_memory(u.1, (u.2.size() as usize).min(0x1_0000));
+            crate::xlog_info!(
+                "[trace] title texture upload into {:p} from {:#x} ({} bytes): {} non-zero in its first {} (all there {all})",
+                r.as_raw(),
+                u.1,
+                u.2.size(),
+                data.iter().filter(|&&b| b != 0).count(),
+                data.len()
+            );
+        }
+    }
     let t0 = std::time::Instant::now();
     UPLOAD_BYTES.fetch_add(todo.iter().map(|(_, u)| u.2.size()).sum::<u64>(), Ordering::Relaxed);
     upload_batches(todo, &N);

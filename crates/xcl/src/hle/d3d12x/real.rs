@@ -1317,9 +1317,17 @@ static NON_UMA_BUFFER_VIEWS: AtomicU64 = AtomicU64::new(0);
 
 /// V# of a buffer view (raw: 4-byte elements, num_records in bytes; structured / typed:
 /// stride = element size, num_records in elements); empty when the buffer is not in UMA.
-fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool) -> [u32; 4] {
-    let Some((at, bytes)) = console_buffer(res) else {
+fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool, uav: bool) -> [u32; 4] {
+    // local fix: a read-only view of the title's buffer outside unified memory reads a mirror
+    let mirrored = (!uav).then(|| title_address(res)).flatten().and_then(|ta| {
+        let p = res as *mut c_void;
+        let r = unsafe { ID3D12Resource::from_raw_borrowed(&p) }?;
+        let width = (unsafe { r.GetDesc() }.Width as usize).saturating_sub(buffer_delta(res) as usize);
+        unsafe { super::list_x::view_mirror(ta as u64, width, "buffer view") }.map(|m| (m, width))
+    });
+    let Some((at, bytes)) = console_buffer(res).or(mirrored) else {
         note_buffer_view();
+        note_empty_view_at(if raw { "raw buffer view" } else { "buffer view" }, title_address(res).unwrap_or(0).saturating_add((first as usize).saturating_mul(stride.max(if raw { 4 } else { 1 }) as usize)), n as u64 * stride.max(4) as u64);
         return [0; 4];
     };
     let fmt = crate::gpu::desc::gfx10_format(format).unwrap_or(22);
@@ -1610,6 +1618,9 @@ pub(super) fn set_test_buffer_delta(res: usize, delta: Option<u64>) {
 /// PC cannot map (a texture XCL keeps in step with it) gives its unified-memory address – what
 /// the console gives; the CPU's writes there reach the texture (`title_textures`).
 unsafe extern "system" fn res_map(this: *mut c_void, sub: u32, range: *const c_void, data: *mut *mut c_void) -> HRESULT {
+    if let Some(a) = traced_res(this as usize) {
+        crate::xlog_info!("[trace] Map of the resource at {a:#x} ({this:p}), subresource {sub}; from {}", crate::hle::kernelx::callers(1));
+    }
     // a resource in unified memory: its console address (no PC mapping – the PC's would be
     // the start of the PC resource, before the address for a buffer placed below it)
     if let Some((p, bytes)) = console_buffer(this as usize) {
@@ -1660,6 +1671,9 @@ unsafe extern "system" fn res_map(this: *mut c_void, sub: u32, range: *const c_v
 /// WriteToSubresource(subresource, box, data, row pitch, depth pitch): the CPU writing texels.
 /// Every console resource is CPU-visible memory, a PC texture only in a CPU-visible heap.
 unsafe extern "system" fn res_write_to_subresource(this: *mut c_void, sub: u32, dst_box: *const D3D12_BOX, data: *const c_void, row_pitch: u32, depth_pitch: u32) -> HRESULT {
+    if let Some(a) = traced_res(this as usize) {
+        crate::xlog_info!("[trace] WriteToSubresource into the resource at {a:#x} ({this:p}), subresource {sub}, row pitch {row_pitch}; from {}", crate::hle::kernelx::callers(1));
+    }
     type F = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_BOX, *const c_void, u32, u32) -> HRESULT;
     let f: F = std::mem::transmute(orig_fn(this, slot_of(this, "WriteToSubresource")));
     let hr = f(this, sub, dst_box, data, row_pitch, depth_pitch);
@@ -2001,6 +2015,68 @@ fn note_buffer_view() {
     }
 }
 
+/// local diagnostic: an empty V# for a view of title memory at `va` (`kind`), logged once per
+/// address for the first 64 addresses (which memory shaders lose their access to)
+fn note_empty_view_at(kind: &str, va: usize, bytes: u64) {
+    static SEEN: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap();
+    let s = g.get_or_insert_with(HashSet::new);
+    if s.len() < 64 && s.insert(va) {
+        crate::xlog_info!("[diag] empty V# #{}: {kind} at {va:#x} ({bytes:#x} bytes) – outside unified memory", s.len());
+    }
+}
+
+/// (diagnostic `XCL_TRACE_PAGES`) The title address of `res` if it lies over a traced page.
+pub(super) fn traced_res(res: usize) -> Option<usize> {
+    if res == 0 || !crate::hle::kernelx::tracing() {
+        return None;
+    }
+    let a = title_address(res).or_else(|| super::title_textures::address(res))?;
+    crate::hle::kernelx::traced_range(a, 1).then_some(a)
+}
+
+/// local diagnostic (`XCL_TRACE_PAGES`): a view of a resource over a traced page – what it is
+/// and who made it.
+unsafe fn note_traced_view(kind: &str, res: *mut c_void, extra: &str) {
+    if !crate::hle::kernelx::tracing() {
+        return;
+    }
+    let Some(ta) = title_address(res as usize) else { return };
+    let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else { return };
+    let d = r.GetDesc();
+    let len = if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { (d.Width as usize).saturating_sub(buffer_delta(res as usize) as usize) } else { 0x1_0000 };
+    let textures = super::title_textures::overlapping(ta, len.max(1));
+    if !crate::hle::kernelx::traced_range(ta, len) && !textures.iter().any(|&(_, va)| crate::hle::kernelx::traced_range(va, 1)) {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 48 {
+        crate::xlog_info!(
+            "[trace] {kind} of a resource at {ta:#x} over a traced page: dimension {}, {}x{}x{}, format {}, flags {:#x}{extra}; from {}",
+            d.Dimension.0,
+            d.Width,
+            d.Height,
+            d.DepthOrArraySize,
+            d.Format.0,
+            d.Flags.0,
+            crate::hle::kernelx::callers(2)
+        );
+    }
+}
+
+/// local diagnostic: a view of a small title texture (data-sized: at most 256x16) – where
+/// console code writes results it reads back
+unsafe fn note_small_view(kind: &str, res: *mut c_void) {
+    let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else { return };
+    let d = r.GetDesc();
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width <= 256 && d.Height <= 16 {
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::xlog_info!("[diag] {kind} of a small texture {}x{} format {} at title address {:x?} (res {:#x})", d.Width, d.Height, d.Format.0, title_address(res as usize), res as usize);
+        }
+    }
+}
+
 /// #17 CreateConstantBufferView: a V# of float4 rows at the buffer's console address
 /// (`desc::cbv_words`; unified memory, anything else gets an empty V#). No PC CBV: translated
 /// shaders read buffers through `mem`.
@@ -2010,11 +2086,16 @@ unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *const D3D12
         return f(this, desc, cpu);
     };
     let (va, size) = desc.as_ref().map_or((0, 0), |d| (d.BufferLocation, d.SizeInBytes));
-    let in_uma = crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize));
-    if !in_uma {
-        note_buffer_view();
+    if crate::hle::kernelx::traced_range(va as usize, size as usize) {
+        crate::xlog_info!("[trace] CBV at {va:#x} ({size} bytes) over a traced page; from {}", crate::hle::kernelx::callers(1));
     }
-    let (va, size) = if in_uma { (va, size) } else { (0, 0) };
+    let in_uma = crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize));
+    let mirror = if in_uma { None } else { super::list_x::view_mirror(va, size as usize, "constant buffer view") };
+    if !in_uma && mirror.is_none() {
+        note_buffer_view();
+        note_empty_view_at("CBV", va as usize, size as u64);
+    }
+    let (va, size) = if in_uma { (va, size) } else if let Some(m) = mirror { (m as u64, size) } else { (0, 0) };
     super::console_heap::write(&slot, &crate::gpu::desc::cbv_words(va, size));
 }
 
@@ -2127,6 +2208,7 @@ unsafe extern "system" fn heap_release(this: *mut c_void) -> u32 {
 
 /// #21 CreateDepthStencilView: the console's view formats as the PC's (`pc_view_format`).
 unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, cpu: u64) {
+    note_traced_view("DSV", res, "");
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DEPTH_STENCIL_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 21));
     let mut copy = desc.as_ref().copied();
     if let Some(c) = copy.as_mut() {
@@ -2239,6 +2321,8 @@ fn pc_srv(rd: &D3D12_RESOURCE_DESC, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>)
 }
 
 unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, cpu: u64) {
+    note_small_view("SRV", res);
+    note_traced_view("SRV", res, "");
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
     let mut copy = desc.as_ref().copied();
     if let Some(c) = copy.as_mut() {
@@ -2296,7 +2380,7 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
     if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-        return super::console_heap::write(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw));
+        return super::console_heap::write(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw, false));
     }
     let (format, dim, array, mips) = match desc.as_ref() {
         Some(v) => {
@@ -2429,6 +2513,8 @@ fn buffer_words_at(va: u64, format: windows::Win32::Graphics::Dxgi::Common::DXGI
 }
 
 unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, cpu: u64) {
+    note_small_view("UAV", res);
+    note_traced_view("UAV", res, "");
     // the view's format as the PC's for the resource (B5G5R5A1 of a target made R8G8B8A8,
     // `device_x::pc_resource_desc`: an invalid call, the device removed)
     let mut copy = desc.as_ref().copied();
@@ -2475,7 +2561,7 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
     if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
-        return super::console_heap::write(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw));
+        return super::console_heap::write(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw, true));
     }
     // UAV dimensions: 1 buffer, 2 tex1d, 3 tex1d array, 4 tex2d, 5 tex2d array, 8 tex3d
     let (format, dim, array, mip) = match desc.as_ref() {
@@ -5312,6 +5398,8 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, mask: u32
 // ---------------------------------------------------------------------------------------
 
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const c_void, handle: usize) {
+    note_small_view("RTV", res);
+    note_traced_view("RTV", res, "");
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, usize);
     let f: F = std::mem::transmute(orig_fn(this, slot_of(this, "CreateRenderTargetView")));
     // a view in a console-only format, or of a target made R8G8B8A8 (`device_x::pc_resource_desc`)
@@ -5707,6 +5795,8 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         stop_if_device_removed();
         return;
     }
+    // (local fix) mirrors of buffer views outside unified memory: what the CPU wrote since
+    super::list_x::sync_view_mirrors();
     // textures in title memory the CPU wrote since: uploaded again first
     super::title_textures::refresh(this);
     if crate::util::mac_host() {

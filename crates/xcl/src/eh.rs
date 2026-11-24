@@ -253,6 +253,7 @@ pub fn install_crash_handler() {
                         ages.push(format!("g{g} n={count}{} [{}]", if count > 8 { " OVERFLOW" } else { "" }, e.join(" ")));
                     }
                     let _ = writeln!(out, "t={:.1} {}", crate::log::uptime(), crate::hle::d3d12x::cpu_writes_probe());
+                    let _ = writeln!(out, "t={:.1} {}", crate::log::uptime(), crate::hle::dstorage::probe_line());
                     let _ = writeln!(
                         out,
                         "t={:.1} qpc={now} scale={scale:e} active={active} flags={f30}/{f31}/{f40} last_age={:.1}s cb={} | {}",

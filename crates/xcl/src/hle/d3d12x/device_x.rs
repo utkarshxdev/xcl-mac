@@ -993,6 +993,16 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
     let d = pc_resource_desc(&x);
     let buffer = u32::from_le_bytes(d[0..4].try_into().unwrap()) == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+    if crate::hle::kernelx::traced_range(va as usize, 1) {
+        let u64at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        crate::xlog_info!(
+            "[trace] CreatePlacedResourceX at {va:#x}: dimension {}, width {}, state {state:#x}; console desc {:02x?}; from {}",
+            u32::from_le_bytes(d[0..4].try_into().unwrap()),
+            u64at(0x10),
+            &x[..0x38],
+            crate::hle::kernelx::callers(1)
+        );
+    }
     note_alias(va as usize, &x);
     // console-only state bits (Unicorn Overlord's 4K display target: 0x100000) are not the
     // PC's: the PC refused the resource (E_INVALIDARG) and the title threw

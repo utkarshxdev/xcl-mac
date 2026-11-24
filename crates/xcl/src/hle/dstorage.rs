@@ -1006,6 +1006,82 @@ pub fn counters() -> (u64, u64, u64) {
     (REQUESTS.load(Ordering::Relaxed), BYTES.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed))
 }
 
+/// Local diagnostic: the last request that wrote each 64 KiB page of title memory (where its
+/// bytes landed for the CPU), so a copy out of a GPU view can tell whether its source was ever
+/// streamed in (`last_write_at`).
+struct PageWrite {
+    seq: u64,
+    t: f64,
+    bytes: u32,
+    options: u64,
+    dest: u64,
+}
+static PAGE_WRITES: Mutex<Option<std::collections::HashMap<usize, PageWrite>>> = Mutex::new(None);
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn note_written(pages: impl Iterator<Item = usize>, r: &Request) {
+    // (kept only while pages are traced: `XCL_TRACE_PAGES`)
+    if !crate::hle::kernelx::tracing() {
+        return;
+    }
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let t = crate::log::uptime();
+    let mut traced = Vec::new();
+    {
+        let mut g = PAGE_WRITES.lock().unwrap();
+        let m = g.get_or_insert_with(Default::default);
+        for p in pages {
+            m.insert(p & !0xFFFF, PageWrite { seq, t, bytes: r.destination_size, options: r.options, dest: r.destination });
+            if crate::hle::kernelx::traced(p) {
+                traced.push(p & !0xFFFF);
+            }
+        }
+    }
+    for p in traced {
+        crate::xlog_info!(
+            "[trace] DirectStorage request #{seq} (options {:#x}{}) wrote {} bytes at {:#x} (page offset {}): page {p:#x} now {:?} non-zero bytes",
+            r.options,
+            if r.dest_physical_pages() { ", physical pages" } else { "" },
+            r.destination_size,
+            r.destination,
+            r.destination_page_offset,
+            crate::hle::kernelx::page_nonzero(p)
+        );
+    }
+}
+
+/// The DirectStorage request that last wrote the 64 KiB page of `addr`, as text.
+pub fn last_write_at(addr: usize) -> String {
+    let g = PAGE_WRITES.lock().unwrap();
+    match g.as_ref().and_then(|m| m.get(&(addr & !0xFFFF))) {
+        Some(w) => format!("request #{} at {:.3} s (options {:#x}, destination {:#x}, {} bytes)", w.seq, w.t, w.options, w.dest, w.bytes),
+        None if crate::hle::kernelx::tracing() => "no DirectStorage request".into(),
+        None => "not recorded (XCL_TRACE_PAGES)".into(),
+    }
+}
+
+/// Local diagnostic: every live queue – entries enqueued and not submitted, entries submitted
+/// and not run, requests run – for telling a title waiting on a queue that never ran its work.
+static QUEUES: Mutex<Vec<std::sync::Weak<QueueInner>>> = Mutex::new(Vec::new());
+
+pub fn probe_line() -> String {
+    let mut g = QUEUES.lock().unwrap();
+    g.retain(|w| w.strong_count() > 0);
+    let parts: Vec<String> = g
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .enumerate()
+        .map(|(k, q)| {
+            let pending = q.pending.try_lock().map(|p| p.entries.len().to_string()).unwrap_or_else(|_| "?".into());
+            let sent = q.sent.load(Ordering::Relaxed);
+            let done = q.processed.load(Ordering::Relaxed);
+            format!("q{k}({}, cap {}{}): pending {pending}, in flight {}, run {}", if q.source_memory { "memory" } else { "file" }, q.capacity, if q.closed.load(Ordering::Relaxed) { ", closed" } else { "" }, sent.saturating_sub(done), q.requests_run.load(Ordering::Relaxed))
+        })
+        .collect();
+    let (n, bytes, failed) = counters();
+    format!("DirectStorage: {n} requests, {} MB, {failed} failed; {}", bytes >> 20, parts.join("; "))
+}
+
 /// Run a request; the destination gets the bytes or nothing.
 unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[usize]>, src_pages: Option<&[usize]>) -> Result<(), HRESULT> {
     let n = r.destination_size as usize;
@@ -1095,7 +1171,11 @@ unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[us
         } else {
             pages
         };
-        if !crate::hle::kernelx::write_physical_pages(pages, r.destination_page_offset as usize, &payload[..n]) {
+        let written = crate::hle::kernelx::write_physical_pages(pages, r.destination_page_offset as usize, &payload[..n]);
+        if written {
+            note_written(pages.iter().filter_map(|&p| crate::hle::kernelx::page_address(p)), r);
+        }
+        if !written {
             // (the pages as they were when the request was made: the title's array may hold others by now)
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1110,6 +1190,8 @@ unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[us
         }
     } else if n > 0 {
         std::ptr::copy_nonoverlapping(payload.as_ptr(), r.destination as *mut u8, n);
+        let first = r.destination as usize & !0xFFFF;
+        note_written((first..r.destination as usize + n).step_by(0x1_0000), r);
     }
     Ok(())
 }
@@ -1198,6 +1280,10 @@ struct QueueInner {
     bcpack_fill: AtomicBool,
     /// `XCL_DSTORAGE_BCPACK_ACCEPT` when the queue was made
     bcpack_accept: AtomicBool,
+    /// (diagnostic `probe_line`) entries sent to the worker, entries it took, requests it ran
+    sent: AtomicU64,
+    processed: AtomicU64,
+    requests_run: AtomicU64,
 }
 
 impl QueueInner {
@@ -1274,7 +1360,11 @@ impl QueueInner {
             }
             *w = Some(tx);
         }
+        let entries = batch.len() as u64;
         let sent = w.as_ref().unwrap().send(batch);
+        if sent.is_ok() {
+            self.sent.fetch_add(entries, Ordering::Relaxed);
+        }
         // Release `worker` before dropping any unsent `batch` returned in `Err`.
         drop(w);
         drop(sent);
@@ -1293,6 +1383,7 @@ impl QueueInner {
         let mut since_status = S_OK;
         for batch in rx {
             for e in batch {
+                self.processed.fetch_add(1, Ordering::Relaxed);
                 if self.closed.load(Ordering::Acquire) {
                     if let Entry::Status(s, i) = e {
                         if let Some(slot) = s.slots.get(i as usize) {
@@ -1307,6 +1398,7 @@ impl QueueInner {
                             // Cancelled requests are skipped without affecting status or error record.
                             continue;
                         }
+                        self.requests_run.fetch_add(1, Ordering::Relaxed);
                         if let Err(hr) = unsafe { execute(&req, file.as_deref(), dest_pages.as_deref(), src_pages.as_deref()) } {
                             self.fail(hr, req, file.as_deref());
                             if since_status >= 0 {
@@ -1482,7 +1574,11 @@ unsafe extern "system" fn factory_create_queue(_p: *mut c_void, desc: *const u8,
         errors: Mutex::new((0, None)),
         bcpack_fill: AtomicBool::new(bcpack_fill_from_env()),
         bcpack_accept: AtomicBool::new(bcpack_accept),
+        sent: AtomicU64::new(0),
+        processed: AtomicU64::new(0),
+        requests_run: AtomicU64::new(0),
     });
+    QUEUES.lock().unwrap().push(Arc::downgrade(&inner));
     let o = new_object(queue_vtbl(), inner);
     let hr = queue_qi(o, riid, out);
     queue_release(o);
