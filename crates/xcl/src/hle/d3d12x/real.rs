@@ -1735,8 +1735,16 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
 
 pub(super) unsafe fn release_held_resource(this: *mut c_void, mac: bool) {
     let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    if f(this) == 0 && mac {
+    if mac {
+        // local fix: unregister BEFORE the final Release. The title already released this
+        // resource and the queues are past its work, so nothing needs it tracked. Forgetting it
+        // after the Release left a window in which `title_textures::poll_unwatched` (present
+        // thread, under the TEXTURES lock) found the entry and AddRef'd a destroyed object
+        // (access violation reading 0x8 in IUnknown::clone).
         forget_resource(this as usize);
+        f(this);
+    } else {
+        f(this);
     }
 }
 
