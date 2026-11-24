@@ -828,7 +828,10 @@ fn process_cache_lock(file: &Path) -> Result<ProcessCacheLock, String> {
     if handle.is_null() {
         return Err("DXIL cache: cannot create the cross-process mutex".into());
     }
-    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+    let wait = {
+        let _held = crate::waitwatch::xcl(crate::waitwatch::X_DXC_MUTEX, 0);
+        unsafe { WaitForSingleObject(handle, INFINITE) }
+    };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
         unsafe { CloseHandle(handle) };
         return Err(format!("DXIL cache: waiting for the cross-process mutex failed ({wait:#x})"));

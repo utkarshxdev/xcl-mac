@@ -1000,8 +1000,9 @@ unsafe fn emulate_console_only(ctx: &mut windows_sys::Win32::System::Diagnostics
                 unsafe { VirtualProtect(rip as *const std::ffi::c_void, len, old, &mut old) };
             }
         }
-        ConsoleOnly::Monitorx => {}
+        ConsoleOnly::Monitorx => crate::waitwatch::note_monitorx(ctx.Rax),
         ConsoleOnly::Mwaitx => {
+            crate::waitwatch::note_mwaitx(rip);
             std::hint::spin_loop();
         }
         ConsoleOnly::Clzero => {
@@ -1298,6 +1299,136 @@ unsafe fn unwind(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTE
         }
     }
     out
+}
+
+/// (diagnostic, `waitwatch`) Thread `tid` stopped for a moment: its RIP, RSP, the frames
+/// unwound from there (after it runs again – the unwinder takes locks a stopped thread may
+/// hold) and the module return addresses on its stack from RSP up (up to `n` each).
+pub fn context_frames(tid: u32, n: usize) -> Option<(usize, usize, Vec<usize>, Vec<usize>)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64};
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
+    unsafe {
+        let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, tid);
+        if h.is_null() {
+            return None;
+        }
+        #[repr(align(16))]
+        struct Aligned(CONTEXT);
+        let mut c: Aligned = std::mem::zeroed();
+        c.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+        let got = SuspendThread(h) != u32::MAX && {
+            let ok = GetThreadContext(h, &mut c.0) != 0;
+            ResumeThread(h);
+            ok
+        };
+        CloseHandle(h);
+        if !got {
+            return None;
+        }
+        let (rip, rsp) = (c.0.Rip as usize, c.0.Rsp as usize);
+        let mut scanned = Vec::new();
+        for k in 0..4096usize {
+            let at = rsp + 8 * k;
+            if !crate::gpu::shader::readable(at, 8) {
+                break;
+            }
+            let v = (at as *const usize).read_unaligned();
+            if modules::image_base_for_addr(v).is_some() || modules::describe_address(v).contains('+') {
+                if scanned.last() != Some(&v) {
+                    scanned.push(v);
+                }
+                if scanned.len() == n {
+                    break;
+                }
+            }
+        }
+        let frames = unwind(&mut c.0, n);
+        Some((rip, rsp, frames, scanned))
+    }
+}
+
+/// (diagnostic, `waitwatch`) Where thread `tid` is inside a system call, without stopping it:
+/// Wine keeps the registers a thread entered its current (or last) system call with in a
+/// syscall frame, `amd64_thread_data.syscall_frame` at TEB+0x328 (rax … r15 @0, rip @0x70,
+/// rsp @0x88, rbp @0x98). A thread held in a wait stays in that call: its RIP and RSP there,
+/// the frames unwound from them and the module return addresses on its stack (up to `n`), and
+/// the thread's CPU time (ms) – unchanged between looks: it is held, not running.
+pub fn syscall_frames(tid: u32, n: usize) -> Option<(usize, usize, Vec<usize>, Vec<usize>, u64)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64};
+    use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_INFORMATION};
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationThread(h: *mut c_void, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
+    }
+    unsafe {
+        let h = OpenThread(THREAD_QUERY_INFORMATION, 0, tid);
+        if h.is_null() {
+            return None;
+        }
+        let mut tbi = [0usize; 6];
+        let teb = if NtQueryInformationThread(h, 0, tbi.as_mut_ptr() as *mut c_void, 48, std::ptr::null_mut()) >= 0 { tbi[1] } else { 0 };
+        let (mut c0, mut e0, mut k0, mut u0): (FILETIME, FILETIME, FILETIME, FILETIME) = (std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed(), std::mem::zeroed());
+        let cpu_ms = if GetThreadTimes(h, &mut c0, &mut e0, &mut k0, &mut u0) != 0 {
+            let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 10_000;
+            t(k0) + t(u0)
+        } else {
+            0
+        };
+        CloseHandle(h);
+        if teb == 0 || !crate::gpu::shader::readable(teb + 0x328, 8) {
+            return None;
+        }
+        let frame = *((teb + 0x328) as *const usize);
+        if frame == 0 || !crate::gpu::shader::readable(frame, 0xa8) {
+            return None;
+        }
+        let r = |o: usize| *((frame + o) as *const u64);
+        #[repr(align(16))]
+        struct Aligned(CONTEXT);
+        let mut c: Aligned = std::mem::zeroed();
+        c.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+        c.0.Rax = r(0);
+        c.0.Rbx = r(0x8);
+        c.0.Rcx = r(0x10);
+        c.0.Rdx = r(0x18);
+        c.0.Rsi = r(0x20);
+        c.0.Rdi = r(0x28);
+        c.0.R8 = r(0x30);
+        c.0.R9 = r(0x38);
+        c.0.R10 = r(0x40);
+        c.0.R11 = r(0x48);
+        c.0.R12 = r(0x50);
+        c.0.R13 = r(0x58);
+        c.0.R14 = r(0x60);
+        c.0.R15 = r(0x68);
+        c.0.Rip = r(0x70);
+        c.0.Rsp = r(0x88);
+        c.0.Rbp = r(0x98);
+        let (rip, rsp) = (c.0.Rip as usize, c.0.Rsp as usize);
+        if rip == 0 || !crate::gpu::shader::readable(rsp, 8) {
+            return None;
+        }
+        let mut scanned = Vec::new();
+        for k in 0..4096usize {
+            let at = rsp + 8 * k;
+            if !crate::gpu::shader::readable(at, 8) {
+                break;
+            }
+            let v = (at as *const usize).read_unaligned();
+            if modules::image_base_for_addr(v).is_some() || modules::describe_address(v).contains('+') {
+                if scanned.last() != Some(&v) {
+                    scanned.push(v);
+                }
+                if scanned.len() == n {
+                    break;
+                }
+            }
+        }
+        let frames = unwind(&mut c.0, n);
+        Some((rip, rsp, frames, scanned, cpu_ms))
+    }
 }
 
 /// `XCL_THREAD_DUMP_AT`: every other thread of the process stopped for a moment – where it is

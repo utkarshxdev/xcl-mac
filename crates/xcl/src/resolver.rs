@@ -316,6 +316,12 @@ pub fn resolve_import(dll: &str, what: &ImportName, importer: &str, delay: bool)
     let key = dll_key(dll);
     let (mut addr, source) = resolve_inner(&key, what, 0);
     crate::xlog_debug!("import {importer}: {key}!{what} → {source:?}");
+    // (local diagnostic `XCL_WATCH_WAITS`) the title's waits are wrapped
+    if let ImportName::Name { name, .. } = what {
+        if let Some(w) = crate::waitwatch::wrap(name, addr) {
+            addr = w;
+        }
+    }
     if let Some(f) = trace_filter() {
         if f.wants(&key, &fname(what), &source) {
             addr = crate::hle::d3d12x::guard::make_call_tracer(addr, format!("{key}!{what}"));
@@ -412,6 +418,15 @@ pub fn load_library(name: &str) -> Option<usize> {
 /// GetProcAddress as seen by the game. Missing functions return None (no stub) so
 /// that optional-API probing works.
 pub fn get_proc_address(h: usize, what: &ImportName) -> Option<usize> {
+    let a = get_proc_address_raw(h, what)?;
+    // (local diagnostic `XCL_WATCH_WAITS`: the STL looks WaitOnAddress up at run time)
+    match what {
+        ImportName::Name { name, .. } => Some(crate::waitwatch::wrap(name, a).unwrap_or(a)),
+        ImportName::Ordinal(_) => Some(a),
+    }
+}
+
+fn get_proc_address_raw(h: usize, what: &ImportName) -> Option<usize> {
     let reg = registry();
     if let Some(name) = modules::hle_name_by_handle(h) {
         let r = match reg.module_by_name(&name).or_else(|| reg.hle_for(&name)) {

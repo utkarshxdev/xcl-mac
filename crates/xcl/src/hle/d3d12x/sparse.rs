@@ -747,6 +747,7 @@ impl State {
     /// Map `tiles` (tile addresses) of `res` (starting at `res_base`) onto pool tiles,
     /// batched per pool heap with contiguous runs merged into single regions.
     unsafe fn map_tiles(&self, res: &ID3D12Resource, res_base: usize, tiles: &[(usize, (u32, u32))]) {
+        let _ops = super::d3d_ops();
         if tiles.is_empty() {
             return;
         }
@@ -796,6 +797,7 @@ impl State {
     }
 
     unsafe fn unmap_tiles(&self, res: &ID3D12Resource, res_base: usize, tiles: &[usize]) {
+        let _ops = super::d3d_ops();
         if tiles.is_empty() {
             return;
         }
@@ -899,7 +901,10 @@ impl State {
             return;
         }
         let _ = self.fence.SetEventOnCompletion(target, self.event);
-        windows::Win32::System::Threading::WaitForSingleObject(self.event, 5000);
+        {
+            let _held = crate::waitwatch::xcl(crate::waitwatch::X_SPARSE, target);
+            windows::Win32::System::Threading::WaitForSingleObject(self.event, 5000);
+        }
         if self.fence.GetCompletedValue() < target {
             crate::xlog_warn!("sparse: the queue has not reached fence value {target} after 5 s (at {})", self.fence.GetCompletedValue());
         }
@@ -940,6 +945,7 @@ impl State {
     /// Close and submit upload slot `idx` asynchronously (NO CPU wait — callers order GPU work
     /// via `queue.Wait(&self.fence, self.value)`).
     unsafe fn submit_slot(&mut self, idx: usize) {
+        let ops = super::d3d_ops();
         let closed = self.slots[idx].list.Close().is_ok();
         if closed {
             if let Ok(l) = self.slots[idx].list.cast::<ID3D12CommandList>() {
@@ -949,6 +955,7 @@ impl State {
             }
         }
         self.signal();
+        drop(ops);
         self.slots[idx].fence_val = self.value;
         if self.ring_write > self.ring_submitted {
             self.inflight.push_back((self.value, self.ring_write));
@@ -1092,6 +1099,7 @@ impl State {
         let flush_and_copy = |s: &mut State, open: &mut bool, pending: &mut Vec<(usize, usize, usize)>, used: &mut usize, p: *mut u8| {
             if *open {
                 *open = false;
+                let ops = super::d3d_ops();
                 if s.rb_list.Close().is_ok() {
                     if let Ok(l) = s.rb_list.cast::<ID3D12CommandList>() {
                         super::title_textures::own_work(|| {
@@ -1100,6 +1108,7 @@ impl State {
                     }
                 }
                 s.signal();
+                drop(ops);
                 s.rb_last_fence = s.value;
                 s.wait_for(s.value);
                 s.reclaim_ring();
@@ -1147,11 +1156,15 @@ impl State {
                 let chunk = (n - done).min(READBACK_STAGING - used).min(to_tile_end).min(to_win_end);
                 if !open {
                     self.wait_for(self.rb_last_fence);
+                    let _ops = super::d3d_ops();
                     let _ = self.rb_alloc.Reset();
                     let _ = self.rb_list.Reset(&self.rb_alloc, None);
                     open = true;
                 }
-                self.rb_list.CopyBufferRegion(&rb, used as u64, &self.windows[wi].1, (cur - b) as u64, chunk as u64);
+                {
+                    let _ops = super::d3d_ops();
+                    self.rb_list.CopyBufferRegion(&rb, used as u64, &self.windows[wi].1, (cur - b) as u64, chunk as u64);
+                }
                 pending.push((cur, used, chunk));
                 used += chunk;
                 done += chunk;
@@ -1372,6 +1385,7 @@ pub unsafe fn readback_after_execute(queue: &ID3D12CommandQueue, ranges: &[(usiz
     s.rb_value += 1;
     let v = s.rb_value;
     if queue.Signal(&s.rb_fence, v).is_ok() {
+        crate::waitwatch::note_gpu_wait("sparse readback", s.queue.as_raw() as usize, &s.rb_fence, v);
         let _ = s.queue.Wait(&s.rb_fence, v);
     }
     s.readback_ranges(&merged);
@@ -1691,6 +1705,7 @@ pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: 
     s.scratch_runs = dirty_runs;
     let q = queue.as_raw() as usize;
     if s.value > 0 && s.waited.get(&q).copied().unwrap_or(0) < s.value {
+        crate::waitwatch::note_gpu_wait("sparse uploads", q, &s.fence, s.value);
         let _ = queue.Wait(&s.fence, s.value);
         s.waited.insert(q, s.value);
     }

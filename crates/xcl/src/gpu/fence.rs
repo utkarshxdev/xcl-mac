@@ -73,6 +73,7 @@ pub(crate) unsafe fn wait(
     }
     let start = Instant::now();
     let mut remaining = timeout_ms;
+    let _held = crate::waitwatch::xcl(crate::waitwatch::X_GPU_FENCE, target);
     loop {
         let status = WaitForSingleObject(event, remaining);
         let error = (status == WAIT_FAILED).then(Error::from_thread);

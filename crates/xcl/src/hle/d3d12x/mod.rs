@@ -255,3 +255,49 @@ pub unsafe extern "system" fn D3D12ConfigureVirtualMemoryX(config: *const c_void
     }
     S_OK
 }
+
+/// (diagnostic `XCL_WATCH_WAITS`) title fences whose completed value lags what a queue was told.
+pub fn fences_pending() -> String {
+    fence_x::pending_summary()
+}
+
+/// (diagnostic `XCL_WATCH_WAITS`) pipelines built and failed.
+pub fn pso_probe() -> String {
+    pso_async::probe_line()
+}
+
+/// Local experiment (`XCL_SERIALIZE_TILES=1`, off by default; a Mac only): XCL's tile mappings
+/// (`vram`, `sparse`) and its submissions to D3DMetal (sparse uploads and readbacks, title
+/// texture uploads, the title's ExecuteCommandLists) one at a time. GTA VI 1.0.2.1 stopped at
+/// its first loading screen with its render thread inside D3DMetal on the sparse readback
+/// queue and its streaming thread inside D3DMetal unmapping tiles, both held for good in a
+/// wait of D3DMetal's own. Serializing these did not keep it from stopping (it stopped with
+/// both threads outside them): kept as a switch. Reentrant on a thread; CPU waits for the GPU
+/// stay outside.
+pub(crate) struct D3dOps(Option<std::sync::MutexGuard<'static, ()>>, bool);
+
+impl Drop for D3dOps {
+    fn drop(&mut self) {
+        if self.1 {
+            D3D_OPS_DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+}
+
+thread_local! {
+    static D3D_OPS_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn d3d_ops() -> D3dOps {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if !*ON.get_or_init(|| crate::util::mac_host() && std::env::var("XCL_SERIALIZE_TILES").is_ok_and(|v| v.trim() == "1")) {
+        return D3dOps(None, false);
+    }
+    let outer = D3D_OPS_DEPTH.with(|d| {
+        let v = d.get();
+        d.set(v + 1);
+        v == 0
+    });
+    D3dOps(outer.then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner())), true)
+}

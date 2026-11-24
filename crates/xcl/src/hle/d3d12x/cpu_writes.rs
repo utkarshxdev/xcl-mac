@@ -368,6 +368,7 @@ pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
         if let Some(d) = &done {
             // the queue goes on (and the title's own later signals complete) only once the
             // worker has done this submission's copy
+            crate::waitwatch::note_gpu_wait("cpu copy landed", queue as usize, d, entry.value);
             if q.Wait(d, entry.value).is_err() {
                 crate::xlog_warn!("D3D12.X: CPU copy: the queue cannot wait for it (Wait failed) – it may be seen late");
             } else {

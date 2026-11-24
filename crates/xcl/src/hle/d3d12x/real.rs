@@ -1671,6 +1671,7 @@ unsafe extern "system" fn res_map(this: *mut c_void, sub: u32, range: *const c_v
 /// WriteToSubresource(subresource, box, data, row pitch, depth pitch): the CPU writing texels.
 /// Every console resource is CPU-visible memory, a PC texture only in a CPU-visible heap.
 unsafe extern "system" fn res_write_to_subresource(this: *mut c_void, sub: u32, dst_box: *const D3D12_BOX, data: *const c_void, row_pitch: u32, depth_pitch: u32) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("real::res_write_to_subresource");
     if let Some(a) = traced_res(this as usize) {
         crate::xlog_info!("[trace] WriteToSubresource into the resource at {a:#x} ({this:p}), subresource {sub}, row pitch {row_pitch}; from {}", crate::hle::kernelx::callers(1));
     }
@@ -2081,6 +2082,7 @@ unsafe fn note_small_view(kind: &str, res: *mut c_void) {
 /// (`desc::cbv_words`; unified memory, anything else gets an empty V#). No PC CBV: translated
 /// shaders read buffers through `mem`.
 unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC, cpu: u64) {
+    let _xcl_api = crate::waitwatch::api("real::dev_create_cbv_x");
     let Some(slot) = super::console_heap::slot(cpu).filter(|s| !s.sampler) else {
         let f: unsafe extern "system" fn(*mut c_void, *const D3D12_CONSTANT_BUFFER_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 17));
         return f(this, desc, cpu);
@@ -2150,6 +2152,7 @@ fn note_mixed_copy() {
 
 /// #24 CopyDescriptorsSimple(n, dst, src, type)
 unsafe extern "system" fn dev_copy_descriptors_simple_x(this: *mut c_void, n: u32, dst: u64, src: u64, ty: u32) {
+    let _xcl_api = crate::waitwatch::api("real::dev_copy_descriptors_simple_x");
     let ty = pc_heap_type(ty);
     note_copy_call("CopyDescriptorsSimple", n, dst, src);
     if copy_console_slots(this, n, dst, src, ty) {
@@ -2166,6 +2169,7 @@ unsafe extern "system" fn dev_copy_descriptors_simple_x(this: *mut c_void, n: u3
 /// #23 CopyDescriptors(dst ranges, src ranges, type): range by range over console slots.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, nd: u32, dsts: *const u64, dsizes: *const u32, ns: u32, srcs: *const u64, ssizes: *const u32, ty: u32) {
+    let _xcl_api = crate::waitwatch::api("real::dev_copy_descriptors_x");
     let ty = pc_heap_type(ty);
     note_copy_call("CopyDescriptors", nd, if dsts.is_null() { 0 } else { *dsts }, if srcs.is_null() { 0 } else { *srcs });
     use super::console_heap::{slot, SAMPLER_SLOT, SLOT};
@@ -2208,6 +2212,7 @@ unsafe extern "system" fn heap_release(this: *mut c_void) -> u32 {
 
 /// #21 CreateDepthStencilView: the console's view formats as the PC's (`pc_view_format`).
 unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, cpu: u64) {
+    let _xcl_api = crate::waitwatch::api("real::dev_create_dsv_x");
     note_traced_view("DSV", res, "");
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DEPTH_STENCIL_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 21));
     let mut copy = desc.as_ref().copied();
@@ -2321,6 +2326,7 @@ fn pc_srv(rd: &D3D12_RESOURCE_DESC, v: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>)
 }
 
 unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, cpu: u64) {
+    let _xcl_api = crate::waitwatch::api("real::dev_create_srv_x");
     note_small_view("SRV", res);
     note_traced_view("SRV", res, "");
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
@@ -2360,8 +2366,14 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
     // view becomes the cube array of that one cube (a dimension mismatch is undefined in D3D12)
     let cube = desc.as_ref().and_then(cube_as_cube_array);
     let desc = cube.as_ref().map_or(desc, |v| v as *const _);
-    f(this, res, desc, slot.pc_srv);
-    super::console_heap::publish(&slot, false);
+    {
+        let _xcl_api = crate::waitwatch::api("real::dev_create_srv_x: the PC's CreateShaderResourceView");
+        f(this, res, desc, slot.pc_srv);
+    }
+    {
+        let _xcl_api = crate::waitwatch::api("real::dev_create_srv_x: console_heap::publish");
+        super::console_heap::publish(&slot, false);
+    }
     super::console_heap::note_resource(&slot, res as usize);
     if super::present::trace_frame() && super::title_textures::address(res as usize).is_some() {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -2464,6 +2476,7 @@ unsafe fn resource_at(this: *mut c_void, desc: *const u8, va: u64) -> *mut c_voi
 /// device #70 (a retail game): a shader resource view of memory, without a resource object:
 /// (resource desc, { the PC's SRV desc; GPU address @0x28; … }, destination).
 unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdesc: *const u8, view: *const u8, cpu: u64) {
+    let _xcl_api = crate::waitwatch::api("real::dev_create_srv_at_x");
     if view.is_null() || !crate::gpu::shader::readable(view as usize, 0x40) {
         return;
     }
@@ -2482,6 +2495,7 @@ unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdesc: *const u
 /// device #71: the same for an unordered access view ({ the PC's UAV desc; GPU address @0x28;
 /// the counter's address @0x30; … }).
 unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdesc: *const u8, view: *const u8, cpu: u64) {
+    let _xcl_api = crate::waitwatch::api("real::dev_create_uav_at_x");
     if view.is_null() || !crate::gpu::shader::readable(view as usize, 0x40) {
         return;
     }
@@ -2513,6 +2527,7 @@ fn buffer_words_at(va: u64, format: windows::Win32::Graphics::Dxgi::Common::DXGI
 }
 
 unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, cpu: u64) {
+    let _xcl_api = crate::waitwatch::api("real::dev_create_uav_x");
     note_small_view("UAV", res);
     note_traced_view("UAV", res, "");
     // the view's format as the PC's for the resource (B5G5R5A1 of a target made R8G8B8A8,
@@ -2722,6 +2737,7 @@ pub(super) unsafe extern "system" fn dev_create_command_list_x(this: *mut c_void
 }
 
 unsafe extern "system" fn dev_create_compute_pso_x(this: *mut c_void, desc: *const c_void, a: usize, b: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("real::dev_create_compute_pso_x");
     if a != 0 || b != 0 {
         crate::xlog_warn!("CreateComputePipelineState (console, slot 62): unknown parameters {a:#x} {b:#x} ignored");
     }
@@ -2858,6 +2874,7 @@ macro_rules! as_usize {
 /// command list's vtable pointer on Close; adopt the runtime's new state vtable so
 /// subsequent Reset and console calls dispatch through the current native table.
 unsafe extern "system" fn cl_close(this: *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("real::cl_close");
     super::list_x::before_close(this);
     let ext = *(this as *const usize);
     let f: RefFn = std::mem::transmute(orig_fn(this, slot_of(this, "Close")));
@@ -5398,6 +5415,7 @@ unsafe extern "system" fn dev_create_root_signature(this: *mut c_void, mask: u32
 // ---------------------------------------------------------------------------------------
 
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const c_void, handle: usize) {
+    let _xcl_api = crate::waitwatch::api("real::dev_create_rtv");
     note_small_view("RTV", res);
     note_traced_view("RTV", res, "");
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, usize);
@@ -5677,6 +5695,7 @@ unsafe fn queue_dispatch(slot: usize, this: *mut c_void, a1: usize, a2: usize, a
                 } else {
                     super::fence_x::note_queue_wait(a1, a2 as u64);
                     super::list_x::note_title_queue_wait(this as usize, a1, a2 as u64);
+                    crate::waitwatch::note_gpu_wait_raw("title queue Wait", this as usize, a1, a2 as u64);
                 }
             }
             hr as u32 as usize
@@ -5788,6 +5807,7 @@ unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT
 }
 
 unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lists: *const *mut c_void) {
+    let _xcl_api = crate::waitwatch::api("real::q_execute_command_lists");
     type F = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let f: F = std::mem::transmute(orig_fn(this, slot_of(this, "ExecuteCommandLists")));
     if n == 0 || lists.is_null() {
@@ -5814,7 +5834,10 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     }
     super::list_x::note_queue_for_lists(this as usize, &mapped);
     super::list_x::execute_with_waits_on(this, &mapped, |chunk| {
-        f(this, chunk.len() as u32, chunk.as_ptr());
+        {
+            let _ops = super::d3d_ops();
+            f(this, chunk.len() as u32, chunk.as_ptr());
+        }
         super::alloc_pool::executed(this, chunk);
         super::list_x::signal_write64_fences(this, chunk);
         super::list_x::readback_sparse_writes(this, chunk);

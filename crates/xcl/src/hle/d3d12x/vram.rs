@@ -308,6 +308,7 @@ impl Pages {
 
     /// Map every tile of `res` (`tiles[i]`: overall tile i) – one call per pool heap.
     unsafe fn map(&mut self, res: &ID3D12Resource, tiles: &[Tile]) {
+        let _ops = super::d3d_ops();
         let mut heaps: Vec<u32> = tiles.iter().map(|t| t.0).collect();
         heaps.sort_unstable();
         heaps.dedup();
@@ -338,6 +339,7 @@ impl Pages {
     /// Unmap every tile of `res` (`D3D12_TILE_RANGE_FLAG_NULL`) so its unshared tiles can return
     /// to the pool even while the title keeps the COM object alive.
     unsafe fn unmap(&mut self, res: &ID3D12Resource, total: u32) {
+        let _ops = super::d3d_ops();
         let coord = D3D12_TILED_RESOURCE_COORDINATE::default();
         let region = D3D12_TILE_REGION_SIZE { NumTiles: total, UseBox: false.into(), ..Default::default() };
         let flag = D3D12_TILE_RANGE_FLAG_NULL;
@@ -600,6 +602,7 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
     let Some(Some(pages)) = g.get_mut(&(dev.as_raw() as usize)) else { return };
     let key = queue.as_raw() as usize;
     if pages.waited.get(&key).copied().unwrap_or(0) < pages.value {
+        crate::waitwatch::note_gpu_wait("vram pages", key, &pages.fence, pages.value);
         let _ = queue.Wait(&pages.fence, pages.value);
         pages.waited.insert(key, pages.value);
     }

@@ -157,6 +157,7 @@ const MAX_BATCHES: usize = 1 << 16;
 /// XMemMapPhysicalPagesScatter got in the CPU range in the call before. The result is not
 /// looked at.
 pub(super) unsafe fn update(n: u32, batches: *const u8, pool: usize, arg: u32) {
+    let _xcl_api = crate::waitwatch::api("gpu_views::update");
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
     // `XCL_GPU_PAGE_MAPPINGS=0`: the calls are not kept – a GPU view is read by the pairing of
     // the two reservations alone (`kernelx::mirrors`), to compare the two

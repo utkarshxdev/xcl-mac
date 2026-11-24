@@ -108,6 +108,7 @@ fn queue() -> &'static Mutex<mpsc::Sender<Arc<Pending>>> {
                 // (None: a bind took it and builds it itself)
                 let job = p.job.lock().unwrap().take();
                 if let Some(job) = job {
+                    let _held = crate::waitwatch::xcl(crate::waitwatch::X_BUILD_WORKER, Arc::as_ptr(&p) as u64);
                     complete(&p, job());
                 }
             });
@@ -478,8 +479,10 @@ fn resolve_wait_for(pso: usize, budget: Option<std::time::Duration>) -> usize {
     let job = p.job.lock().unwrap().take();
     if let Some(job) = job {
         p.note_queued();
+        let _held = crate::waitwatch::xcl(crate::waitwatch::X_BUILD_HERE, pso as u64);
         complete(&p, job());
     }
+    let _held = crate::waitwatch::xcl(crate::waitwatch::X_PIPELINE_WAIT, pso as u64);
     let mut done = p.done.lock().unwrap();
     while !*done {
         done = p.cv.wait(done).unwrap();
@@ -519,7 +522,9 @@ fn resolve_within(p: &Arc<Pending>, pso: usize, budget: std::time::Duration) -> 
     if p.late.load(Ordering::Acquire) {
         return pso;
     }
+    let held = crate::waitwatch::xcl(crate::waitwatch::X_PIPELINE_WAIT, pso as u64);
     let (done, _) = p.cv.wait_timeout_while(p.done.lock().unwrap(), budget, |d| !*d).unwrap();
+    drop(held);
     if *done {
         return built(p);
     }
@@ -566,4 +571,9 @@ pub fn is_pending(pso: usize) -> bool {
 /// (built in the background, failed, still building)
 pub fn counts() -> (usize, usize, usize) {
     (BUILT.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed), BUILDING.load(Ordering::Relaxed))
+}
+
+/// (diagnostic `XCL_WATCH_WAITS`) pipelines built, failed and queued so far.
+pub fn probe_line() -> String {
+    format!("pipelines: {} built, {} failed", BUILT.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed))
 }

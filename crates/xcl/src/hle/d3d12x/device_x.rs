@@ -175,6 +175,7 @@ pub(super) unsafe extern "system" fn create_shader_cache_session_x(
 /// the desc is a PC D3D12_GRAPHICS_PIPELINE_STATE_DESC with console shaders; the extensions
 /// are not modelled
 pub(super) unsafe extern "system" fn create_graphics_pso_x(this: *mut c_void, desc: *const c_void, extensions: u32, _ext: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("device_x::create_graphics_pso_x");
     static N: AtomicU64 = AtomicU64::new(0);
     if extensions != 0 && once(&N, 1) {
         crate::xlog_info!("D3D12.X: CreateGraphicsPipelineStateX with {extensions} extension(s) – not modelled");
@@ -607,6 +608,7 @@ pub(super) unsafe extern "system" fn create_derived_pso_x(this: *mut c_void, bas
 
 /// device #86 CreatePipelineState(stream desc, riid, pipeline)
 pub(super) unsafe extern "system" fn create_pipeline_state_x(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("device_x::create_pipeline_state_x");
     real::dev_create_pipeline_state(this, desc, riid, ppv)
 }
 
@@ -986,6 +988,7 @@ fn note_alias(va: usize, x: &[u8; 0x38]) {
 /// memory (placed in its UMA heap); a texture gets a PC texture kept in step with the memory
 /// (`title_textures`: detiled as the console lays it out, uploaded again after CPU writes).
 pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void, va: u64, desc: *const u8, state: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("device_x::create_placed_resource_x");
     static N: AtomicU64 = AtomicU64::new(0);
     if desc.is_null() || ppv.is_null() || !crate::gpu::shader::readable(desc as usize, 0x38) {
         return E_INVALIDARG;
@@ -1084,6 +1087,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
 /// device #133 (a retail game): CreatePlacedResourceX with a barrier layout (D3D12_BARRIER_LAYOUT, seen:
 /// 0xFFFFFFFF = undefined for a buffer) in the initial state's place.
 pub(super) unsafe extern "system" fn create_placed_resource_layout_x(this: *mut c_void, va: u64, desc: *const u8, layout: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("device_x::create_placed_resource_layout_x");
     real::note_newer_device_method(133);
     create_placed_resource_x(this, va, desc, layout_state(layout), clear, riid, ppv)
 }

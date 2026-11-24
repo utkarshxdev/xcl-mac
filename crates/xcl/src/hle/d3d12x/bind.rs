@@ -648,6 +648,7 @@ pub(super) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y:
 /// #59 ExecuteIndirect(signature, max count, arguments, offset, count buffer, offset): with a
 /// translated pipeline, on XCL's ABI with the kept root arguments and any per-command updates.
 pub(super) unsafe extern "system" fn execute_indirect(this: *mut c_void, sig: usize, max: u32, args: usize, args_off: u64, count_buf: usize, count_off: u64) {
+    let _xcl_api = crate::waitwatch::api("bind::execute_indirect");
     type F = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
     let pc: F = std::mem::transmute(super::real::orig_fn(this, 59));
     let raw_pso = with(this, |s| s.pso);
@@ -1212,6 +1213,7 @@ pub(super) unsafe extern "system" fn set_pipeline_state(this: *mut c_void, pso: 
 
 /// #14 Dispatch: with a translated pipeline, on XCL's ABI with the kept root arguments
 pub(super) unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    let _xcl_api = crate::waitwatch::api("bind::dispatch");
     let pso = super::pso_async::resolve_wait(with(this, |s| s.pso));
     let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
     if !super::real::is_translated_compute(pso) {
@@ -1345,7 +1347,11 @@ unsafe fn translated_dispatch(this: *mut c_void, list: &ID3D12GraphicsCommandLis
     if super::present::trace_frame() {
         trace_fullscreen(this, pso, [x, y, z]);
     }
-    bind_abi(this, list, pso, false)?;
+    {
+        let _xcl_api = crate::waitwatch::api("bind::translated_dispatch: bind_abi");
+        bind_abi(this, list, pso, false)?;
+    }
+    let _xcl_api = crate::waitwatch::api("bind::translated_dispatch: the PC's Dispatch");
     list.Dispatch(x, y, z);
     Ok(())
 }
@@ -1362,6 +1368,7 @@ unsafe fn bind_abi_before<T>(
     before: impl FnOnce(Option<&Layout>, usize, &[u8], &[u32], &ID3D12RootSignature) -> Result<T, String>,
 ) -> Result<T, String> {
     if crate::util::mac_host() {
+        let _xcl_api = crate::waitwatch::api("bind::bind_abi: sync_recording_backing");
         sync_recording_backing(this);
     }
     let u = crate::gpu::uma::get().ok_or("no unified memory")?;
@@ -1372,9 +1379,13 @@ unsafe fn bind_abi_before<T>(
     if first == 0 && u.shadowed() {
         return Err("window 0 of unified memory has no buffer on the GPU".into());
     }
-    let (layout, args) = with(this, |s| if gfx { (s.layout_gfx.clone(), s.args_gfx.clone()) } else { (s.layout.clone(), s.args.clone()) });
+    let (layout, args) = {
+        let _xcl_api = crate::waitwatch::api("bind::bind_abi: the list's state (args)");
+        with(this, |s| if gfx { (s.layout_gfx.clone(), s.args_gfx.clone()) } else { (s.layout.clone(), s.args.clone()) })
+    };
     // 32-bit console addresses: window 0; pieces of the list's arena (not a 64 KiB grain each)
     let copy = |bytes: &[u8]| -> Result<usize, String> {
+        let _xcl_api = crate::waitwatch::api("bind::bind_abi: arena.take");
         let p = with(this, |s| s.arena.take(u, bytes.len().max(16), 256, &mut s.uma)).ok_or("unified memory is full")?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
         Ok(p as usize)
@@ -1382,7 +1393,10 @@ unsafe fn bind_abi_before<T>(
     // a pipeline still being built in the background is waited for
     let real = super::pso_async::resolve_wait(pso);
     // a compute shader takes no more arguments from registers than it has (`inline_for`)
-    let user_sgprs = if gfx { None } else { super::real::pso_user_sgprs(real) };
+    let user_sgprs = {
+        let _xcl_api = crate::waitwatch::api("bind::bind_abi: pso_user_sgprs");
+        if gfx { None } else { super::real::pso_user_sgprs(real) }
+    };
     let inline = layout.as_ref().map_or(0, |l| if gfx { l.inline_gfx } else { console_list::inline_for(l, user_sgprs) } as usize).min(args.len());
     let table_at = copy(&args[inline..])?;
     let mut io = match layout.as_ref() {
@@ -1395,12 +1409,18 @@ unsafe fn bind_abi_before<T>(
     let io_at = copy(&io.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
     let res_at = copy(&[0u8; 256])?;
     let va = |p: usize| super::real::uma_va_of(p).unwrap_or(first);
-    let rs = super::real::pso_root_signature(real).or_else(|| super::real::abi_rs_cached().map(|p| p as usize)).ok_or("no XCL ABI root signature")?;
+    let rs = {
+        let _xcl_api = crate::waitwatch::api("bind::bind_abi: root signature lookup");
+        super::real::pso_root_signature(real).or_else(|| super::real::abi_rs_cached().map(|p| p as usize)).ok_or("no XCL ABI root signature")?
+    };
     let rs = rs as *mut c_void;
     let rs = ID3D12RootSignature::from_raw_borrowed(&rs).ok_or("root signature")?;
     let pc = real as *mut c_void;
     let pc = ID3D12PipelineState::from_raw_borrowed(&pc).ok_or("pipeline")?;
-    let value = before(layout.as_deref(), inline, &args, &io, rs)?;
+    let value = {
+        let _xcl_api = crate::waitwatch::api("bind::bind_abi: before()");
+        before(layout.as_deref(), inline, &args, &io, rs)?
+    };
     let views = [va(io_at), va(res_at)].into_iter().chain((0..4).map(|k| windows.get(k).copied().unwrap_or(first)));
     if gfx {
         list.SetGraphicsRootSignature(rs);
@@ -1408,11 +1428,13 @@ unsafe fn bind_abi_before<T>(
             list.SetGraphicsRootUnorderedAccessView(k as u32, v);
         }
     } else {
+        let _xcl_api = crate::waitwatch::api("bind::bind_abi: the PC's SetComputeRootSignature / root UAVs");
         list.SetComputeRootSignature(rs);
         for (k, v) in views.enumerate() {
             list.SetComputeRootUnorderedAccessView(k as u32, v);
         }
     }
+    let _xcl_api = crate::waitwatch::api("bind::bind_abi: the PC's SetPipelineState");
     list.SetPipelineState(pc);
     Ok(value)
 }
