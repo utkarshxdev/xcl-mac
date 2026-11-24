@@ -403,7 +403,19 @@ const HELPERS_SIZE: usize = 0x1_0000;
 /// Serialises site patching; `XCL_ISA_REDIRECT=0` turns it off (every use then traps).
 static PATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static REDIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// A thread was once stepped into a CLZERO loop's body (`emulate_console_only`'s fallback): a
+/// loop redirected after that could have that thread return into the call's bytes, so none is.
+static CLZERO_LOOP_STEPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WATCHDOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `XCL_PATCH_MWAITX=1`: a MONITORX site becomes a 3-byte NOP and an MWAITX site PAUSE; NOP after
+/// their first use (`patch_in_place`), instead of trapping at every use. Off by default: a trap
+/// under Rosetta costs tens of microseconds, which a title's MONITORX / MWAITX wait loop then
+/// spends waiting (GTA VI's, about 20 a second); patched, the loop spins a whole core.
+fn patch_mwaitx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_PATCH_MWAITX").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// Free address space for helpers within reach of a `call rel32` from `near`: the nearest
 /// `size` bytes (a multiple of 64 KiB) above it, else below; committed, readable, writable and
@@ -483,6 +495,9 @@ unsafe fn redirect(site: usize, code: &[u8], t: &isa::Thunk, helper: &[u8; isa::
         if std::slice::from_raw_parts(site as *const u8, n) != code {
             return true;
         }
+        if t.op == isa::Op::ClzeroLoop && CLZERO_LOOP_STEPPED.load(Ordering::Acquire) {
+            return false;
+        }
         let mut pool = HELPERS.load(Ordering::Relaxed);
         if pool == 0 {
             pool = alloc_near(site, HELPERS_SIZE).max(1);
@@ -526,6 +541,61 @@ unsafe fn redirect(site: usize, code: &[u8], t: &isa::Thunk, helper: &[u8; isa::
     })();
     PATCHING.store(false, Ordering::Release);
     done
+}
+
+/// Replaces the instruction `old` at `site` by `new` of the same length (instruction boundaries
+/// stay where they are), in one locked 16-byte compare-exchange of the aligned block holding it –
+/// a thread sees the old instruction or the new one, never a mix. `true`: replaced.
+unsafe fn patch_in_place(site: usize, old: &[u8], new: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let n = old.len();
+    let block = site & !15;
+    let off = site - block;
+    if n != new.len() || n == 0 || off + n > 16 || !REDIRECT.load(Ordering::Relaxed) {
+        return false;
+    }
+    if PATCHING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    let mut prot = 0u32;
+    let mut done = false;
+    if VirtualProtect(block as *const _, 16, PAGE_EXECUTE_READWRITE, &mut prot) != 0 {
+        let cur = std::ptr::read_volatile(block as *const [u8; 16]);
+        if &cur[off..off + n] == old {
+            let mut want = cur;
+            want[off..off + n].copy_from_slice(new);
+            done = cas16(block as *mut u8, cur, want);
+        }
+        VirtualProtect(block as *const _, 16, prot, &mut prot);
+        FlushInstructionCache(GetCurrentProcess(), site as *const _, n);
+    }
+    PATCHING.store(false, Ordering::Release);
+    done
+}
+
+/// `lock cmpxchg16b` on the 16-byte aligned `p`.
+unsafe fn cas16(p: *mut u8, old: [u8; 16], new: [u8; 16]) -> bool {
+    let q = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+    let (old_lo, old_hi, new_lo, new_hi) = (q(&old[..8]), q(&old[8..]), q(&new[..8]), q(&new[8..]));
+    let ok: u64;
+    // RBX cannot be named: the new low quadword comes in RSI and is swapped into RBX around the
+    // instruction. Every operand is in a register named here – one LLVM chose could be RBX.
+    core::arch::asm!(
+        "xchg rbx, rsi",
+        "lock cmpxchg16b xmmword ptr [rdi]",
+        "sete r9b",
+        "movzx r9d, r9b",
+        "xchg rbx, rsi",
+        in("rdi") p,
+        inout("rsi") new_lo => _,
+        inout("rax") old_lo => _,
+        inout("rdx") old_hi => _,
+        in("rcx") new_hi,
+        out("r9") ok,
+    );
+    ok != 0
 }
 
 /// One log line per instruction kind, and one when emulation by exception turns out to be
@@ -575,8 +645,9 @@ unsafe extern "system" fn unsupported_insn_handler(info: *mut EXCEPTION_POINTERS
             return -1;
         }
     }
-    // likewise a CLWB site that became NOPs: a NOP does not raise this exception
-    if code.first() == Some(&0x90) {
+    // likewise a CLWB site that became NOPs, or a MONITORX / MWAITX site that became a NOP /
+    // PAUSE (`patch_in_place`): those do not raise this exception
+    if code.first() == Some(&0x90) || code.starts_with(&[0x0F, 0x1F, 0x00]) || code.starts_with(&[0xF3, 0x90, 0x90]) {
         return -1;
     }
     let mut helper = [0u8; isa::THUNK_MAX];
@@ -1000,10 +1071,21 @@ unsafe fn emulate_console_only(ctx: &mut windows_sys::Win32::System::Diagnostics
                 unsafe { VirtualProtect(rip as *const std::ffi::c_void, len, old, &mut old) };
             }
         }
-        ConsoleOnly::Monitorx => crate::waitwatch::note_monitorx(ctx.Rax),
+        ConsoleOnly::Monitorx => {
+            crate::waitwatch::note_monitorx(ctx.Rax);
+            // (`XCL_PATCH_MWAITX=1`) the bare instruction: a 3-byte NOP (`nop dword [rax]`) from now on
+            if patch_mwaitx() && code.starts_with(&[0x0F, 0x01, 0xFA]) && patch_in_place(rip, &[0x0F, 0x01, 0xFA], &[0x0F, 0x1F, 0x00]) {
+                note_insn(16, "MONITORX", true, rip);
+            }
+        }
         ConsoleOnly::Mwaitx => {
             crate::waitwatch::note_mwaitx(rip);
             std::hint::spin_loop();
+            // (`XCL_PATCH_MWAITX=1`) the bare instruction: PAUSE; NOP from now on (an MWAITX may
+            // return at once)
+            if patch_mwaitx() && code.starts_with(&[0x0F, 0x01, 0xFB]) && patch_in_place(rip, &[0x0F, 0x01, 0xFB], &[0xF3, 0x90, 0x90]) {
+                note_insn(17, "MWAITX", true, rip);
+            }
         }
         ConsoleOnly::Clzero => {
             // with an address-size prefix (0x67, among the prefixes before 0F 01 FC) the line
@@ -1039,9 +1121,28 @@ unsafe fn emulate_console_only(ctx: &mut windows_sys::Win32::System::Diagnostics
                     ctx.Rax = final_rax;
                     ctx.EFlags = cmp_eflags(ctx.EFlags, final_rax, end);
                 }
+                // an end not past the start: the do-while loop zeroes one line and leaves
+                _ if end <= start && start <= u64::MAX - 0x40 && is_writable(line, 64) => {
+                    std::ptr::write_bytes(line as *mut u8, 0, 64);
+                    ctx.Rax = start + 0x40;
+                    ctx.EFlags = cmp_eflags(ctx.EFlags, ctx.Rax, end);
+                }
                 _ if is_writable(line, 64) => {
                     // Fall back to stepping the single `clzero` (len - 9) so the title's own
-                    // `add / cmp / jb` runs natively for end <= start, huge/wrapping, or partial ranges.
+                    // `add / cmp / jb` runs natively for huge/wrapping or partial ranges.
+                    // Not into a loop another thread has redirected meanwhile (the call's bytes are
+                    // there now: run the site again), and no loop is redirected after this.
+                    while PATCHING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                        std::hint::spin_loop();
+                    }
+                    let still = std::slice::from_raw_parts((rip + len - 12) as *const u8, 3) == [0x0F, 0x01, 0xFC];
+                    if still {
+                        CLZERO_LOOP_STEPPED.store(true, Ordering::Release);
+                    }
+                    PATCHING.store(false, Ordering::Release);
+                    if !still {
+                        return -1;
+                    }
                     std::ptr::write_bytes(line as *mut u8, 0, 64);
                     step = len - 9;
                 }
@@ -1866,6 +1967,35 @@ pub fn start_probes() {
 mod tests {
     use super::*;
 
+    /// MONITORX / MWAITX replaced in place: the instruction across an 8-byte boundary (GTA VI's
+    /// MONITORX at +7 of its block) becomes the 3-byte NOP, its neighbours kept; a second try
+    /// finds the new bytes and leaves them; one past its 16-byte block is not touched.
+    #[test]
+    fn monitorx_and_mwaitx_are_replaced_in_place() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ};
+        unsafe {
+            let code = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(code, 0);
+            std::ptr::write_bytes(code as *mut u8, 0xCC, 0x40);
+            std::ptr::copy_nonoverlapping([0x0F, 0x01, 0xFA].as_ptr(), (code + 7) as *mut u8, 3);
+            std::ptr::copy_nonoverlapping([0x0F, 0x01, 0xFB].as_ptr(), (code + 0x10) as *mut u8, 3);
+            std::ptr::copy_nonoverlapping([0x0F, 0x01, 0xFB].as_ptr(), (code + 0x2E) as *mut u8, 3);
+            let mut old = 0u32;
+            windows_sys::Win32::System::Memory::VirtualProtect(code as *const _, 0x1000, PAGE_EXECUTE_READ, &mut old);
+            assert!(patch_in_place(code + 7, &[0x0F, 0x01, 0xFA], &[0x0F, 0x1F, 0x00]));
+            assert!(patch_in_place(code + 0x10, &[0x0F, 0x01, 0xFB], &[0xF3, 0x90, 0x90]));
+            assert!(!patch_in_place(code + 7, &[0x0F, 0x01, 0xFA], &[0x0F, 0x1F, 0x00]), "already replaced");
+            assert!(!patch_in_place(code + 0x2E, &[0x0F, 0x01, 0xFB], &[0xF3, 0x90, 0x90]), "across its 16-byte block");
+            let b = std::slice::from_raw_parts(code as *const u8, 0x40);
+            assert_eq!(b[..7], [0xCC; 7]);
+            assert_eq!(b[7..10], [0x0F, 0x1F, 0x00]);
+            assert_eq!(b[10..16], [0xCC; 6]);
+            assert_eq!(b[0x10..0x13], [0xF3, 0x90, 0x90]);
+            assert_eq!(b[0x2E..0x31], [0x0F, 0x01, 0xFB]);
+            VirtualFree(code as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
     #[test]
     fn bounded_cstr_stops_at_nul_limit_and_unreadable_memory() {
         unsafe {
@@ -1982,14 +2112,16 @@ mod tests {
             assert!(s[0x40..0xC0].iter().all(|&b| b == 0));
             assert!(s[0xC0..0x140].iter().all(|&b| b == 0xA5));
 
-            // 3) end <= start: executes the single first clzero line [0x40..0x80) and steps only 3 bytes so add/cmp/jb runs natively
+            // 3) end <= start: the do-while loop zeroes the single first line [0x40..0x80) and
+            // leaves – the whole loop is stepped, RAX one line on, the flags of its compare
             for end in [buf + 0x40, buf] {
                 std::ptr::write_bytes(buf as *mut u8, 0xA5, 0x140);
                 ctx = std::mem::zeroed();
                 (ctx.Rip, ctx.Rax, ctx.Rdx, ctx.EFlags) = (code as u64, (buf + 0x53) as u64, end as u64, 0x202);
                 assert_eq!(emulate_console_only(&mut ctx), -1);
-                assert_eq!(ctx.Rip, code as u64 + 3);
-                assert_eq!(ctx.Rax, (buf + 0x53) as u64);
+                assert_eq!(ctx.Rip, code as u64 + 12);
+                assert_eq!(ctx.Rax, (buf + 0x93) as u64);
+                assert_eq!(ctx.EFlags, cmp_eflags(0x202, (buf + 0x93) as u64, end as u64));
                 let s = std::slice::from_raw_parts(buf as *const u8, 0x140);
                 assert!(s[..0x40].iter().all(|&b| b == 0xA5));
                 assert!(s[0x40..0x80].iter().all(|&b| b == 0));

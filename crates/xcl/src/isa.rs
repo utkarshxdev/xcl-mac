@@ -58,6 +58,9 @@ pub enum Op {
     /// 0F 01 FC: zero the 64-byte line at RAX. Only `thunk` knows it (with the instruction
     /// that follows); `decode` leaves the lone instruction to the caller.
     Clzero,
+    /// A whole zeroing loop `clzero; add rax, 0x40; cmp rax, r64; jb -12` (12 bytes): only
+    /// `thunk` knows it – one helper runs the loop and returns past it.
+    ClzeroLoop,
 }
 
 impl Op {
@@ -70,6 +73,7 @@ impl Op {
             Op::Movntsd => "MOVNTSD",
             Op::InsertqImm => "INSERTQ",
             Op::Clzero => "CLZERO",
+            Op::ClzeroLoop => "CLZERO loop",
         }
     }
 }
@@ -297,7 +301,7 @@ pub unsafe fn exec<C: Cpu>(
             }
         }
         // emulated by `eh::emulate_console_only` (`insn`); here they are only redirected (`thunk`)
-        Op::InsertqImm | Op::Clzero => return false,
+        Op::InsertqImm | Op::Clzero | Op::ClzeroLoop => return false,
     }
     c.set_rip(next);
     true
@@ -352,6 +356,32 @@ impl Emit<'_> {
 ///   whose flags are the ones the loop branch reads.
 pub fn thunk(c: &[u8], out: &mut [u8; THUNK_MAX]) -> Option<Thunk> {
     let mut e = Emit { out, n: 0 };
+    // the whole loop `clzero; add rax, 0x40; cmp rax, r64; jb -12` (as `insn` decodes it): the
+    // call replaces the CLZERO and the helper returns 12 bytes past it, having run the loop –
+    // the same stores, the same RAX and the flags of the last compare. Nothing returns into
+    // the loop's body, so the bytes after the call are never run (see `eh::redirect`).
+    if let [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, rex @ (0x48 | 0x4C), 0x39, m, 0x72, 0xF4, ..] = c {
+        let end = ((m >> 3) & 7) | if *rex == 0x4C { 8 } else { 0 };
+        if m & 0xC7 == 0xC0 && end != 0 && end != 4 {
+            // two scratch registers (low ones, no REX.R/B) that are not the loop's end
+            let mut scratch = [1u8, 7, 6, 3, 2].into_iter().filter(|&r| r != end);
+            let (a, b) = (scratch.next()?, scratch.next()?);
+            e.put(&[0x48, 0x83, 0x04, 0x24, 0x07]); // add qword [rsp], 7: return past the loop
+            e.put(&[0x50 + a, 0x50 + b]); // push a; push b
+            e.put(&[0x31, 0xC0 | a << 3 | a]); // xor a32, a32
+            let top = e.n;
+            e.put(&[0x48, 0x89, 0xC0 | b]); // mov b, rax
+            e.put(&[0x48, 0x83, 0xE0 | b, 0xC0]); // and b, -64
+            for d in 0..8u8 {
+                e.put(&[0x48, 0x89, 0x40 | a << 3 | b, d * 8]); // mov [b + d*8], a
+            }
+            e.put(&c[3..10]); // add rax, 0x40; cmp rax, end
+            let rel = top as i64 - (e.n as i64 + 2);
+            e.put(&[0x72, rel as i8 as u8]); // jb top
+            e.put(&[0x58 + b, 0x58 + a, 0xC3]); // pop b; pop a; ret
+            return Some(Thunk { site_len: 5, len: e.n as u8, slot: None, op: Op::ClzeroLoop });
+        }
+    }
     if let [0x0F, 0x01, 0xFC, tail @ ..] = c {
         let t = match tail {
             [0x48, 0x83, 0xC0, 0x40, ..] => 4,
@@ -501,5 +531,78 @@ mod tests {
         // the CLZERO loop's site: clzero; add rax, 0x40 – seven bytes, eight stores
         let t = thunk(&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40], &mut out).unwrap();
         assert_eq!((t.op, t.site_len), (Op::Clzero, 7));
+    }
+
+    /// The whole CLZERO loop's helper, run: called from a site as the patch has it, it zeroes
+    /// the lines from RAX's on until RAX reaches the end register (at least one: a do-while
+    /// loop), leaves RAX there and the flags of the last compare, keeps every other register,
+    /// and returns 12 bytes past the call – with the end in RDX and in R10 (GTA VI's loops).
+    #[test]
+    fn clzero_loop_helper_runs_the_loop() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+        // not a loop: the jump goes elsewhere, the compare is with RSP, the CLZERO has a prefix
+        let mut out = [0u8; THUNK_MAX];
+        for c in [
+            [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF0],
+            [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xE0, 0x72, 0xF4],
+            [0x67, 0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72],
+        ] {
+            assert_ne!(thunk(&c, &mut out).map(|t| t.op), Some(Op::ClzeroLoop), "{c:02x?}");
+        }
+        unsafe {
+            let code = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as *mut u8;
+            let buf = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert!(!code.is_null() && buf != 0);
+            // (cmp rax, rdx / cmp rax, r10; the load of the end register)
+            let cases: [([u8; 3], [u8; 4]); 2] = [([0x48, 0x39, 0xD0], [0x48, 0x8B, 0x51, 0x08]), ([0x4C, 0x39, 0xD0], [0x4C, 0x8B, 0x51, 0x08])];
+            for (k, (cmp, load_end)) in cases.into_iter().enumerate() {
+                let site = [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, cmp[0], cmp[1], cmp[2], 0x72, 0xF4];
+                let mut out = [0u8; THUNK_MAX];
+                let t = thunk(&site, &mut out).unwrap();
+                assert_eq!((t.op, t.site_len, t.slot), (Op::ClzeroLoop, 5, None));
+                let (stub, helper) = (0x200 * k, 0x200 * k + 0x100);
+                std::ptr::copy_nonoverlapping(out.as_ptr(), code.add(helper), t.len as usize);
+                // the stub: RAX and the end from [rcx], [rcx+8]; RBX, RSI, RDI, RCX's copy kept
+                // in [rcx+24..]; call the helper as the patched site does (7 bytes it skips);
+                // RAX, the flags and those registers back into the state
+                let mut s: Vec<u8> = vec![0x48, 0x8B, 0x01]; // mov rax, [rcx]
+                s.extend(load_end); // mov rdx|r10, [rcx+8]
+                s.extend([0x53, 0x56, 0x57]); // push rbx; push rsi; push rdi
+                s.extend([0x48, 0x8B, 0x59, 0x18, 0x48, 0x8B, 0x71, 0x20, 0x48, 0x8B, 0x79, 0x28]); // mov rbx/rsi/rdi, [rcx+24/32/40]
+                s.push(0x51); // push rcx
+                let call_at = s.len();
+                s.push(0xE8);
+                s.extend((helper as i32 - (stub + call_at + 5) as i32).to_le_bytes());
+                s.extend([0xCC; 7]);
+                s.push(0x59); // pop rcx
+                s.extend([0x48, 0x89, 0x01]); // mov [rcx], rax
+                s.extend([0x9C, 0x58, 0x48, 0x89, 0x41, 0x10]); // pushfq; pop rax; mov [rcx+16], rax
+                s.extend([0x48, 0x89, 0x59, 0x18, 0x48, 0x89, 0x71, 0x20, 0x48, 0x89, 0x79, 0x28]); // mov [rcx+24/32/40], rbx/rsi/rdi
+                s.extend([0x5F, 0x5E, 0x5B, 0xC3]); // pop rdi; pop rsi; pop rbx; ret
+                std::ptr::copy_nonoverlapping(s.as_ptr(), code.add(stub), s.len());
+                let run: extern "system" fn(*mut [u64; 6]) = std::mem::transmute(code.add(stub));
+                for (start, end) in [(0x40usize, 0x100usize), (0x50, 0xC0), (0x40, 0x41), (0x53, 0x40), (0x53, 0)] {
+                    std::ptr::write_bytes(buf as *mut u8, 0xA5, 0x200);
+                    let (s0, e0) = ((buf + start) as u64, (buf + end) as u64);
+                    let mut st = [s0, e0, 0, 0x1111, 0x2222, 0x3333];
+                    run(&mut st);
+                    let lines = if end > start { (end - start).div_ceil(64) } else { 1 } as u64;
+                    let fin = s0 + 64 * lines;
+                    assert_eq!(st[0], fin, "rax, case {k} {start:#x}..{end:#x}");
+                    let (diff, borrow) = fin.overflowing_sub(e0);
+                    assert_eq!((st[2] & 1 != 0, st[2] & 0x40 != 0), (borrow, diff == 0), "CF/ZF of the last compare");
+                    assert_eq!(st[3..], [0x1111, 0x2222, 0x3333], "the other registers kept");
+                    let first = (buf + start) & !63;
+                    let mem = std::slice::from_raw_parts(buf as *const u8, 0x200);
+                    for (i, &b) in mem.iter().enumerate() {
+                        let a = buf + i;
+                        let zeroed = a >= first && (a as u64) < (first as u64 + 64 * lines);
+                        assert_eq!(b, if zeroed { 0 } else { 0xA5 }, "byte {i:#x}, case {k} {start:#x}..{end:#x}");
+                    }
+                }
+            }
+            VirtualFree(code as *mut _, 0, MEM_RELEASE);
+            VirtualFree(buf as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
