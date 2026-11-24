@@ -1070,8 +1070,12 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
                 (67, x::deserialize_pso_x as usize),
                 (70, dev_create_srv_at_x as usize),
                 (71, dev_create_uav_at_x as usize),
-                if crate::util::mac_host() { (73, dev_create_shader_cache_session as usize) } else { (73, x::create_command_list_x as usize) },
-                if crate::util::mac_host() { (74, dev_shader_cache_control as usize) } else { (74, x::register_page_pool_x as usize) },
+                // local test patch: keep upstream's mapping on Mac too. create_command_list_x
+                // already detects a CreateShaderCacheSession call on slot 73 (device_x.rs) and the
+                // PC method is overridden by name below; the unconditional remap broke
+                // CreateCommandListX (E_INVALIDARG -> int3 at game_scarlett_master.exe+0x2478b7b).
+                (73, x::create_command_list_x as usize),
+                (74, x::register_page_pool_x as usize),
                 (75, x::unregister_page_pool_x as usize),
                 (76, dev_create_committed_resource_x as usize),
                 // frame pacing (SetFrameIntervalX, ScheduleFrameEventX, WaitFrameEventX,
