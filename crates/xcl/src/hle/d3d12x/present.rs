@@ -87,10 +87,22 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
         // plane over the game's): logged with the planes' raw words
         static LAST: AtomicU64 = AtomicU64::new(1);
         if LAST.swap(plane_count as u64, Ordering::Relaxed) != plane_count as u64 {
-            let n = 8 * plane_count as usize;
+            let n = 9 * plane_count as usize;
             let words: Vec<u64> = if crate::gpu::shader::readable(planes as usize, 8 * n) { (0..n).map(|k| (planes as *const u64).add(k).read_unaligned()).collect() } else { Vec::new() };
             crate::xlog_info!("D3D12.X: PresentX now with {plane_count} plane(s): {words:x?}");
+            for i in 0..plane_count.min(4) as usize {
+                crate::xlog_info!("D3D12.X: PresentX plane {i}: {}", describe_plane(planes.add(i * PLANE_STRIDE)));
+            }
         }
+    }
+    // `XCL_PRESENT_PLANE=n`: show plane n alone (what each plane holds); otherwise two planes or
+    // more are composed as the console's display does
+    let pick = std::env::var("XCL_PRESENT_PLANE").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    let composed = if pick.is_none() && plane_count > 1 && enabled() { compose_planes(planes, plane_count) } else { Vec::new() };
+    let shown = pick.filter(|&i| i < plane_count).unwrap_or(0);
+    let planes = planes.add(shown as usize * PLANE_STRIDE);
+    if !crate::gpu::shader::readable(planes as usize, 0x18) {
+        return;
     }
     let count = (planes.add(8) as *const u32).read_unaligned();
     let list = (planes.add(0x10) as *const usize).read_unaligned();
@@ -103,8 +115,10 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
     }
     {
         let mut p = PRESENTED.lock().unwrap();
-        if !p.contains(&res) {
-            p.push(res);
+        for r in std::iter::once(res).chain(composed.iter().map(|c| c.res.as_raw() as usize)) {
+            if !p.contains(&r) {
+                p.push(r);
+            }
         }
     }
     if trace_frame() {
@@ -132,7 +146,83 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
             crate::xlog_info!("frame trace: PresentX #{n} of {res:#x} {:?} – rt binds {}, UAV views {}, copy destination {}, clears {}; most used: {}", d, u[0], u[1], u[2], u[3], busiest.join("; "));
         }
     }
-    present_now(Duration::ZERO, Some((queue as usize, res)));
+    present_now(Duration::ZERO, Some((queue as usize, res)), composed);
+}
+
+/// The planes of a PresentX to compose (`compose`): each plane's first resource with its source
+/// rect and place on the screen, bottom first – none unless two or more can be shown.
+unsafe fn compose_planes(planes: *const u8, plane_count: u32) -> Vec<super::compose::Plane> {
+    use super::compose::{destination, source_rect, Plane, MAX_PLANES};
+    let readable = |p: usize, n: usize| crate::gpu::shader::readable(p, n);
+    let mut out = Vec::new();
+    for i in 0..(plane_count as usize).min(MAX_PLANES) {
+        let plane = planes.add(i * PLANE_STRIDE);
+        if !readable(plane as usize, 0x30) {
+            continue;
+        }
+        let count = (plane.add(8) as *const u32).read_unaligned();
+        let list = (plane.add(0x10) as *const usize).read_unaligned();
+        if count == 0 || !readable(list, 8) {
+            continue;
+        }
+        let raw = (list as *const usize).read_unaligned() as *mut c_void;
+        let Some(res) = ID3D12Resource::from_raw_borrowed(&raw).filter(|_| !raw.is_null()) else { continue };
+        let d = res.GetDesc();
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.DepthOrArraySize != 1 || swap_format(d.Format).is_none() {
+            continue;
+        }
+        let src = (plane.add(0x18) as *const usize).read_unaligned();
+        let dst = (plane.add(0x20) as *const usize).read_unaligned();
+        let src = (src != 0 && readable(src, 16)).then(|| (src as *const [i32; 4]).read_unaligned());
+        let dst = (dst != 0 && readable(dst, 16)).then(|| (dst as *const [f32; 4]).read_unaligned());
+        out.push(Plane { res: res.clone(), src: source_rect(src, d.Width, d.Height as u64), dst: destination(dst) });
+    }
+    if out.len() < 2 {
+        out.clear();
+    }
+    out
+}
+
+/// Bytes of one PresentX plane as GTA VI lays them out (token, resource count, resources, source
+/// rects, destination placement, color space, flags, …) – its two planes sit 0x48 apart.
+const PLANE_STRIDE: usize = 0x48;
+
+/// One plane, for the log: its resources (size, format), source rect, destination placement,
+/// color space and flags.
+unsafe fn describe_plane(plane: *const u8) -> String {
+    let read = |p: usize, n: usize| crate::gpu::shader::readable(p, n);
+    if !read(plane as usize, PLANE_STRIDE) {
+        return "unreadable".into();
+    }
+    let count = (plane.add(8) as *const u32).read_unaligned();
+    let list = (plane.add(0x10) as *const usize).read_unaligned();
+    let src = (plane.add(0x18) as *const usize).read_unaligned();
+    let dst = (plane.add(0x20) as *const usize).read_unaligned();
+    let (space, flags) = ((plane.add(0x28) as *const u32).read_unaligned(), (plane.add(0x2C) as *const u32).read_unaligned());
+    let mut out = format!("{count} resource(s)");
+    if count > 0 && count <= 8 && read(list, 8 * count as usize) {
+        for k in 0..count as usize {
+            let r = (list as *const usize).add(k).read_unaligned();
+            let rr = r as *mut c_void;
+            match ID3D12Resource::from_raw_borrowed(&rr).filter(|_| r != 0) {
+                Some(res) => {
+                    let d = res.GetDesc();
+                    out += &format!(" [{r:#x} {}x{} format {}]", d.Width, d.Height, d.Format.0);
+                }
+                None => out += " [none]",
+            }
+        }
+    }
+    if src != 0 && read(src, 16) {
+        let s = std::slice::from_raw_parts(src as *const i32, 4);
+        out += &format!("; source rect {s:?}");
+    }
+    if dst != 0 && read(dst, 16) {
+        let f = std::slice::from_raw_parts(dst as *const f32, 4);
+        let i = std::slice::from_raw_parts(dst as *const i32, 4);
+        out += &format!("; destination {f:?} (as integers {i:?})");
+    }
+    out + &format!("; color space {space}, flags {flags:#x}")
 }
 
 thread_local! {
@@ -306,7 +396,7 @@ pub unsafe fn note_execute(queue: *mut c_void, lists: &[*mut c_void]) {
     }
     // no console present call seen recently → present on submissions (rate limited)
     if now_ms().saturating_sub(LAST_BOUNDARY_MS.load(Ordering::Relaxed)) > 500 {
-        present_now(Duration::from_millis(15), None);
+        present_now(Duration::from_millis(15), None, Vec::new());
     }
 }
 
@@ -317,7 +407,7 @@ pub fn on_queue_console_method(_info: &StubInfo, _caller: usize) {
     }
     BOUNDARIES.fetch_add(1, Ordering::Relaxed);
     LAST_BOUNDARY_MS.store(now_ms(), Ordering::Relaxed);
-    unsafe { present_now(Duration::from_millis(4), None) };
+    unsafe { present_now(Duration::from_millis(4), None, Vec::new()) };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -552,6 +642,11 @@ struct Presenter {
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
     copy_source: Option<ID3D12Resource>,
+    /// the planes of the last composed frame, kept until its fence is reached
+    composed: Vec<ID3D12Resource>,
+    composer: Option<super::compose::Composer>,
+    /// the composer could not be made: plane 0 alone is shown
+    compose_failed: bool,
     dumps: Vec<FrameDump>,
     disabled: bool,
     value: u64,
@@ -596,7 +691,7 @@ unsafe fn new_presenter(queue: usize) -> Option<Presenter> {
     let event = CreateEventW(None, false, false, None).ok()?;
     Some(Presenter {
         queue, dev: dev.clone(), sc: None, w: 0, h: 0, fmt: DXGI_FORMAT_UNKNOWN, alloc, list, fence,
-        copy_source: None, dumps: Vec::new(), disabled: false, value: 0, event,
+        copy_source: None, composed: Vec::new(), composer: None, compose_failed: false, dumps: Vec::new(), disabled: false, value: 0, event,
         last: Instant::now() - Duration::from_secs(1),
     })
 }
@@ -647,7 +742,7 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
     }
 }
 
-unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>) {
+unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, planes: Vec<super::compose::Plane>) {
     if IN_PRESENT.with(|c| c.replace(true)) {
         return;
     }
@@ -705,8 +800,33 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>) {
         return;
     }
     p.copy_source = None;
+    p.composed.clear();
     p.dumps.clear();
-    if !ensure_swapchain(p, hwnd, desc.Width as u32, desc.Height, fmt) {
+    // two planes or more: composed at the size of the largest, in its format
+    let compose_into = (planes.len() > 1)
+        .then(|| {
+            let big = planes.iter().max_by_key(|c| c.res.GetDesc().Width * c.res.GetDesc().Height as u64)?;
+            let bd = big.res.GetDesc();
+            let fmt = swap_format(bd.Format)?;
+            let w = planes.iter().map(|c| c.res.GetDesc().Width).max()? as u32;
+            let h = planes.iter().map(|c| c.res.GetDesc().Height).max()?;
+            if p.composer.as_ref().is_none_or(|c| !c.fits(&p.dev, fmt)) && !p.compose_failed {
+                match super::compose::Composer::new(&p.dev, fmt) {
+                    Ok(c) => {
+                        crate::xlog_info!("present: the title's {} planes are composed into the XCL window ({w}x{h}, plane 0 at the bottom, premultiplied alpha)", planes.len());
+                        p.composer = Some(c);
+                    }
+                    Err(e) => {
+                        p.compose_failed = true;
+                        crate::xlog_warn!("present: the title's planes cannot be composed ({e}) – plane 0 alone is shown");
+                    }
+                }
+            }
+            p.composer.as_ref().is_some_and(|c| c.fits(&p.dev, fmt)).then_some((w, h, fmt))
+        })
+        .flatten();
+    let (sw, sh, sfmt) = compose_into.unwrap_or((desc.Width as u32, desc.Height, fmt));
+    if !ensure_swapchain(p, hwnd, sw, sh, sfmt) {
         return;
     }
     let Some(sc) = p.sc.clone() else { return };
@@ -714,16 +834,36 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>) {
     if p.alloc.Reset().is_err() || p.list.Reset(&p.alloc, None).is_err() {
         return;
     }
-    let b1 = [transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)];
-    p.list.ResourceBarrier(&b1);
-    p.list.CopyResource(&bb, &src);
     let due = frame_dump_due();
     let mut dumps = Vec::new();
-    if due {
-        if let Some((buffer, footprint)) = readback_copy(&p.list, &src, &desc) {
-            dumps.push(FrameDump { _source: src.clone(), buffer, footprint, format: desc.Format, tag: "frame".into() });
+    let after_copy = if compose_into.is_some() {
+        let b1 = [transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)];
+        p.list.ResourceBarrier(&b1);
+        if let Some(c) = p.composer.as_ref() {
+            c.record(&p.dev, &p.list, &bb, sw, sh, &planes);
         }
-    }
+        if due {
+            let b = [transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)];
+            p.list.ResourceBarrier(&b);
+            let bd = bb.GetDesc();
+            if let Some((buffer, footprint)) = readback_copy(&p.list, &bb, &bd) {
+                dumps.push(FrameDump { _source: bb.clone(), buffer, footprint, format: bd.Format, tag: "frame".into() });
+            }
+            D3D12_RESOURCE_STATE_COPY_SOURCE
+        } else {
+            D3D12_RESOURCE_STATE_RENDER_TARGET
+        }
+    } else {
+        let b1 = [transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)];
+        p.list.ResourceBarrier(&b1);
+        p.list.CopyResource(&bb, &src);
+        if due {
+            if let Some((buffer, footprint)) = readback_copy(&p.list, &src, &desc) {
+                dumps.push(FrameDump { _source: src.clone(), buffer, footprint, format: desc.Format, tag: "frame".into() });
+            }
+        }
+        D3D12_RESOURCE_STATE_COPY_DEST
+    };
     // with `XCL_TRACE_FRAME`: also the render target the title binds most (its scene / UI)
     // (and the targets the watched one's contents went on to: rt_<n>_<k>)
     if due && trace_frame() {
@@ -747,7 +887,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>) {
             dumps.push(FrameDump { _source: res, buffer, footprint, format, tag });
         }
     }
-    let b2 = [transition(&bb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)];
+    let b2 = [transition(&bb, after_copy, D3D12_RESOURCE_STATE_PRESENT)];
     p.list.ResourceBarrier(&b2);
     if p.list.Close().is_err() {
         return;
@@ -757,6 +897,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>) {
     let Ok(cl) = p.list.cast::<ID3D12CommandList>() else { return };
     q.ExecuteCommandLists(&[Some(cl)]);
     p.copy_source = Some(src);
+    p.composed = planes.into_iter().map(|c| c.res).collect();
     p.dumps = dumps;
     p.value += 1;
     if let Err(e) = q.Signal(&p.fence, p.value) {
@@ -791,7 +932,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>) {
     }
     let n = PRESENTS.fetch_add(1, Ordering::Relaxed);
     if n == 0 {
-        crate::xlog_info!("present: first game frame shown ({}x{})", desc.Width, desc.Height);
+        crate::xlog_info!("present: first game frame shown ({sw}x{sh})");
     }
 }
 
