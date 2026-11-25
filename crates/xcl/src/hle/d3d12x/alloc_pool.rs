@@ -315,6 +315,12 @@ mod tests {
             drop(lists);
             drop(list);
             drop(alloc);
+            // (where its last Release is held until the queues are past its work, nothing of it
+            // goes before that – `late_release`)
+            let t = std::time::Instant::now();
+            while current(a as usize) != a as usize && t.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             assert_eq!(current(a as usize), a as usize, "a released allocator leaves nothing behind");
             assert!(!STATE.lock().unwrap().as_ref().unwrap().types.contains_key(&(a as usize)));
         }

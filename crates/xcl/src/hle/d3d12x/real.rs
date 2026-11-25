@@ -804,6 +804,9 @@ pub unsafe fn adopt(obj: *mut c_void, kind: Kind) {
     if obj.is_null() {
         return;
     }
+    // (the deferred releases' switches are settled on this thread, before any hook of the
+    // object's can ask for them on one of the host's)
+    super::late_release::init();
     let v = vt(obj) as usize;
     if is_ext(v) {
         return;
@@ -1706,7 +1709,9 @@ pub(super) fn title_address(res: usize) -> Option<usize> {
 /// the title placed at its own address that got a PC resource of its own (`TITLE_ADDRESS`) –
 /// and the PC offset of `va` in it. GPU work on that buffer (ResolveQueryData, copies, UAV
 /// writes) lands in the PC resource, not in the title's memory.
-pub(super) unsafe fn title_buffer_at(va: usize, len: usize) -> Option<(usize, u64)> {
+/// The resource comes with a reference of the caller's (taken while it is still registered),
+/// so a copy recorded from it keeps it until the copy ran.
+pub(super) unsafe fn title_buffer_at(va: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
     let end = va.checked_add(len)?;
     let g = TITLE_ADDRESS.lock().unwrap();
     let m = g.as_ref()?;
@@ -1723,7 +1728,7 @@ pub(super) unsafe fn title_buffer_at(va: usize, len: usize) -> Option<(usize, u6
         let delta = buffer_delta(res);
         let size = (d.Width as usize).saturating_sub(delta as usize);
         if end <= at.saturating_add(size) {
-            return Some((res, (va - at) as u64 + delta));
+            return Some((r.clone(), (va - at) as u64 + delta));
         }
     }
     None
@@ -1762,46 +1767,136 @@ unsafe extern "system" fn res_unmap(this: *mut c_void, sub: u32, range: *const c
 }
 
 unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
-    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    // The last reference: kept until the queues are past the work in flight (`late_release`).
-    // (Two last-but-one releases at once can miss each other here; the object then goes at
-    // once, as before.)
-    let mut held = false;
-    let n = if super::late_release::enabled() {
-        let add: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 1));
-        if add(this) == 2 {
-            f(this);
-            held = true;
-            0
-        } else {
-            f(this);
-            f(this)
-        }
-    } else {
-        f(this)
-    };
-    // Keep the backing and its pins alive together with the resource on D3DMetal.
-    if n == 0 && !(held && crate::util::mac_host()) {
-        forget_resource(this as usize);
-    }
-    if held {
-        super::late_release::hold(this as usize);
-    }
-    n
+    hooked_release(this, Kind::Resource)
 }
 
-pub(super) unsafe fn release_held_resource(this: *mut c_void, mac: bool) {
-    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    if mac {
-        // local fix: unregister BEFORE the final Release. The title already released this
-        // resource and the queues are past its work, so nothing needs it tracked. Forgetting it
-        // after the Release left a window in which `title_textures::poll_unwatched` (present
-        // thread, under the TEXTURES lock) found the entry and AddRef'd a destroyed object
-        // (access violation reading 0x8 in IUnknown::clone).
-        forget_resource(this as usize);
-        f(this);
+/// The Release of an adopted object of `kind` (every caller: the title, XCL, the host's own
+/// calls through the object's table – D3DMetal's on threads of its own too, which have no TEB:
+/// what runs here before the object is held touches atomics only, `late_release` says how). With `late_release::defers(kind)` its last reference is
+/// held until every queue is past the work submitted so far, and what XCL keeps by the
+/// object's address goes with its real end (`release_held`); on the Mac the object's memory
+/// (its backing, its pins) stays as long as the object.
+///
+/// The test for the last reference (AddRef, compare with 2, Release) runs under the object's
+/// stripe: two last-but-one releases at once otherwise both missed it, and the object went at
+/// once, inside the hook – possibly from inside D3DMetal's ExecuteCommandLists, while the
+/// command buffer that had just used it was being committed. The hook takes no lock but the
+/// stripe and the ledger's leaf lock, and ends nothing itself (D3DMetal calls it re-entrantly).
+pub(super) unsafe fn hooked_release(this: *mut c_void, kind: Kind) -> u32 {
+    let release: RefFn = std::mem::transmute(orig_fn(this, 2));
+    if !super::late_release::defers(kind) {
+        let n = release(this);
+        if n == 0 {
+            gone(this as usize, kind);
+        }
+        return n;
+    }
+    let add_ref: RefFn = std::mem::transmute(orig_fn(this, 1));
+    let left = {
+        let _one = super::late_release::stripe(this as usize);
+        // (held only when AddRef and Release both say so: a count that does not add up – not
+        // a COM count, or a release not through this table meanwhile – goes as it is)
+        let a = add_ref(this);
+        let r = release(this);
+        if a == 2 && r == 1 {
+            // the caller's reference, the last, is the ledger's now
+            None
+        } else {
+            Some(release(this))
+        }
+    };
+    match left {
+        None => {
+            // elsewhere than on the Mac what XCL keeps by its address goes now, as it did
+            if !super::late_release::mac() {
+                gone(this as usize, kind);
+            }
+            super::late_release::hold(this as usize, kind);
+            0
+        }
+        Some(0) => {
+            // a release that is not through this table ended it meanwhile
+            gone(this as usize, kind);
+            0
+        }
+        Some(n) => {
+            // one reference left: maybe the ledger's, after work of XCL's own on the object
+            // (an upload into a texture the title let go of) – that work is waited for too
+            if n == 1 {
+                super::late_release::touched(this as usize, kind);
+            }
+            n
+        }
+    }
+}
+
+/// The ledger lets a held reference go (`late_release`, outside every lock of XCL's). When it is
+/// the object's last, what XCL keeps by the object's address goes first (on the Mac: lookups,
+/// backing memory, pins), the object being still alive, and its end comes outside the stripe
+/// (its destructor can release other objects, whose hooks take locks of their own). When XCL
+/// took another reference meanwhile, only the ledger's goes: the other one's Release is the
+/// last then, and is held in turn. Objects that are not adopted (a sparse pool made before the
+/// device was) go through their own table.
+pub(super) unsafe fn release_held(ptr: usize, kind: Kind) {
+    let this = ptr as *mut c_void;
+    let (add_ref, release): (RefFn, RefFn) = if is_adopted(this) {
+        (std::mem::transmute(orig_fn(this, 1)), std::mem::transmute(orig_fn(this, 2)))
     } else {
-        f(this);
+        (std::mem::transmute(*vt(this).add(1)), std::mem::transmute(*vt(this).add(2)))
+    };
+    let left = {
+        let _one = super::late_release::stripe(ptr);
+        let a = add_ref(this);
+        let r = release(this);
+        if a == 2 && r == 1 {
+            None
+        } else {
+            Some(release(this))
+        }
+    };
+    let mac = crate::util::mac_host();
+    match left {
+        None => {
+            // local fix (kept): what XCL keeps of it goes BEFORE the final Release. Forgetting
+            // a resource after it left a window in which `title_textures::poll_unwatched`
+            // (present thread, under the TEXTURES lock) found the entry and AddRef'd a
+            // destroyed object (access violation reading 0x8 in IUnknown::clone). (The
+            // ledger's reference keeps it alive meanwhile: one taken through a lookup before
+            // it went is the last then, and is held in turn.)
+            if mac {
+                gone(ptr, kind);
+            }
+            release(this);
+        }
+        // (a count that did not add up and the object ended: what XCL keeps goes after all)
+        Some(0) if mac => gone(ptr, kind),
+        Some(_) => {}
+    }
+}
+
+/// An object of `kind` goes for good: what XCL keeps by its address goes with it (a later
+/// object may get the same address).
+unsafe fn gone(ptr: usize, kind: Kind) {
+    match kind {
+        Kind::Resource => forget_resource(ptr),
+        Kind::PipelineState => {
+            // a stand-in pipeline takes its background-built real pipeline with it
+            forget_pso(ptr);
+            super::pso_async::release(super::pso_async::released(ptr));
+        }
+        // a console heap's slots go with it
+        Kind::DescriptorHeap => super::console_heap::unregister(ptr),
+        Kind::Heap => heap_gone(ptr),
+        Kind::CommandList | Kind::DmaList => {
+            super::list_x::on_release(ptr);
+            super::bind::forget(ptr as *mut c_void);
+        }
+        Kind::CommandAllocator => {
+            super::alloc_pool::forget(ptr);
+            super::list_x::on_allocator_release(ptr);
+        }
+        Kind::CommandSignature => super::bind::forget_mac_signatures(ptr),
+        _ => {}
     }
 }
 
@@ -1832,15 +1927,10 @@ unsafe fn forget_resource(res: usize) {
     }
 }
 
-/// A stand-in pipeline released for good takes its background-built real pipeline with it.
+/// A stand-in pipeline released for good takes its background-built real pipeline with it
+/// (`gone`).
 unsafe extern "system" fn pso_release(this: *mut c_void) -> u32 {
-    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    let n = f(this);
-    if n == 0 {
-        forget_pso(this as usize);
-        super::pso_async::release(super::pso_async::released(this as usize));
-    }
-    n
+    hooked_release(this, Kind::PipelineState)
 }
 
 /// A pipeline state is gone: drop what XCL keeps by its address (a later pipeline may get the
@@ -2200,14 +2290,9 @@ unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, nd: u32, dst
     }
 }
 
-/// descriptor heap Release (every caller): a console heap's slots go with it
+/// descriptor heap Release (every caller): a console heap's slots go with it (`gone`)
 unsafe extern "system" fn heap_release(this: *mut c_void) -> u32 {
-    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    let n = f(this);
-    if n == 0 {
-        super::console_heap::unregister(this as usize);
-    }
-    n
+    hooked_release(this, Kind::DescriptorHeap)
 }
 
 /// #21 CreateDepthStencilView: the console's view formats as the PC's (`pc_view_format`).
@@ -2812,6 +2897,8 @@ fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
         Kind::Heap => v.push(("Release", mem_heap_release as usize)),
         Kind::Fence => v.push(("Signal", fence_signal as usize)),
         Kind::CommandSignature if crate::util::mac_host() => v.push(("Release", signature_release as usize)),
+        Kind::QueryHeap if super::late_release::defers(Kind::QueryHeap) => v.push(("Release", query_heap_release as usize)),
+        Kind::RootSignature if super::late_release::defers(Kind::RootSignature) => v.push(("Release", root_signature_release as usize)),
         _ => {}
     }
     v
@@ -3049,8 +3136,26 @@ macro_rules! creator {
     };
 }
 
-creator!(dev_create_command_queue, "CreateCommandQueue", Kind::CommandQueue, [a1]);
-creator!(dev_create_command_queue1, "CreateCommandQueue1", Kind::CommandQueue, [a1, a2]);
+creator!(dev_create_command_queue_made, "CreateCommandQueue", Kind::CommandQueue, [a1]);
+creator!(dev_create_command_queue1_made, "CreateCommandQueue1", Kind::CommandQueue, [a1, a2]);
+
+/// CreateCommandQueue: the queue gets its clock for deferred releases (`late_release`) before
+/// anything is submitted to it (a queue only `KickoffX` submits to included).
+pub(super) unsafe extern "system" fn dev_create_command_queue(this: *mut c_void, a1: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let hr = dev_create_command_queue_made(this, a1, riid, ppv);
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        super::late_release::register_queue(*ppv);
+    }
+    hr
+}
+
+pub(super) unsafe extern "system" fn dev_create_command_queue1(this: *mut c_void, a1: usize, a2: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let hr = dev_create_command_queue1_made(this, a1, a2, riid, ppv);
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        super::late_release::register_queue(*ppv);
+    }
+    hr
+}
 creator!(dev_create_command_allocator, "CreateCommandAllocator", Kind::CommandAllocator, [a1]);
 creator!(dev_create_command_list, "CreateCommandList", Kind::CommandList, [a1, a2, a3, a4]);
 creator!(dev_create_command_list1, "CreateCommandList1", Kind::CommandList, [a1, a2, a3]);
@@ -3394,21 +3499,21 @@ fn heap_block(heap: usize) -> Option<(usize, bool)> {
     Some((p, cpu_readback))
 }
 
-/// ID3D12Heap::Release: its block of unified memory goes with it.
+/// ID3D12Heap::Release: its block of unified memory goes with it (`heap_gone`).
 unsafe extern "system" fn mem_heap_release(this: *mut c_void) -> u32 {
-    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    let n = f(this);
-    if n == 0 {
-        let gone = HEAP_UMA.lock().unwrap().as_mut().and_then(|m| m.remove(&(this as usize))).and_then(|e| e.block);
-        if let (Some(p), Some(u)) = (gone, crate::gpu::uma::get()) {
-            if u.is_sparse(p) {
-                super::sparse::free(p);
-            } else {
-                u.free(p);
-            }
+    hooked_release(this, Kind::Heap)
+}
+
+/// A heap went for good: its block of unified memory goes too.
+unsafe fn heap_gone(heap: usize) {
+    let gone = HEAP_UMA.lock().unwrap().as_mut().and_then(|m| m.remove(&heap)).and_then(|e| e.block);
+    if let (Some(p), Some(u)) = (gone, crate::gpu::uma::get()) {
+        if u.is_sparse(p) {
+            super::sparse::free(p);
+        } else {
+            u.free(p);
         }
     }
-    n
 }
 creator!(dev_create_fence_pc, "CreateFence", Kind::Fence, [a1, a2]);
 
@@ -5531,13 +5636,7 @@ unsafe extern "system" fn cl_execute_indirect(
 }
 
 unsafe extern "system" fn cl_release(this: *mut c_void) -> u32 {
-    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    let n = f(this);
-    if n == 0 {
-        super::list_x::on_release(this as usize);
-        super::bind::forget(this);
-    }
-    n
+    hooked_release(this, Kind::CommandList)
 }
 
 unsafe extern "system" fn q_release(this: *mut c_void) -> u32 {
@@ -5550,13 +5649,7 @@ unsafe extern "system" fn q_release(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn alloc_release(this: *mut c_void) -> u32 {
-    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    let n = f(this);
-    if n == 0 {
-        super::alloc_pool::forget(this as usize);
-        super::list_x::on_allocator_release(this as usize);
-    }
-    n
+    hooked_release(this, Kind::CommandAllocator)
 }
 
 /// Reset the (adopted) PC allocator `raw` itself.
@@ -5587,12 +5680,16 @@ unsafe extern "system" fn alloc_reset(this: *mut c_void) -> HRESULT {
 }
 
 unsafe extern "system" fn signature_release(this: *mut c_void) -> u32 {
-    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
-    let n = f(this);
-    if n == 0 {
-        super::bind::forget_mac_signatures(this as usize);
-    }
-    n
+    hooked_release(this, Kind::CommandSignature)
+}
+
+/// Query heaps and root signatures: only their last Release is held (nothing of theirs is kept).
+unsafe extern "system" fn query_heap_release(this: *mut c_void) -> u32 {
+    hooked_release(this, Kind::QueryHeap)
+}
+
+unsafe extern "system" fn root_signature_release(this: *mut c_void) -> u32 {
+    hooked_release(this, Kind::RootSignature)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -5836,7 +5933,9 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     super::list_x::execute_with_waits_on(this, &mapped, |chunk| {
         {
             let _ops = super::d3d_ops();
-            f(this, chunk.len() as u32, chunk.as_ptr());
+            // (a value reserved before, signalled right after: what D3DMetal releases from
+            // inside waits for this chunk – `late_release`)
+            super::late_release::submit(this, || f(this, chunk.len() as u32, chunk.as_ptr()));
         }
         super::alloc_pool::executed(this, chunk);
         super::list_x::signal_write64_fences(this, chunk);
@@ -6389,6 +6488,12 @@ mod readback_routing_tests {
             // Invoke Release through the adopted vtable slot 2.
             let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt(raw).add(2));
             assert_eq!(release(raw), 0);
+            // (where the last Release of a list is held until the queues are past its work, its
+            // state goes when the list really does – `late_release`)
+            let t = std::time::Instant::now();
+            while super::super::list_x::has_list_state(key) && t.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             assert!(!super::super::list_x::has_list_state(key), "releasing DMA list must remove its list_x::LISTS entry");
         }
     }
@@ -6628,5 +6733,217 @@ mod console_format_query_tests {
                 assert!(!session_out.is_null());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    /// A fake adopted COM object: its own AddRef / Release count in `refs` (AddRef spins a
+    /// little, which widens the window between the steps of the last-reference test); its end
+    /// is counted in `ended`.
+    #[repr(C)]
+    struct Fake {
+        vt: *const usize,
+        refs: AtomicU32,
+        ended: AtomicU32,
+    }
+
+    // SAFETY: `vt` points at a table leaked for the process and never written
+    unsafe impl Sync for Fake {}
+
+    unsafe extern "system" fn fake_qi(_this: *mut c_void, _iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        *out = std::ptr::null_mut();
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn fake_add_ref(this: *mut c_void) -> u32 {
+        let f = &*(this as *const Fake);
+        for _ in 0..64 {
+            std::hint::spin_loop();
+        }
+        f.refs.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
+        let f = &*(this as *const Fake);
+        let n = f.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+        if n == 0 {
+            f.ended.fetch_add(1, Ordering::SeqCst);
+        }
+        n
+    }
+
+    /// The extended table of the fakes (kept for the process: the ledger may let them go late).
+    fn table() -> *const usize {
+        static T: OnceLock<usize> = OnceLock::new();
+        *T.get_or_init(|| {
+            let orig: &'static [usize] = Box::leak(vec![fake_qi as usize, fake_add_ref as usize, fake_release as usize].into_boxed_slice());
+            let (storage, table) = test_ext_table(orig);
+            std::mem::forget(storage);
+            table as usize
+        }) as *const usize
+    }
+
+    /// A fake with `refs` references, for the rest of the process.
+    fn fake(refs: u32) -> &'static Fake {
+        Box::leak(Box::new(Fake { vt: table(), refs: AtomicU32::new(refs), ended: AtomicU32::new(0) }))
+    }
+
+    /// Two last-but-one releases of one object at once: exactly one of them finds the last
+    /// reference and the ledger holds it – never both missing it and the object ending inside
+    /// the hook (which they did, without the stripe).
+    #[test]
+    fn concurrent_last_but_one_releases_always_hold() {
+        super::super::late_release::init();
+        if !super::super::late_release::defers(Kind::Resource) {
+            return;
+        }
+        let _one = super::super::late_release::TEST_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        const N: usize = 10_000;
+        let objs: &'static [&'static Fake] = Box::leak((0..N).map(|_| fake(2)).collect::<Vec<_>>().into_boxed_slice());
+        let ready: &'static [AtomicUsize] = Box::leak((0..N).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>().into_boxed_slice());
+        let returns: &'static [[AtomicU32; 2]] = Box::leak((0..N).map(|_| [AtomicU32::new(9), AtomicU32::new(9)]).collect::<Vec<_>>().into_boxed_slice());
+        let threads: Vec<_> = (0..2)
+            .map(|k| {
+                std::thread::spawn(move || {
+                    for i in 0..N {
+                        // both threads at the same object at once
+                        ready[i].fetch_add(1, Ordering::SeqCst);
+                        while ready[i].load(Ordering::SeqCst) < 2 {
+                            std::hint::spin_loop();
+                        }
+                        let p = objs[i] as *const Fake as *mut c_void;
+                        let n = unsafe { hooked_release(p, Kind::Resource) };
+                        returns[i][k].store(n, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        for (i, r) in returns.iter().enumerate() {
+            let mut got = [r[0].load(Ordering::SeqCst), r[1].load(Ordering::SeqCst)];
+            got.sort_unstable();
+            assert_eq!(got, [0, 1], "object {i}: one release sees another reference, the other is the last and is held");
+        }
+        if crate::util::mac_host() {
+            // (they end on the ledger's thread, after the grace)
+            let t = std::time::Instant::now();
+            while objs.iter().any(|o| o.ended.load(Ordering::SeqCst) == 0) {
+                assert!(t.elapsed().as_secs() < 20, "the ledger lets them all go");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(objs.iter().all(|o| o.ended.load(Ordering::SeqCst) == 1 && o.refs.load(Ordering::SeqCst) == 0), "each ends once");
+    }
+
+    /// On the host's D3D12 (GPU-gated): AddRef and Release of every kind whose last Release is
+    /// held give COM counts – what the last-reference test reads (an object whose counts did
+    /// not add up would just go as it is, never held).
+    #[test]
+    fn every_held_kind_counts_its_references() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            let counts = |raw: *mut c_void, what: &str| {
+                let add: RefFn = std::mem::transmute(*vt(raw).add(1));
+                let rel: RefFn = std::mem::transmute(*vt(raw).add(2));
+                let a = add(raw);
+                let b = add(raw);
+                let r = rel(raw);
+                let r2 = rel(raw);
+                assert_eq!(b, a + 1, "{what}: AddRef counts");
+                assert_eq!(r, a, "{what}: Release counts");
+                assert_eq!(r2 + 1, a, "{what}: back where it was");
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let rd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 65536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut res).unwrap();
+            counts(res.as_ref().unwrap().as_raw(), "resource");
+            let mut heap: Option<ID3D12Heap> = None;
+            let hd = D3D12_HEAP_DESC { SizeInBytes: 1 << 20, Properties: hp, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+            dev.CreateHeap(&hd, &mut heap).unwrap();
+            counts(heap.as_ref().unwrap().as_raw(), "heap");
+            let dh: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 16, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
+                .unwrap();
+            counts(dh.as_raw(), "descriptor heap");
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            counts(alloc.as_raw(), "command allocator");
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            counts(list.as_raw(), "command list");
+            let mut qh: Option<ID3D12QueryHeap> = None;
+            dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: 4, NodeMask: 0 }, &mut qh).unwrap();
+            counts(qh.as_ref().unwrap().as_raw(), "query heap");
+            let rs_desc = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE, ..Default::default() };
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
+            let rs: ID3D12RootSignature = dev.CreateRootSignature(0, bytes).unwrap();
+            counts(rs.as_raw(), "root signature");
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, ..Default::default() };
+            let cs_desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 16, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            dev.CreateCommandSignature(&cs_desc, None, &mut sig).unwrap();
+            counts(sig.as_ref().unwrap().as_raw(), "command signature");
+            match crate::gpu::recomp::dxc::compile("[numthreads(1,1,1)] void main() {}", "main", "cs_6_0", &[]) {
+                Ok(cs) => {
+                    let pd = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&rs),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const c_void, BytecodeLength: cs.len() },
+                        ..Default::default()
+                    };
+                    let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&pd).unwrap();
+                    counts(pso.as_raw(), "pipeline state");
+                }
+                Err(e) => crate::xlog_warn!("(no compute pipeline to count: {e})"),
+            }
+        }
+    }
+
+    /// The ledger's reference goes as the last one only when no other is left: with one more
+    /// (an XCL clone), only the ledger's goes and what XCL keeps by the object's address stays;
+    /// the clone's Release is then the last, held in turn, and the object ends once.
+    #[test]
+    fn a_held_reference_is_the_last_only_when_no_other_is_left() {
+        super::super::late_release::init();
+        if !super::super::late_release::defers(Kind::Resource) || !crate::util::mac_host() {
+            return;
+        }
+        let _one = super::super::late_release::TEST_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fake(2);
+        let p = f as *const Fake as usize;
+        TITLE_ADDRESS.lock().unwrap().get_or_insert_with(HashMap::new).insert(p, 0x7_1234_0000);
+        let kept = || TITLE_ADDRESS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&p));
+        unsafe { release_held(p, Kind::Resource) };
+        assert_eq!(f.refs.load(Ordering::SeqCst), 1, "only the ledger's reference went");
+        assert_eq!(f.ended.load(Ordering::SeqCst), 0);
+        assert!(kept(), "what XCL keeps of it stays while it lives");
+        assert_eq!(unsafe { hooked_release(p as *mut c_void, Kind::Resource) }, 0, "the clone's Release is the last");
+        assert_eq!(f.ended.load(Ordering::SeqCst), 0, "held, not ended in the hook");
+        assert!(kept());
+        let t = std::time::Instant::now();
+        while f.ended.load(Ordering::SeqCst) == 0 {
+            assert!(t.elapsed().as_secs() < 10, "let go");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(f.ended.load(Ordering::SeqCst), 1, "ended once");
+        assert!(!kept(), "forgotten before its end");
     }
 }

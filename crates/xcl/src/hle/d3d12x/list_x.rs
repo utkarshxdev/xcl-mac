@@ -2113,7 +2113,8 @@ unsafe fn readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -
     if let Some(done) = texture_readback_copy(list, dst, src, len) {
         return done;
     }
-    let Some((res, off)) = real::title_buffer_at(src, len) else {
+    // (the copy source comes with a reference of its own: the job keeps it until the copy ran)
+    let Some((src_res, off)) = real::title_buffer_at(src, len) else {
         static DIAG: AtomicU64 = AtomicU64::new(0);
         if DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::xlog_info!(
@@ -2146,10 +2147,11 @@ unsafe fn readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -
         return false;
     }
     let rb_raw = rb.as_raw() as usize;
+    let res = src_res.as_raw() as usize;
     {
         let mut g = LISTS.lock().unwrap();
         let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return false };
-        s.cpu_writes.push(super::cpu_writes::Write::ReadbackCopy { dst, src: mapped as usize, len, _buf: rb });
+        s.cpu_writes.push(super::cpu_writes::Write::ReadbackCopy { dst, src: mapped as usize, len, _buf: rb, _src: src_res });
     }
     transition(list, res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     copy_buffer_region(list, rb_raw, 0, res, off, len as u64);
@@ -2220,6 +2222,9 @@ unsafe fn texture_readback_copy(list: *mut c_void, dst: usize, src: usize, len: 
             side: surf.side,
             tex: std::sync::Arc::clone(&tex),
             _buf: rb.clone(),
+            // (the texture stays until the copy out of it ran, the list's reference to it the
+            // only one otherwise)
+            _src: tres.clone(),
         });
     }
     let tres_raw = tres.as_raw() as usize;
@@ -3042,7 +3047,9 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if let Some((_, ref prior, _)) = kickoff_split {
         if !prior.is_empty() {
             execute_with_waits_on(q_raw, prior, |chunk| {
-                exec(q_raw, chunk.len() as u32, chunk.as_ptr());
+                // (KickoffX goes past the queue hook: the value deferred releases wait for is
+                // reserved and signalled here – `late_release`)
+                super::late_release::submit(q_raw, || exec(q_raw, chunk.len() as u32, chunk.as_ptr()));
                 super::alloc_pool::executed(q_raw, chunk);
                 signal_write64_fences(q_raw, chunk);
                 readback_sparse_writes(q_raw, chunk);
@@ -3060,7 +3067,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
 
     let one = [this];
-    exec(q_raw, 1, one.as_ptr());
+    super::late_release::submit(q_raw, || exec(q_raw, 1, one.as_ptr()));
     super::alloc_pool::executed(q_raw, &one);
     signal_write64_pairs(q_raw, &write64_signals);
     // what ran is in the textures' states; the list records anew after its Reset below

@@ -36,7 +36,9 @@ pub(super) enum Write {
     /// Local fix: `len` bytes the GPU copied into a persistently mapped READBACK buffer (`src`:
     /// its mapped address), written to `dst` in the title's own memory once the queue is past
     /// the copy – CopyMemoryToMemoryX whose source is a PC resource standing for title memory.
-    ReadbackCopy { dst: usize, src: usize, len: usize, _buf: ID3D12Resource },
+    /// `_src` (that resource) stays until the copy ran: its last Release is then held against
+    /// a mark taken after the list was submitted (`late_release`).
+    ReadbackCopy { dst: usize, src: usize, len: usize, _buf: ID3D12Resource, _src: ID3D12Resource },
     /// Local fix: a title texture's subresources the GPU copied into a mapped READBACK buffer
     /// (`mapped`, one D3D12 footprint each, mip-major within an array slice), laid out again as
     /// the console has the texture in memory (`tex`), of which `len` bytes from `skip` go to `dst`.
@@ -51,6 +53,8 @@ pub(super) enum Write {
         side: u32,
         tex: std::sync::Arc<crate::hle::xg::Texture>,
         _buf: ID3D12Resource,
+        /// the texture copied out of (kept as `ReadbackCopy` keeps its source)
+        _src: ID3D12Resource,
     },
 }
 
@@ -134,29 +138,57 @@ unsafe impl Send for QueueFence {}
 
 static FENCES: Mutex<Option<HashMap<usize, QueueFence>>> = Mutex::new(None);
 
-/// how long the worker waits for one submission before writing anyway (a removed device, a
-/// queue that never gets there)
+/// how long the worker waits for one submission before it says so in the log (it goes on
+/// waiting: writing early made the title see its work done and free what the GPU still used)
 const WAIT_MS: u32 = 10_000;
 
-fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
-    static W: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
-    W.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let spawned = std::thread::Builder::new().name("xcl-cpu-writes".into()).spawn(move || unsafe {
+/// Wait until `fence` reaches `value`. Every wake is checked against the fence: the event is
+/// one per worker, and a completion asked for before (a wait that timed out) can set it late,
+/// which let a later job write before its own submission had run. A removed device (the fence
+/// reads all ones) or an event that cannot be armed ends the wait.
+unsafe fn wait_for_fence(fence: &ID3D12Fence, value: u64, event: windows_sys::Win32::Foundation::HANDLE, writes: usize) {
+    let mut waited_ms = 0u64;
+    loop {
+        let now = fence.GetCompletedValue();
+        if now >= value {
+            return;
+        }
+        if fence.SetEventOnCompletion(value, HANDLE(event as *mut c_void)).is_err() {
+            crate::xlog_warn!("D3D12.X: writes after the GPU: SetEventOnCompletion failed (fence at {now}, wanted {value}) – done now");
+            return;
+        }
+        if th::WaitForSingleObject(event, WAIT_MS) == windows_sys::Win32::Foundation::WAIT_TIMEOUT && fence.GetCompletedValue() < value {
+            waited_ms += WAIT_MS as u64;
+            static LATE: AtomicU64 = AtomicU64::new(0);
+            let k = LATE.fetch_add(1, Ordering::Relaxed) + 1;
+            if k.is_power_of_two() {
+                crate::xlog_warn!(
+                    "D3D12.X: writes after the GPU: a queue has not got to its submission after {} s (fence at {}, wanted {value}; {writes} writes) – still waiting ({k} such waits so far)",
+                    waited_ms / 1000,
+                    fence.GetCompletedValue()
+                );
+            }
+        }
+    }
+}
+
+/// The worker of `queue`'s jobs: one per queue, so a queue that waits (on the GPU) for another
+/// queue's copy is never held back by a job of its own queue's – one worker for every queue
+/// made such a wait last until the 10 s timeout wrote early.
+fn worker(queue: usize) -> Option<mpsc::Sender<Job>> {
+    static W: Mutex<Option<HashMap<usize, mpsc::Sender<Job>>>> = Mutex::new(None);
+    let mut g = W.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(tx) = m.get(&queue) {
+        return Some(tx.clone());
+    }
+    let (tx, rx) = mpsc::channel::<Job>();
+    let spawned = std::thread::Builder::new().name(format!("xcl-cpu-writes-{queue:x}")).spawn(move || unsafe {
             let event = th::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             for job in rx {
                 phase(1);
                 LAST_WANTED.store(job.value, Ordering::Relaxed);
-                if job.fence.GetCompletedValue() < job.value && job.fence.SetEventOnCompletion(job.value, HANDLE(event as *mut c_void)).is_ok() {
-                    th::WaitForSingleObject(event, WAIT_MS);
-                    if job.fence.GetCompletedValue() < job.value {
-                        static LATE: AtomicU64 = AtomicU64::new(0);
-                        let k = LATE.fetch_add(1, Ordering::Relaxed) + 1;
-                        if k.is_power_of_two() {
-                            crate::xlog_warn!("D3D12.X: {k} writes after the GPU so far done although their queue had not got there after {WAIT_MS} ms (fence at {}, wanted {}; {} writes)", job.fence.GetCompletedValue(), job.value, job.writes.len());
-                        }
-                    }
-                }
+                wait_for_fence(&job.fence, job.value, event, job.writes.len());
                 LAST_SEEN.store(job.fence.GetCompletedValue(), Ordering::Relaxed);
                 phase(2);
                 for w in &job.writes {
@@ -191,11 +223,12 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
                 phase(0);
             }
         });
-        if let Err(e) = spawned {
-            crate::xlog_error!("D3D12.X: no thread for the writes after the GPU: {e}");
-        }
-        Mutex::new(tx)
-    })
+    if let Err(e) = spawned {
+        crate::xlog_error!("D3D12.X: no thread for the writes after the GPU: {e}");
+        return None;
+    }
+    m.insert(queue, tx.clone());
+    Some(tx)
 }
 
 /// local diagnostic: bottom-of-pipe writes dropped because their memory was not committed and
@@ -337,7 +370,11 @@ pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
     }
     let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return };
     let ordered = copy_ordered() && writes.iter().any(|w| matches!(w, Write::Copy { .. } | Write::ReadbackCopy { .. } | Write::TextureReadback { .. }));
-    let job = {
+    // (the job goes to its worker under FENCES, right after its value: two threads submitting to
+    // one queue at once sent their jobs the other way round, and the worker waited for the later
+    // value while the queue waited, on the GPU, for the earlier job's copy)
+    let Some(tx) = worker(queue as usize) else { return };
+    let (writes_n, sent) = {
         let mut g = FENCES.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);
         let entry = match m.entry(queue as usize) {
@@ -376,12 +413,14 @@ pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
                 FIRST_ORDERED.call_once(|| crate::xlog_info!("D3D12.X: CPU copies are ordered on their queue: its later work waits until the copy has landed (XCL_CPU_COPY_ORDERED=0: not)"));
             }
         }
-        Job { fence: entry.fence.clone(), value: entry.value, writes, done }
+        let n = writes.len();
+        JOBS_IN.fetch_add(1, Ordering::Relaxed);
+        (n, tx.send(Job { fence: entry.fence.clone(), value: entry.value, writes, done }).is_ok())
     };
     static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| crate::xlog_info!("D3D12.X: bottom-of-pipe writes outside unified memory are done by the CPU after the GPU ({} in the first submission)", job.writes.len()));
-    JOBS_IN.fetch_add(1, Ordering::Relaxed);
-    let _ = worker().lock().unwrap().send(job);
+    if sent {
+        FIRST.call_once(|| crate::xlog_info!("D3D12.X: bottom-of-pipe writes outside unified memory are done by the CPU after the GPU ({writes_n} in the first submission)"));
+    }
 }
 
 #[cfg(test)]

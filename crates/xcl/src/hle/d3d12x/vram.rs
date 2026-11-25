@@ -979,7 +979,8 @@ mod tests {
             drop((a, b));
 
             // 2 s later the arenas no target uses are let go: one new target's is all that is left
-            std::thread::sleep(IDLE + Duration::from_millis(100));
+            // (where last releases wait for the GPU and a grace, `late_release`, a moment more)
+            std::thread::sleep(IDLE + Duration::from_millis(500));
             let last = place_at(0x50_0000_0000, &small);
             let small_size = dev.GetResourceAllocationInfo(0, &[small]).SizeInBytes as usize;
             assert_eq!(arena_bytes().0 - arenas0, small_size.next_multiple_of(PAGE));

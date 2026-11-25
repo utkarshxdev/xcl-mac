@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -34,9 +34,14 @@ use windows_sys::Win32::System::Memory::{
 const TILE: usize = 0x1_0000;
 /// tiles of a video-memory pool heap (64 MiB)
 const POOL_TILES: u32 = 1024;
-/// tiles decommitted while no title work was submitted that stay mapped (`State::parked`) before
-/// they are unmapped together: 256 MB of video memory
+/// parked tiles (`State::parked`) past which a decommit looks for those it can unmap at once
+/// (else that is done before the next title submit): 256 MB of video memory
 const PARKED_MAX: usize = 4096;
+/// how long a pool all of whose tiles came free stays (taken back first) before its heap goes,
+/// and how many such pools stay whatever their age: a load that frees and takes tiles in turn
+/// made and destroyed a 64 MiB heap each time
+const RETIRED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+const RETIRED_KEEP: usize = 2;
 /// bytes of the ring-buffered upload staging buffer
 const STAGING: usize = 64 << 20;
 /// alignment of sub-allocations inside the upload staging ring (write-combined cacheline)
@@ -215,20 +220,25 @@ struct State {
     /// video-memory pool heaps (None: given back, its index free for the next one)
     pools: Vec<Option<ID3D12Heap>>,
     free: Vec<(u32, u32)>,
-    /// pools all of whose tiles came free: released once the GPU is past `value` and a moment
-    /// went by (titles' queues may still read what was mapped there)
+    /// pools all of whose tiles came free, the newest last: taken back first when tiles run
+    /// out; past `RETIRED_FOR` (but the newest `RETIRED_KEEP`) handed to `late_release`, which
+    /// lets the heap go once every queue is past the work submitted so far
     retired: Vec<(ID3D12Heap, u64, std::time::Instant)>,
     /// tile address → pool tile + uncommitted page hole mask + per-page sent chunk hashes
     mapped: FxHashMap<usize, TileEntry>,
     /// pool tiles also used by placed buffers (not freed while they are)
     pinned: FxHashMap<(u32, u32), u32>,
-    /// tile address → pool tile of tiles decommitted since the last title submit, still mapped
-    /// in their window: unmapped together (`flush_parked`) before the next submit, when the free
-    /// list runs out, or past `PARKED_MAX`; a commit there before that takes its tile back with
-    /// no new mapping. (A retail title moving physical pages one at a time while it loads
-    /// decommits and commits again thousands of tiles a second, and each `UpdateTileMappings`
-    /// took ~0.15 ms.)
-    parked: FxHashMap<usize, (u32, u32)>,
+    /// tile address → pool tile of tiles decommitted, still mapped in their window, with the
+    /// mark of their decommit: unmapped together (`flush_parked`) once every queue is past the
+    /// work submitted before it (that work may still read there: an unmapping under it changed
+    /// a buffer's mappings under committed command buffers – three kernel panics on a Mac);
+    /// a commit there before that takes its tile back with no new mapping. (A retail title
+    /// moving physical pages one at a time while it loads decommits and commits again
+    /// thousands of tiles a second, and each `UpdateTileMappings` took ~0.15 ms.)
+    parked: FxHashMap<usize, ((u32, u32), Arc<super::late_release::Mark>)>,
+    /// what the next `signal` signals, published before each call on `queue` it follows: a
+    /// mark taken meanwhile waits for that call (`late_release`)
+    reserved: &'static AtomicU64,
     /// placed buffers → the pool tiles they use
     buffers: FxHashMap<usize, Vec<(u32, u32)>>,
     /// reused tiles / decommitted partial pages to clear: (address, bytes)
@@ -485,6 +495,12 @@ fn buffer_desc(bytes: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
+/// The sparse queue's clock for deferred releases: its work (tile mappings, uploads) is waited
+/// for by every mark taken while it was submitted (`late_release`).
+unsafe fn register_clock(s: &State) {
+    super::late_release::register_external(s.queue.as_raw() as usize, &s.fence, s.reserved);
+}
+
 /// XCL's queue, fences and upload lists on `dev` for `windows` (window start, its buffer).
 unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -> windows::core::Result<State> {
     let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
@@ -516,6 +532,7 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         mapped: FxHashMap::default(),
         pinned: FxHashMap::default(),
         parked: FxHashMap::default(),
+        reserved: Box::leak(Box::new(AtomicU64::new(0))),
         buffers: FxHashMap::default(),
         to_zero: Vec::new(),
         staging: None,
@@ -551,7 +568,10 @@ pub unsafe fn shadow_window(dev: &ID3D12Device, base: usize, size: usize, buf: &
     if g.is_none() {
         // no sparse window was made (`init`): the copies still need the queue and the lists
         match new_state(dev, Vec::new()) {
-            Ok(s) => *g = Some(s),
+            Ok(s) => {
+                register_clock(&s);
+                *g = Some(s)
+            }
             Err(e) => {
                 crate::xlog_warn!("shadowed window at {base:#x}: {e}");
                 return false;
@@ -626,6 +646,7 @@ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
             mapped: FxHashMap::default(),
             pinned: FxHashMap::default(),
             parked: FxHashMap::default(),
+            reserved: Box::leak(Box::new(AtomicU64::new(0))),
             buffers: FxHashMap::default(),
             to_zero: Vec::new(),
             staging: None,
@@ -650,6 +671,7 @@ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
             crate::xlog_info!("D3D12.X: {} sparse window(s) for the title's own memory (tiled buffers on video memory)", out.len());
             // a state this replaces (the windows set up again) goes after the lock: the release of
             // its last buffers reaches `forget_buffer`, which takes the lock (#344)
+            register_clock(&s);
             let old = STATE.lock().unwrap().replace(s);
             drop(old);
             for (a, b) in std::mem::take(&mut *EARLY.lock().unwrap()) {
@@ -671,6 +693,8 @@ impl State {
     }
 
     unsafe fn take_tile(&mut self) -> Option<((u32, u32), bool)> {
+        // (parked tiles whose work is done only: one the GPU may still read is never taken –
+        // a retired pool or a new one instead)
         if self.free.is_empty() {
             self.flush_parked();
         }
@@ -723,8 +747,21 @@ impl State {
     /// 0.29 GB of tiles in use). Call after their tiles are unmapped and signalled.
     fn retire_free_pools(&mut self) {
         let now = std::time::Instant::now();
-        let done = unsafe { self.fence.GetCompletedValue() };
-        self.retired.retain(|(_, v, at)| !(done >= *v && now.duration_since(*at).as_secs() >= 2));
+        // the oldest past `RETIRED_FOR` go to `late_release` (not dropped here, under the state
+        // lock, on a title thread): a title list committed before their last tiles were unmapped
+        // can still be queued behind GPU waits much later, and its command buffer names the heap
+        let n = self.retired.len();
+        if n > RETIRED_KEEP && self.retired.first().is_some_and(|(_, _, at)| now.duration_since(*at) >= RETIRED_FOR) {
+            let mut kept = Vec::with_capacity(n);
+            for (k, (heap, v, at)) in std::mem::take(&mut self.retired).into_iter().enumerate() {
+                if k + RETIRED_KEEP < n && now.duration_since(at) >= RETIRED_FOR {
+                    unsafe { super::late_release::defer(heap.into_raw() as usize, super::real::Kind::Heap) };
+                } else {
+                    kept.push((heap, v, at));
+                }
+            }
+            self.retired = kept;
+        }
         if self.free.len() < POOL_TILES as usize {
             return;
         }
@@ -751,6 +788,7 @@ impl State {
         if tiles.is_empty() {
             return;
         }
+        self.reserve();
         let mut by_heap: FxHashMap<u32, Vec<(u32, u32)>> = FxHashMap::default();
         for &(a, (h, t)) in tiles {
             by_heap.entry(h).or_default().push((((a - res_base) / TILE) as u32, t));
@@ -801,6 +839,7 @@ impl State {
         if tiles.is_empty() {
             return;
         }
+        self.reserve();
         let mut xs: Vec<u32> = tiles.iter().map(|&a| ((a - res_base) / TILE) as u32).collect();
         xs.sort_unstable();
         let mut coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::with_capacity(xs.len());
@@ -848,7 +887,7 @@ impl State {
         while t < end {
             if !self.mapped.contains_key(&t) && self.window_index(t).is_some() {
                 // still mapped there: no new mapping, what it held is cleared
-                if let Some(tile) = self.parked.remove(&t) {
+                if let Some((tile, _)) = self.parked.remove(&t) {
                     self.mapped.insert(t, TileEntry::with_holes(tile, initial_holes(t)));
                     self.runs = None;
                     self.to_zero.push((t, TILE));
@@ -893,6 +932,13 @@ impl State {
     unsafe fn signal(&mut self) {
         self.value += 1;
         let _ = self.queue.Signal(&self.fence, self.value);
+    }
+
+    /// Before a call on `queue` that the next `signal` follows: what it will signal is published
+    /// (`late_release`: a mark taken from now on waits for that call's work).
+    #[inline]
+    fn reserve(&self) {
+        self.reserved.store(self.value + 1, Ordering::SeqCst);
     }
 
     #[inline]
@@ -949,6 +995,7 @@ impl State {
         let closed = self.slots[idx].list.Close().is_ok();
         if closed {
             if let Ok(l) = self.slots[idx].list.cast::<ID3D12CommandList>() {
+                self.reserve();
                 super::title_textures::own_work(|| {
                     self.queue.ExecuteCommandLists(&[Some(l)]);
                 });
@@ -1102,6 +1149,7 @@ impl State {
                 let ops = super::d3d_ops();
                 if s.rb_list.Close().is_ok() {
                     if let Ok(l) = s.rb_list.cast::<ID3D12CommandList>() {
+                        s.reserve();
                         super::title_textures::own_work(|| {
                             s.queue.ExecuteCommandLists(&[Some(l)]);
                         });
@@ -1354,13 +1402,6 @@ pub fn queue() -> Option<ID3D12CommandQueue> {
     STATE.lock().unwrap().as_ref().map(|s| s.queue.clone())
 }
 
-/// The queue to include in a D3DMetal late-release fence batch. On contention the batch
-/// must wait for another pass, including when the current thread holds STATE.
-pub(super) fn try_queue() -> Result<Option<ID3D12CommandQueue>, ()> {
-    let state = STATE.try_lock().map_err(|_| ())?;
-    Ok(state.as_ref().map(|s| s.queue.clone()))
-}
-
 pub unsafe fn readback_after_execute(queue: &ID3D12CommandQueue, ranges: &[(usize, usize)]) {
     if ranges.is_empty() {
         return;
@@ -1531,15 +1572,20 @@ impl State {
             return;
         }
         self.runs = None;
+        // the work submitted so far may still read there (one mark for them all: lock-free)
+        let mark = super::late_release::mark();
+        let before = self.parked.len();
         for &t in &tiles {
             if let Ok(i) = pools.binary_search_by_key(&t, |p| p.0) {
                 if pools[i].1.0 != SHADOW_POOL {
-                    self.parked.insert(t, pools[i].1);
+                    self.parked.insert(t, (pools[i].1, Arc::clone(&mark)));
                 }
             }
         }
         MAPPED_GEN.fetch_add(1, Ordering::Release);
-        if self.parked.len() >= PARKED_MAX && self.flush_parked() {
+        // (past PARKED_MAX, looked at again every 512 tiles: those still in use stay)
+        let after = self.parked.len();
+        if after >= PARKED_MAX && (before < PARKED_MAX || before / 512 != after / 512) && self.flush_parked() {
             self.retire_free_pools();
         }
     }
@@ -1549,20 +1595,35 @@ impl State {
         if tile.0 == SHADOW_POOL {
             return;
         }
-        if !self.pinned.contains_key(&tile) && !self.mapped.values().any(|e| e.pool == tile) && !self.parked.values().any(|&p| p == tile) {
+        if !self.pinned.contains_key(&tile) && !self.mapped.values().any(|e| e.pool == tile) && !self.parked.values().any(|(p, _)| *p == tile) {
             self.free.push(tile);
         }
     }
 
-    /// The parked tiles unmapped from their windows (one call per window) and their pool tiles
-    /// free (but those of placed buffers). Pools left all free are not retired here: callers do
-    /// that (`retire_free_pools`) unless they take a tile right away.
+    /// The parked tiles every queue is past the work of (submitted before their decommit)
+    /// unmapped from their windows (one call per window) and their pool tiles free (but those
+    /// of placed buffers); the others stay parked, mapped. True: some went. Pools left all free
+    /// are not retired here: callers do that (`retire_free_pools`) unless they take a tile
+    /// right away.
     unsafe fn flush_parked(&mut self) -> bool {
         if self.parked.is_empty() {
             return false;
         }
+        let progress = super::late_release::progress();
+        // (one look per mark: a decommit's tiles share theirs)
+        let mut looked: FxHashMap<*const super::late_release::Mark, bool> = FxHashMap::default();
+        let done: Vec<usize> = self
+            .parked
+            .iter()
+            .filter(|(_, (_, m))| *looked.entry(Arc::as_ptr(m)).or_insert_with(|| progress.passed(m)))
+            .map(|(&t, _)| t)
+            .collect();
+        if done.is_empty() {
+            return false;
+        }
         let mut by_window: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-        for (t, tile) in std::mem::take(&mut self.parked) {
+        for t in done {
+            let Some((tile, _)) = self.parked.remove(&t) else { continue };
             if tile.0 == SHADOW_POOL {
                 continue;
             }
@@ -1824,12 +1885,6 @@ mod tests {
         assert!(to_zero.is_empty());
     }
 
-    #[test]
-    fn a_reentrant_release_can_check_the_queue_without_waiting_for_sparse_state() {
-        let _state = STATE.lock().unwrap();
-        assert!(try_queue().is_err());
-    }
-
     /// A block freed on one thread while another allocates: its address goes back to the
     /// windows only once it is decommitted (released first, the decommit came after another
     /// thread had the same address again: that thread's writes faulted).
@@ -1891,6 +1946,7 @@ mod tests {
                 free: Vec::new(),
                 retired: Vec::new(),
                 parked: FxHashMap::default(),
+                reserved: Box::leak(Box::new(AtomicU64::new(0))),
                 mapped: FxHashMap::default(),
                 pinned: FxHashMap::default(),
                 buffers: FxHashMap::default(),
@@ -1924,6 +1980,52 @@ mod tests {
                 s.retire_free_pools();
                 assert_eq!(s.retired.len(), 1, "round {round}: the retired pool was taken back, not a new one made");
                 assert_eq!(s.pools.iter().filter(|p| p.is_some()).count(), 0, "round {round}");
+            }
+
+            // retired pools past RETIRED_FOR go to the ledger (not dropped here), but the newest
+            // RETIRED_KEEP; the heap lives until every queue is past the work submitted so far
+            let _one = super::super::late_release::TEST_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: POOL_TILES as u64 * TILE as u64,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+            };
+            let old = std::time::Instant::now().checked_sub(RETIRED_FOR + std::time::Duration::from_secs(1)).expect("an instant 31 s ago");
+            s.retired.clear();
+            let mut watched = None;
+            for k in 0..RETIRED_KEEP + 1 {
+                let mut heap: Option<ID3D12Heap> = None;
+                s.dev.CreateHeap(&desc, &mut heap).expect("a pool heap");
+                let heap = heap.unwrap();
+                if k == 0 {
+                    watched = Some(heap.clone());
+                }
+                s.retired.push((heap, 0, old));
+            }
+            let watched = watched.unwrap();
+            let raw = watched.as_raw();
+            let count = || {
+                let add: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*(*(raw as *const *const usize)).add(1));
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*(*(raw as *const *const usize)).add(2));
+                let n = add(raw);
+                rel(raw);
+                n - 1
+            };
+            let (_, work) = super::super::late_release::test_mark_in_flight();
+            s.retire_free_pools();
+            assert_eq!(s.retired.len(), RETIRED_KEEP, "the oldest went, the newest stay whatever their age");
+            assert!(s.retired.iter().all(|(h, _, _)| h.as_raw() != raw), "the oldest is the one handed over");
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            assert_eq!(count(), 2, "the ledger holds it while work submitted before is in flight");
+            work.done();
+            let t = std::time::Instant::now();
+            while count() != 1 {
+                if !crate::util::mac_host() {
+                    super::super::late_release::drain_known(false);
+                }
+                assert!(t.elapsed().as_secs() < 10, "let go once the work is done");
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
     }
@@ -2099,6 +2201,7 @@ mod tests {
                 mapped: FxHashMap::default(),
                 pinned: FxHashMap::default(),
                 parked: FxHashMap::default(),
+                reserved: Box::leak(Box::new(AtomicU64::new(0))),
                 buffers: FxHashMap::default(),
                 to_zero: Vec::new(),
                 staging: None,
@@ -2157,6 +2260,8 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::*;
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE};
 
+        // (marks of the process's clocks: no other test's work in flight meanwhile)
+        let _one = super::super::late_release::TEST_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
             let mut dev: Option<ID3D12Device> = None;
@@ -2194,6 +2299,7 @@ mod tests {
                 mapped: FxHashMap::default(),
                 pinned: FxHashMap::default(),
                 parked: FxHashMap::default(),
+                reserved: Box::leak(Box::new(AtomicU64::new(0))),
                 buffers: FxHashMap::default(),
                 to_zero: Vec::new(),
                 staging: None,
@@ -2221,7 +2327,7 @@ mod tests {
             // decommitted: parked, still mapped, nothing sent to the GPU
             s.decommit_range(base, TILE);
             assert!(!s.mapped.contains_key(&base));
-            assert_eq!(s.parked.get(&base), Some(&tile));
+            assert_eq!(s.parked.get(&base).map(|p| p.0), Some(tile));
             assert!(!s.free.contains(&tile));
             assert_eq!(s.value, v, "no tile mapping changed");
             s.release_if_unused(tile);
@@ -2255,6 +2361,29 @@ mod tests {
             assert!(s.parked.is_empty());
             assert_eq!(s.mapped[&(base + TILE)].pool, tile);
             assert!(!s.mapped.contains_key(&base));
+
+            // decommitted while work submitted before is in flight: the tile stays parked and
+            // mapped through flushes, and a commit with no free tile left takes a tile of a
+            // new pool instead – once the work is done it is unmapped and free
+            s.decommit_range(base + TILE, TILE);
+            assert!(s.flush_parked());
+            s.commit_range(base, TILE);
+            let tile = s.mapped[&base].pool;
+            let (_, work) = super::super::late_release::test_mark_in_flight();
+            s.decommit_range(base, TILE);
+            let v = s.value;
+            assert!(!s.flush_parked(), "the work before the decommit is in flight: nothing unmapped");
+            assert_eq!(s.value, v, "no tile mapping changed");
+            assert_eq!(s.parked.get(&base).map(|p| p.0), Some(tile));
+            s.free.clear();
+            s.commit_range(base + TILE, TILE);
+            assert_ne!(s.mapped[&(base + TILE)].pool, tile, "a parked tile the GPU may still read is not taken");
+            assert!(s.parked.contains_key(&base), "still parked, still mapped");
+            assert!(!s.free.contains(&tile));
+            work.done();
+            assert!(s.flush_parked(), "past the work: unmapped");
+            assert!(s.parked.is_empty());
+            assert!(s.free.contains(&tile));
 
             s.wait_for(s.value);
             drop(s);
