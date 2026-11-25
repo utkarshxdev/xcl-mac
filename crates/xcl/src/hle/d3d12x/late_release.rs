@@ -58,6 +58,11 @@ static SETTLED: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
 static MAC: AtomicBool = AtomicBool::new(false);
 static SERIAL: AtomicBool = AtomicBool::new(false);
+/// `XCL_LATE_RELEASE_TOUCH=1` (off by default): `touched` re-marks a held object when XCL lets
+/// go of a reference of its own. Off: XCL looks at the textures it keeps in step every frame
+/// (a clone, then its Release), and a texture the title had let go of was touched again before
+/// its grace was up, every time – never let go: GTA VI's world load piled up 8 GB of them in 16 s.
+static TOUCH: AtomicBool = AtomicBool::new(false);
 /// a bit per `Kind` (`kind as u32`) whose last Release is held
 static DEFERRED: AtomicU32 = AtomicU32::new(0);
 static GRACE_MS: AtomicU64 = AtomicU64::new(0);
@@ -88,6 +93,7 @@ pub fn init() {
             }
         }
         let grace = env("XCL_LATE_RELEASE_GRACE_MS").and_then(|v| v.parse::<u64>().ok()).unwrap_or(if mac { 100 } else { 0 });
+        TOUCH.store(env("XCL_LATE_RELEASE_TOUCH").as_deref() == Some("1"), Ordering::Relaxed);
         let mut serial = env("XCL_LATE_RELEASE_SERIAL").as_deref() == Some("1");
         if serial && mac && env("XCL_SERIALIZE_TILES").as_deref() == Some("1") {
             // (a submitter holds d3d_ops while it waits for the gate; the worker holds the gate
@@ -579,9 +585,19 @@ fn held_slot(ptr: usize) -> &'static AtomicU16 {
 /// ledger's: the work XCL submitted on it so far is waited for too (`Ledger::touch`). Any thread
 /// (atomics only); on the Mac.
 pub fn touched(ptr: usize, kind: Kind) {
-    if mac() && held_slot(ptr).load(Ordering::Relaxed) != 0 {
+    if TOUCH.load(Ordering::Relaxed) && mac() && held_slot(ptr).load(Ordering::Relaxed) != 0 {
+        TOUCHES.fetch_add(1, Ordering::Relaxed);
         HELD_RING.put(&CLOCKS, ptr, kind, true);
     }
+}
+
+static TOUCHES: AtomicU64 = AtomicU64::new(0);
+
+/// (references held so far, let go so far, held now) – for the activity log.
+pub fn stats() -> (u64, u64, usize) {
+    let backlog = HELD_RING.head.load(Ordering::Relaxed).saturating_sub(HELD_RING.tail.load(Ordering::Relaxed));
+    let ledger = LEDGER.try_lock().ok().and_then(|g| g.as_ref().map(|l| l.q.len().saturating_sub(l.moved.len()))).unwrap_or(0);
+    (HELD.load(Ordering::Relaxed), GONE.load(Ordering::Relaxed), ledger + backlog)
 }
 
 /// The kinds that can be held, by `kind as u8`.

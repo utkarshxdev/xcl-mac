@@ -6917,6 +6917,57 @@ mod release_tests {
         }
     }
 
+    /// A held object XCL keeps looking at (a texture kept in step: a clone, then its Release,
+    /// every frame while it is registered) still goes, soon after its grace: with the touch on,
+    /// each look moved it back before its grace was up, and GTA VI's world load piled up 8 GB.
+    #[test]
+    fn a_held_reference_xcl_keeps_looking_at_still_goes() {
+        super::super::late_release::init();
+        if !super::super::late_release::defers(Kind::Resource) || !crate::util::mac_host() {
+            return;
+        }
+        let _one = super::super::late_release::TEST_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fake(1);
+        let p = f as *const Fake as usize;
+        TITLE_ADDRESS.lock().unwrap().get_or_insert_with(HashMap::new).insert(p, 0x7_5678_0000);
+        assert_eq!(unsafe { hooked_release(p as *mut c_void, Kind::Resource) }, 0, "the title's last Release is held");
+        // XCL looks at it every 10 ms while it is registered (as title_textures does under its
+        // lock: once forgotten, it is not looked at again)
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let looker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut looks = 0u32;
+                while !stop.load(Ordering::SeqCst) {
+                    let cloned = {
+                        let g = TITLE_ADDRESS.lock().unwrap();
+                        let registered = g.as_ref().is_some_and(|m| m.contains_key(&p));
+                        if registered {
+                            unsafe { fake_add_ref(p as *mut c_void) };
+                        }
+                        registered
+                    };
+                    if cloned {
+                        looks += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        unsafe { hooked_release(p as *mut c_void, Kind::Resource) };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                looks
+            })
+        };
+        let t = std::time::Instant::now();
+        while f.ended.load(Ordering::SeqCst) == 0 && t.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let looks = looker.join().unwrap();
+        assert!(looks > 0, "it was looked at while held");
+        assert_eq!(f.ended.load(Ordering::SeqCst), 1, "let go once, while still being looked at, within 5 s (took {:?})", t.elapsed());
+        assert_eq!(f.refs.load(Ordering::SeqCst), 0);
+    }
+
     /// The ledger's reference goes as the last one only when no other is left: with one more
     /// (an XCL clone), only the ledger's goes and what XCL keeps by the object's address stays;
     /// the clone's Release is then the last, held in turn, and the object ends once.

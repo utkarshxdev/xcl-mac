@@ -27,6 +27,11 @@ pub mod gpu_views;
 pub mod guard;
 pub mod indirect;
 mod late_release;
+
+/// The deferred releases' counters (references held so far, let go so far, held now).
+pub(crate) fn deferred_releases() -> (u64, u64, usize) {
+    late_release::stats()
+}
 pub mod layout;
 pub mod list_x;
 pub mod null;
