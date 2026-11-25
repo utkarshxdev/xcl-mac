@@ -523,7 +523,14 @@ fn cached_shader(
 }
 
 fn cache_allowed(stage: Stage, present: impl Fn(&str) -> bool) -> bool {
-    !["XCL_RECOMP_NO_STRUCTURED", "XCL_RECOMP_WHY", "XCL_X64_ALL_MASKS", "XCL_WAVE64_SPIN"]
+    cache_allowed_with(stage, present, super::emit::budget_trip_waves())
+}
+
+/// `cache_allowed` with the dispatch-wide budget's threshold `trip_waves`: it is read at run
+/// time, so only turning it off – 0 – changes a compute program's HLSL.
+fn cache_allowed_with(stage: Stage, present: impl Fn(&str) -> bool, trip_waves: u32) -> bool {
+    !(stage == Stage::Compute && present("XCL_BUDGET_TRIP_WAVES") && trip_waves == 0)
+        && !["XCL_RECOMP_NO_STRUCTURED", "XCL_RECOMP_WHY", "XCL_X64_ALL_MASKS", "XCL_WAVE64_SPIN"]
         .iter()
         .any(|name| present(name))
         && (stage != Stage::Pixel
@@ -541,13 +548,23 @@ fn cache_allowed(stage: Stage, present: impl Fn(&str) -> bool) -> bool {
 /// s0…s3 are the driver's, so what is above 4 is the root arguments its compiler passed in
 /// registers. None: not a console compute shader.
 pub fn compute_user_sgprs(blob: &[u8]) -> Option<u32> {
+    compute_interface(blob).map(|cs| cs.user_sgprs)
+}
+
+/// The thread group of a console compute shader (its numthreads). None: not a console
+/// compute shader.
+pub fn compute_threads(blob: &[u8]) -> Option<[u32; 3]> {
+    compute_interface(blob).map(|cs| cs.threads)
+}
+
+fn compute_interface(blob: &[u8]) -> Option<super::CsInterface> {
     if let Some(f) = fspx(blob) {
-        return Some(super::CsInterface::from_rsrc2(f.threads, f.rsrc2).user_sgprs);
+        return Some(super::CsInterface::from_rsrc2(f.threads, f.rsrc2));
     }
     let sh = xbox::parse(blob)?;
     let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6))?;
     match interface(blob, &sh, f)? {
-        Mode::Compute(cs) => Some(cs.user_sgprs),
+        Mode::Compute(cs) => Some(cs),
         _ => None,
     }
 }
@@ -1043,6 +1060,14 @@ mod shader_cache_tests {
             assert!(cache_allowed(Stage::Compute, |v| v == name));
         }
         assert!(cache_allowed(Stage::Pixel, |_| false));
+        // the dispatch-wide budget's threshold is read at run time: only 0 (no trip) changes a
+        // compute program's HLSL, and never a vertex or pixel program's
+        let set = |v: &str| v == "XCL_BUDGET_TRIP_WAVES";
+        for waves in [0u32, 64, 128] {
+            assert!(cache_allowed_with(Stage::Vertex, set, waves) && cache_allowed_with(Stage::Pixel, set, waves));
+            assert_eq!(cache_allowed_with(Stage::Compute, set, waves), waves != 0, "{waves}");
+            assert!(cache_allowed_with(Stage::Compute, |_| false, waves));
+        }
     }
 
     #[test]

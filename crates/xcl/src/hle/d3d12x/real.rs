@@ -1320,6 +1320,14 @@ fn resource_dim_to_view(r: &D3D12_RESOURCE_DESC) -> i32 {
 }
 
 static NON_UMA_BUFFER_VIEWS: AtomicU64 = AtomicU64::new(0);
+/// acceleration structure SRVs outside unified memory (an empty BVH descriptor each)
+static RTAS_OUTSIDE_UMA: AtomicU64 = AtomicU64::new(0);
+
+/// Views made of title memory outside unified memory so far: (buffer views – an empty V#
+/// each, acceleration structures – an empty BVH descriptor each).
+pub fn outside_uma_views() -> (u64, u64) {
+    (NON_UMA_BUFFER_VIEWS.load(Ordering::Relaxed), RTAS_OUTSIDE_UMA.load(Ordering::Relaxed))
+}
 
 /// V# of a buffer view (raw: 4-byte elements, num_records in bytes; structured / typed:
 /// stride = element size, num_records in elements); empty when the buffer is not in UMA.
@@ -1897,6 +1905,10 @@ unsafe fn gone(ptr: usize, kind: Kind) {
         Kind::CommandAllocator => {
             super::alloc_pool::forget(ptr);
             super::list_x::on_allocator_release(ptr);
+            // (its recordings are done: what `indirect` held for them is let go)
+            if crate::util::mac_host() {
+                super::indirect::allocator_reset(ptr);
+            }
         }
         Kind::CommandSignature => super::bind::forget_mac_signatures(ptr),
         _ => {}
@@ -2027,6 +2039,9 @@ fn forget_pso(pso: usize) {
         m.remove(&pso);
     }
     if let Some(m) = PSO_USER_SGPRS.lock().unwrap().as_mut() {
+        m.remove(&pso);
+    }
+    if let Some(m) = PSO_CS.lock().unwrap().as_mut() {
         m.remove(&pso);
     }
     super::device_x::forget_base(pso);
@@ -2445,8 +2460,7 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
             let w = crate::gpu::desc::bvh_words(va, true);
             return super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
         }
-        static N: AtomicU64 = AtomicU64::new(0);
-        if N.fetch_add(1, Ordering::Relaxed) < 4 {
+        if RTAS_OUTSIDE_UMA.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::xlog_warn!("D3D12.X: CreateShaderResourceView(RAYTRACING_ACCELERATION_STRUCTURE) at {va:#x} is not in unified memory – writing empty BVH descriptor");
         }
         return super::console_heap::write(&slot, &[0; 8]);
@@ -4057,6 +4071,16 @@ fn note_pso_rs(pso: *mut c_void, rs: *mut c_void) {
 
 /// user SGPRs of the console CS of a translated compute pipeline
 static PSO_USER_SGPRS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+/// the console CS of a translated compute pipeline: fnv64 of its blob (the translation cache's
+/// name for it), threads in a group
+static PSO_CS: Mutex<Option<HashMap<usize, (u64, u32)>>> = Mutex::new(None);
+
+/// The console compute program of a translated pipeline: (fnv64 of its blob, threads in a
+/// group); None: not known.
+pub fn pso_console_cs(pso: usize) -> Option<(u64, u32)> {
+    let pso = super::pso_async::resolve(pso);
+    PSO_CS.lock().unwrap().as_ref()?.get(&pso).copied()
+}
 
 /// How many user SGPRs the console compute shader of a translated pipeline has (None: not
 /// known). What is above the driver's four holds root arguments (`console_list::inline_for`).
@@ -4259,9 +4283,12 @@ unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_voi
     if let Some(n) = crate::gpu::recomp::pso::compute_user_sgprs(cs) {
         PSO_USER_SGPRS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, n);
     }
+    let cs_hash = crate::gpu::shader::fnv64(cs);
+    let threads = crate::gpu::recomp::pso::compute_threads(cs).map_or(0, |t| t.iter().product());
+    PSO_CS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (cs_hash, threads));
     note_translated_compute(hr, ppv);
     crate::xlog_info!(
-        "D3D12.X: compute PSO with the translated console CS ({} B DXIL, {} ms{})",
+        "D3D12.X: compute PSO with the translated console CS {cs_hash:016x} ({threads} threads, {} B DXIL, {} ms{})",
         dxil.len(),
         started.elapsed().as_millis(),
         if reused { ", the driver's blob of an earlier build" } else { "" }
@@ -5808,6 +5835,12 @@ fn is_fence(p: usize) -> bool {
     p != 0 && FENCES.read().unwrap_or_else(|e| e.into_inner()).contains(&p)
 }
 
+/// Whether `p` is a fence the title created through the device – one XCL holds a reference to
+/// for good (`dev_create_fence`).
+pub(super) fn is_title_fence(p: usize) -> bool {
+    is_fence(p)
+}
+
 /// first queue slot `queue_dispatch` handles
 const QUEUE_FIRST: usize = 14;
 
@@ -5840,6 +5873,7 @@ unsafe fn queue_dispatch(slot: usize, this: *mut c_void, a1: usize, a2: usize, a
             if hr >= 0 {
                 if older == 14 {
                     super::fence_x::note_queue_signal(a1, a2 as u64);
+                    super::stall::note_signal(this, a1, a2 as u64);
                     super::list_x::note_title_queue_signal(this as usize, a1, a2 as u64);
                 } else {
                     super::fence_x::note_queue_wait(a1, a2 as u64);
@@ -5942,6 +5976,7 @@ unsafe extern "system" fn q_signal_x(this: *mut c_void, fence: *mut c_void, valu
     let hr = f(this, fence, value);
     if hr >= 0 {
         super::fence_x::note_queue_signal(fence as usize, value);
+        super::stall::note_signal(this, fence as usize, value);
         super::list_x::note_title_queue_signal(this as usize, fence as usize, value);
     }
     hr
@@ -5950,8 +5985,12 @@ unsafe extern "system" fn q_signal_x(this: *mut c_void, fence: *mut c_void, valu
 /// Fence::Signal (CPU)
 unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT {
     let f: unsafe extern "system" fn(*mut c_void, u64) -> HRESULT = std::mem::transmute(orig_fn(this, slot_of(this, "Signal")));
+    // (the value before: a Signal below it is a rewind – `fence_x::note_cpu_signal`)
+    let before = ID3D12Fence::from_raw_borrowed(&this).map_or(0, |f| f.GetCompletedValue());
     let hr = f(this, value);
-    super::fence_x::note_cpu_signal(this as usize);
+    if hr >= 0 {
+        super::fence_x::note_cpu_signal(this as usize, value, before);
+    }
     hr
 }
 
@@ -5964,13 +6003,6 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         stop_if_device_removed();
         return;
     }
-    // (local fix) mirrors of buffer views outside unified memory: what the CPU wrote since
-    super::list_x::sync_view_mirrors();
-    // textures in title memory the CPU wrote since: uploaded again first
-    super::title_textures::refresh(this);
-    if crate::util::mac_host() {
-        super::console_heap::resync_title_writes(this);
-    }
     // console-shaped lists run as the PC lists they were translated into (split title lists expand
     // into all of their recorded PC segments in exact chronological order)
     let mut mapped: Vec<*mut c_void> = Vec::with_capacity(n as usize);
@@ -5981,10 +6013,25 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
             mapped.push(l);
         }
     }
+    // recordings run again: their dispatch blocks start afresh (before the CPU's writes go up)
+    if !super::title_textures::is_own_work() {
+        super::bind::before_submit(&mapped);
+    }
+    // (local fix) mirrors of buffer views outside unified memory: what the CPU wrote since
+    super::list_x::sync_view_mirrors();
+    // textures in title memory the CPU wrote since: uploaded again first
+    super::title_textures::refresh(this);
+    if crate::util::mac_host() {
+        super::console_heap::resync_title_writes(this);
+    }
     super::list_x::note_queue_for_lists(this as usize, &mapped);
     super::list_x::execute_with_waits_on(this, &mapped, |chunk| {
         {
             let _ops = super::d3d_ops();
+            // (XCL's own uploads and readbacks on its queues are not the title's work)
+            if !super::title_textures::is_own_work() {
+                super::stall::submitted(this, chunk);
+            }
             // (a value reserved before, signalled right after: what D3DMetal releases from
             // inside waits for this chunk – `late_release`)
             super::late_release::submit(this, || f(this, chunk.len() as u32, chunk.as_ptr()));
@@ -6588,6 +6635,8 @@ mod queue_tests {
             FENCES.write().unwrap().push(fence);
             queue_dispatch(14, this, fence, 1, 0, 0);
             FENCES.write().unwrap().retain(|&f| f != fence);
+            // (a stand-in: no other thread may ask its value)
+            super::super::fence_x::forget_for_test(fence);
             assert!(QUEUE_OLDER.load(Ordering::Acquire) && !QUEUE_SHIFTED.load(Ordering::Acquire));
             let mut out = [0xAAAA_AAAAu32; 4];
             queue_dispatch(18, this, out.as_mut_ptr() as usize, 0, 0, 0);

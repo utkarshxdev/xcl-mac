@@ -37,6 +37,11 @@ struct State {
     arena: crate::gpu::uma::Arena,
     res_buf: Option<(ID3D12Resource, u64, usize)>,
     res_retired: Vec<(ID3D12Resource, u64, usize)>,
+    /// the `res` blocks (unified memory) of this recording's translated compute dispatches
+    /// (`res_block`): given a new serial and a count of 0 when the recording runs again
+    res_blocks: Vec<usize>,
+    /// this recording was submitted (`before_submit`)
+    submitted: bool,
 }
 
 static ALLOC_RES: Mutex<Option<HashMap<usize, Vec<(ID3D12Resource, u64, usize)>>>> = Mutex::new(None);
@@ -111,6 +116,8 @@ pub(super) fn reset(list: *mut c_void, allocator: usize, initial_pso: usize) {
         s.layout_gfx = None;
         s.args_gfx.clear();
         s.rs_gfx = 0;
+        s.res_blocks.clear();
+        s.submitted = false;
         let mut res_bufs = std::mem::take(&mut s.res_retired);
         if let Some(b) = s.res_buf.take() {
             res_bufs.push(b);
@@ -119,6 +126,7 @@ pub(super) fn reset(list: *mut c_void, allocator: usize, initial_pso: usize) {
     });
     console_list::hold_until_reset(old, blocks);
     hold_res_until_reset(old, res_bufs);
+    super::stall::list_reset(list);
 }
 
 /// `ClearState(pso)`: resets pipeline and root-argument state back to creation defaults
@@ -155,6 +163,8 @@ pub(super) fn inherit_for_split(from: *mut c_void, to: *mut c_void, allocator: u
         s.args_gfx = args_gfx;
         s.rs_gfx = rs_gfx;
         s.pso = pso;
+        s.res_blocks.clear();
+        s.submitted = false;
         let mut res_bufs = std::mem::take(&mut s.res_retired);
         if let Some(b) = s.res_buf.take() {
             res_bufs.push(b);
@@ -163,6 +173,7 @@ pub(super) fn inherit_for_split(from: *mut c_void, to: *mut c_void, allocator: u
     });
     console_list::hold_until_reset(old, blocks);
     hold_res_until_reset(old, res_bufs);
+    super::stall::list_reset(to);
 }
 
 /// Kickoff can move a list to another backing without going through the bind Reset hook.
@@ -174,6 +185,8 @@ fn sync_recording_backing(list: *mut c_void) {
         }
         let old = std::mem::replace(&mut s.allocator, backing);
         s.arena = Default::default();
+        s.res_blocks.clear();
+        s.submitted = false;
         let mut res = std::mem::take(&mut s.res_retired);
         res.extend(s.res_buf.take());
         Some((old, std::mem::take(&mut s.uma), res))
@@ -194,6 +207,36 @@ pub(super) fn forget(list: *mut c_void) {
         }
         hold_res_until_reset(s.allocator, s.res_retired);
     }
+    super::stall::list_reset(list);
+}
+
+/// `lists` are about to be submitted – before XCL sends the CPU's writes to video memory
+/// (`title_textures::refresh`). A recording submitted before runs again: its compute `res`
+/// blocks get a count of 0 and a new serial on the CPU, so the upload clears what the GPU
+/// counted in its last run (`res_block`).
+pub(super) fn before_submit(lists: &[*mut c_void]) {
+    let mut g = STATES.lock().unwrap();
+    let Some(m) = g.as_mut() else { return };
+    for &l in lists {
+        let Some(s) = m.get_mut(&(l as usize)) else { continue };
+        if !s.submitted {
+            s.submitted = true;
+            continue;
+        }
+        for &p in &s.res_blocks {
+            // (XCL's own block in unified memory, held until the recording's allocator is reset)
+            unsafe { std::ptr::write_volatile(p as *mut [u32; 2], [0, next_res_serial()]) };
+        }
+    }
+}
+
+/// KickoffX submitted `list` and reset it on the PC: it records anew.
+pub(super) fn kicked_off(list: *mut c_void) {
+    with(list, |s| {
+        s.res_blocks.clear();
+        s.submitted = false;
+    });
+    super::stall::list_reset(list);
 }
 
 #[cfg(test)]
@@ -744,6 +787,11 @@ pub(super) unsafe extern "system" fn execute_indirect(this: *mut c_void, sig: us
         return;
     }
     let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+    let (hash, threads) = if compute { super::real::pso_console_cs(pso).unwrap_or((0, 0)) } else { (0, 0) };
+    if compute && skip_cs(this, hash, threads) {
+        return;
+    }
+    let mut checked = false;
     let result = match mac.then(|| indirect::lookup(sig)).flatten() {
         Some(Some(signature)) => {
             sync_recording_backing(this);
@@ -752,6 +800,8 @@ pub(super) unsafe extern "system" fn execute_indirect(this: *mut c_void, sig: us
                 return;
             }
             let repack = indirect::Repack { signature: &signature, resource: args, offset: args_off, max, gfx };
+            // (the repacker drops a dispatch command with absurd group counts – `groups_ok`)
+            checked = compute && indirect::sanitize_on();
             bind_abi_before(this, list, pso, gfx, |layout, inline, shadow, io, root| {
                 let u = crate::gpu::uma::get().ok_or("no unified memory")?;
                 repack.record(list, root, layout.ok_or("no bound console root layout")?, inline, shadow, io, |size| {
@@ -767,8 +817,32 @@ pub(super) unsafe extern "system" fn execute_indirect(this: *mut c_void, sig: us
             })
         }
         Some(None) => Err("unsupported root-changing command signature".into()),
-        None => bind_abi(this, list, pso, gfx).map(|()| pc(this, sig, max, args, args_pc_off, count_buf, count_off)),
+        // (not in a bundle: barriers are not allowed there)
+        None => match (mac && compute && max != 0 && indirect::sanitize_on() && list.GetType() != D3D12_COMMAND_LIST_TYPE_BUNDLE).then(|| indirect::plain_dispatch(sig)).flatten() {
+            // a dispatch signature: the group counts checked on the GPU first (`indirect::sanitize`)
+            Some(stride) => match checked_execute_indirect(this, list, pso, stride, max, args, args_off, count_buf, count_off, pc) {
+                Ok(()) => {
+                    checked = true;
+                    Ok(())
+                }
+                Err(e) => {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::xlog_warn!("D3D12.X: ExecuteIndirect of {hash:016x}: its group counts are not checked ({e}) – the title's arguments go to the GPU as they are");
+                    }
+                    bind_abi(this, list, pso, gfx).map(|()| pc(this, sig, max, args, args_pc_off, count_buf, count_off))
+                }
+            },
+            None => bind_abi(this, list, pso, gfx).map(|()| pc(this, sig, max, args, args_pc_off, count_buf, count_off)),
+        },
     };
+    let checked = checked && result.is_ok();
+    let place = if compute || note_indirect_draws() { indirect::classify(args, args_off) } else { super::stall::Args::Unknown };
+    note_indirect_args(gfx, if compute { hash } else { pso as u64 }, place, max, count_buf != 0, checked, result.as_ref().err());
+    if compute && result.is_ok() {
+        super::stall::count_indirect(checked);
+        super::stall::note(this, super::stall::Rec { hash, threads, what: super::stall::What::Indirect { max, args: place, checked, count: count_buf != 0 } });
+    }
     match result {
         Ok(()) => {
             count(if gfx { DRAWS } else { DISPATCHES });
@@ -781,6 +855,93 @@ pub(super) unsafe extern "system" fn execute_indirect(this: *mut c_void, sig: us
             }
         }
     }
+}
+
+/// The PC's ExecuteIndirect (#59).
+type ExecuteIndirectFn = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
+
+/// A translated pipeline's per-dispatch block `res` (u1). Compute: word 0 counts the waves whose
+/// loop budget ran out (`xcl_budget_spent` – 0 here), word 1 is a serial of the dispatch (the
+/// windows upload a chunk only when its bytes changed: without it a count the GPU left at this
+/// address would carry over to the next dispatch there; a recording run again gets new ones –
+/// `before_submit`), word 2 how many such waves a dispatch has before its later ones skip their
+/// loops (`emit::budget_trip_waves`). One block serves all the commands of an ExecuteIndirect,
+/// and a bundle's dispatch in all its runs (bundles and lists of console code –
+/// `XCL_CONSOLE_LISTS=1` – get no fresh blocks when they run again). Graphics: zeros, as before.
+pub(super) fn res_block(gfx: bool) -> [u8; 256] {
+    let mut b = [0u8; 256];
+    if !gfx {
+        b[4..8].copy_from_slice(&next_res_serial().to_le_bytes());
+        b[8..12].copy_from_slice(&crate::gpu::recomp::emit::budget_trip_waves().to_le_bytes());
+    }
+    b
+}
+
+/// A serial for a compute `res` block (never 0).
+fn next_res_serial() -> u32 {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    ((SERIAL.fetch_add(1, Ordering::Relaxed) + 1) as u32).max(1)
+}
+
+/// ExecuteIndirect of a translated compute pipeline with a plain dispatch signature of `stride`
+/// bytes: XCL's pass copies the commands' group counts to a buffer of its own, those that are
+/// absurd made 0 (`indirect::sanitize`), and the dispatch takes them from there. Err: nothing
+/// was recorded (the caller passes the title's arguments as they are).
+#[allow(clippy::too_many_arguments)]
+unsafe fn checked_execute_indirect(
+    this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: usize, stride: u32, max: u32,
+    args: usize, args_off: u64, count_buf: usize, count_off: u64, pc: ExecuteIndirectFn,
+) -> Result<(), String> {
+    sync_recording_backing(this);
+    let allocator = with(this, |s| s.allocator);
+    if allocator == 0 {
+        return Err("no allocator for the checked arguments".into());
+    }
+    // (made before anything is recorded: a failure leaves the list as it was)
+    let prepared = indirect::Sanitize::prepare(list, allocator, args, args_off, stride, max)?;
+    let checked = bind_abi_before(this, list, pso, false, |_, _, _, _, _| Ok(prepared.record(list)))?;
+    pc(this, checked.signature.as_raw() as usize, max, checked.buffer.as_raw() as usize, checked.offset, count_buf, count_off);
+    checked.finish(list);
+    Ok(())
+}
+
+/// `[indirect]`: the first ExecuteIndirect of each console program (compute – `key` its hash)
+/// or pipeline (draws – `key` its address) with its arguments in each kind of place, the first
+/// 128 of compute and 32 of draws – translated programs reach title memory through unified
+/// memory only, and what a GPU producer writes outside it never reaches the arguments a PC
+/// ExecuteIndirect reads.
+#[allow(clippy::too_many_arguments)]
+fn note_indirect_args(gfx: bool, key: u64, place: super::stall::Args, max: u32, count: bool, checked: bool, skipped: Option<&String>) {
+    static SEEN: Mutex<Option<std::collections::HashSet<(bool, u64, super::stall::Args)>>> = Mutex::new(None);
+    {
+        let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let s = g.get_or_insert_with(Default::default);
+        let budget = if gfx { &INDIRECT_DRAWS_LOGGED } else { &INDIRECT_COMPUTE_LOGGED };
+        if budget.load(Ordering::Relaxed) >= if gfx { 32 } else { 128 } || !s.insert((gfx, key, place)) {
+            return;
+        }
+        budget.fetch_add(1, Ordering::Relaxed);
+    }
+    let what = if gfx { format!("a draw (pipeline {key:#x})") } else { format!("{key:016x}") };
+    crate::xlog_info!(
+        "[indirect] {what} ExecuteIndirect (up to {max} command(s){}): arguments {}{}",
+        if count { ", a count buffer" } else { "" },
+        place.describe(),
+        match (checked, skipped) {
+            (_, Some(e)) => format!("; skipped: {e}"),
+            (true, None) => "; group counts checked on the GPU first".to_string(),
+            (false, None) => String::new(),
+        }
+    );
+}
+
+static INDIRECT_COMPUTE_LOGGED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_DRAWS_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether draws' ExecuteIndirect are still logged (`note_indirect_args`; past its 32 the
+/// arguments of draws are not looked at).
+fn note_indirect_draws() -> bool {
+    INDIRECT_DRAWS_LOGGED.load(Ordering::Relaxed) < 32
 }
 
 /// A DrawInstanced of the console's rect list (three corners of each rectangle, the fourth
@@ -1226,8 +1387,15 @@ pub(super) unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32,
         count(DISPATCHES_SKIPPED);
         return;
     }
+    let (hash, threads) = super::real::pso_console_cs(pso).unwrap_or((0, 0));
+    if skip_cs(this, hash, threads) {
+        return;
+    }
     match translated_dispatch(this, list, pso, x, y, z) {
-        Ok(()) => count(DISPATCHES),
+        Ok(()) => {
+            count(DISPATCHES);
+            super::stall::note(this, super::stall::Rec { hash, threads, what: super::stall::What::Groups([x, y, z]) });
+        }
         Err(e) => {
             count(DISPATCHES_SKIPPED);
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1236,6 +1404,22 @@ pub(super) unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32,
             }
         }
     }
+}
+
+/// `XCL_SKIP_CS`: a dispatch of a listed console program is not recorded (counted, noted, the
+/// first 8 logged). True: skipped.
+fn skip_cs(list: *mut c_void, hash: u64, threads: u32) -> bool {
+    if !super::stall::skipped(hash) {
+        return false;
+    }
+    count(DISPATCHES_SKIPPED);
+    super::stall::count_skipped();
+    super::stall::note(list, super::stall::Rec { hash, threads, what: super::stall::What::Skipped });
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::xlog_warn!("D3D12.X: XCL_SKIP_CS: a dispatch of {hash:016x} not recorded");
+    }
+    true
 }
 
 /// `XCL_TRACE_FRAME`: a full-screen dispatch (enough groups to cover a 4K target in tiles of up
@@ -1407,7 +1591,10 @@ unsafe fn bind_abi_before<T>(
     io.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
     io[crate::gpu::recomp::IO_UMA_BASE_HI] = (u.base() >> 32) as u32;
     let io_at = copy(&io.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
-    let res_at = copy(&[0u8; 256])?;
+    let res_at = copy(&res_block(gfx))?;
+    if !gfx {
+        with(this, |s| s.res_blocks.push(res_at));
+    }
     let va = |p: usize| super::real::uma_va_of(p).unwrap_or(first);
     let rs = {
         let _xcl_api = crate::waitwatch::api("bind::bind_abi: root signature lookup");
@@ -1464,6 +1651,38 @@ mod tests {
     use super::super::{device_x, list_x, pso_async, real, title_list};
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// A recording submitted again gets its compute `res` blocks back to a count of 0 with a new
+    /// serial (the upload then clears what the GPU counted in its last run); its first submission
+    /// and a new recording (KickoffX) leave them as recorded.
+    #[test]
+    fn a_recording_run_again_gets_fresh_dispatch_blocks() {
+        let list = 0x7a_1000usize as *mut c_void;
+        // (a serial the counter will not reach in a test run)
+        let mut block = [7u32, 0xDEAD_BEEF, 64, 0];
+        let at = block.as_mut_ptr() as usize;
+        with(list, |s| {
+            s.res_blocks = vec![at];
+            s.submitted = false;
+        });
+        let read = |p: usize| unsafe { std::ptr::read_volatile(p as *const [u32; 4]) };
+        before_submit(&[list]);
+        assert_eq!(read(at), [7, 0xDEAD_BEEF, 64, 0], "the first run is as recorded");
+        before_submit(&[list]);
+        let again = read(at);
+        assert_eq!((again[0], again[2], again[3]), (0, 64, 0));
+        assert!(again[1] != 0xDEAD_BEEF && again[1] != 0, "a new serial: {again:?}");
+        before_submit(&[list]);
+        assert_ne!(read(at)[1], again[1], "each run again a new one");
+        // KickoffX: the list records anew – its blocks are not this recording's any more
+        unsafe { std::ptr::write_volatile(at as *mut u32, 5) };
+        kicked_off(list);
+        before_submit(&[list]);
+        before_submit(&[list]);
+        assert_eq!(read(at)[0], 5);
+        remove_state_for_test(list);
+        let _ = &mut block;
+    }
 
     /// A pipeline with the rect list GS draws its rect lists whole: draw_rects leaves them alone.
     #[test]

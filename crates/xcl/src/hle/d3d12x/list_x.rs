@@ -3036,6 +3036,8 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
 
     let q_raw = queue as *mut c_void;
+    // (a recording run again: its dispatch blocks start afresh before the CPU's writes go up)
+    super::bind::before_submit(&[this]);
     sync_view_mirrors();
     super::title_textures::refresh(q_raw);
     type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
@@ -3047,6 +3049,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if let Some((_, ref prior, _)) = kickoff_split {
         if !prior.is_empty() {
             execute_with_waits_on(q_raw, prior, |chunk| {
+                super::stall::submitted(q_raw, chunk);
                 // (KickoffX goes past the queue hook: the value deferred releases wait for is
                 // reserved and signalled here – `late_release`)
                 super::late_release::submit(q_raw, || exec(q_raw, chunk.len() as u32, chunk.as_ptr()));
@@ -3067,7 +3070,10 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
 
     let one = [this];
+    super::stall::submitted(q_raw, &one);
     super::late_release::submit(q_raw, || exec(q_raw, 1, one.as_ptr()));
+    // (it records anew after the PC Reset below)
+    super::bind::kicked_off(this);
     super::alloc_pool::executed(q_raw, &one);
     signal_write64_pairs(q_raw, &write64_signals);
     // what ran is in the textures' states; the list records anew after its Reset below
@@ -3123,6 +3129,9 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     real::preserve_vtable(target, ext_closed);
     if reset_hr < 0 {
         return warn(&ERR, "KickoffX", format_args!("Reset after kickoff failed ({reset_hr:#x})"));
+    }
+    if target != this {
+        super::bind::kicked_off(target);
     }
     let bindings = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(target as usize))).map(|s| s.bindings.clone());
     if let Some(b) = bindings {

@@ -28,6 +28,7 @@ pub mod guard;
 pub mod indirect;
 mod late_release;
 mod lazy_tex;
+mod stall;
 
 /// The deferred releases' counters (references held so far, let go so far, held now).
 pub(crate) fn deferred_releases() -> (u64, u64, usize) {
@@ -271,6 +272,17 @@ pub unsafe extern "system" fn D3D12ConfigureVirtualMemoryX(config: *const c_void
 /// (diagnostic `XCL_WATCH_WAITS`) title fences whose completed value lags what a queue was told.
 pub fn fences_pending() -> String {
     fence_x::pending_summary()
+}
+
+/// (`XCL_ACTIVITY`) translated compute ExecuteIndirect so far and how many had their group
+/// counts checked (`indirect::Sanitize`), dispatches not recorded (`XCL_SKIP_CS`), views of
+/// title memory outside unified memory.
+pub fn gpu_work_line() -> String {
+    let [indirect, checked, skipped] = stall::counts();
+    let (views, rtas) = real::outside_uma_views();
+    format!(
+        "GPU work so far: {indirect} translated compute ExecuteIndirect ({checked} with their group counts checked), {skipped} dispatches not recorded (XCL_SKIP_CS); views given an empty descriptor: {views} (buffers outside unified memory, shapes XCL cannot describe), {rtas} acceleration structures outside unified memory (an empty BVH descriptor each)"
+    )
 }
 
 /// (diagnostic `XCL_WATCH_WAITS`) pipelines built and failed.

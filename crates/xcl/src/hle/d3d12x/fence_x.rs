@@ -25,8 +25,23 @@ struct Fence {
     waited: u64,
 }
 
-/// (fences are never freed: XCL holds a reference to each)
+/// the fences queues were told to signal or wait for – never freed while their values are asked
+/// from other threads (`refresh`, `snapshot`): a reference to each is held for good (`entry`)
 static FENCES: Mutex<Option<HashMap<usize, Fence>>> = Mutex::new(None);
+
+/// `fence`'s entry. One seen for the first time is held for good: the title's from their
+/// creation (`real::dev_create_fence`), any other – one of XCL's that a hooked queue was told
+/// to signal – by a reference taken here (D3DMetal's objects are outside the memory
+/// `VirtualQuery` reports, so a pointer is not checked: every caller passes a fence a queue
+/// was just given).
+fn entry(g: &mut Option<HashMap<usize, Fence>>, fence: usize) -> &mut Fence {
+    g.get_or_insert_with(HashMap::new).entry(fence).or_insert_with(|| {
+        if !super::real::is_title_fence(fence) {
+            unsafe { borrowed(fence, |f| std::mem::forget(f.clone())) };
+        }
+        Fence::default()
+    })
+}
 
 /// the event a completion sets (auto-reset); the first use starts the thread that follows it
 fn event() -> usize {
@@ -80,7 +95,7 @@ unsafe fn arm(fence: usize, value: u64) {
 pub(super) unsafe fn note_queue_signal(fence: usize, value: u64) {
     let cell = {
         let mut g = FENCES.lock().unwrap_or_else(|e| e.into_inner());
-        let f = g.get_or_insert_with(HashMap::new).entry(fence).or_default();
+        let f = entry(&mut g, fence);
         f.signalled = f.signalled.max(value);
         f.cell.is_some()
     };
@@ -95,16 +110,50 @@ pub(super) unsafe fn note_queue_signal(fence: usize, value: u64) {
 /// A queue was told to wait for `fence` (one of the title's) to reach `value`.
 pub(super) fn note_queue_wait(fence: usize, value: u64) {
     let mut g = FENCES.lock().unwrap_or_else(|e| e.into_inner());
-    let f = g.get_or_insert_with(HashMap::new).entry(fence).or_default();
+    let f = entry(&mut g, fence);
     f.waited = f.waited.max(value);
 }
 
-/// The CPU signalled `fence`.
-pub(super) fn note_cpu_signal(fence: usize) {
-    let known = FENCES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.get(&fence).is_some_and(|f| f.cell.is_some()));
+/// The CPU signalled `fence` with `value`; its completed value was `before`. Signal sets the
+/// value: one below `before` rewinds the fence (used again from 0), and the values queues were
+/// told of before are behind it then. A Signal forward (a CPU job done – DirectStorage's –
+/// while queues still wait for later values, or signal them) changes nothing of theirs.
+pub(super) fn note_cpu_signal(fence: usize, value: u64, before: u64) {
+    let known = {
+        let mut g = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_mut().and_then(|m| m.get_mut(&fence)) {
+            Some(f) => {
+                if value < before {
+                    f.signalled = f.signalled.min(value);
+                    f.waited = f.waited.min(value);
+                }
+                f.cell.is_some()
+            }
+            None => false,
+        }
+    };
     if known {
         refresh();
     }
+}
+
+/// (tests) A fence a test named with a stand-in pointer is forgotten.
+#[cfg(test)]
+pub(super) fn forget_for_test(fence: usize) {
+    if let Some(m) = FENCES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&fence);
+    }
+}
+
+/// Every title fence a queue was told to signal or wait for: (fence, completed value, highest
+/// value a queue was told to signal, highest value a queue was told to wait for) – `stall`.
+pub(super) fn snapshot() -> Vec<(usize, u64, u64, u64)> {
+    let fences: Vec<(usize, u64, u64)> = {
+        let g = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().flatten().map(|(&p, f)| (p, f.signalled, f.waited)).collect()
+    };
+    // (the completed values outside the lock: a queue's Signal takes it)
+    fences.into_iter().map(|(p, sig, wait)| (p, unsafe { borrowed(p, |f| f.GetCompletedValue()) }.unwrap_or(u64::MAX), sig, wait)).collect()
 }
 
 /// Diagnostic summary of title fences whose completed value lags their signalled or waited value.
@@ -128,7 +177,7 @@ pub(super) fn pending_summary() -> String {
 pub(super) unsafe extern "system" fn completed_value_address(this: *mut c_void) -> *const u64 {
     let (cell, pending) = {
         let mut g = FENCES.lock().unwrap_or_else(|e| e.into_inner());
-        let f = g.get_or_insert_with(HashMap::new).entry(this as usize).or_default();
+        let f = entry(&mut g, this as usize);
         match f.cell {
             Some(c) => return c.0.as_ptr(),
             None => {
@@ -186,8 +235,26 @@ mod tests {
             note_queue_signal(p as usize, 7);
             wait(cell, 7);
             fence.Signal(9).unwrap();
-            note_cpu_signal(p as usize);
+            note_cpu_signal(p as usize, 9, 7);
             assert_eq!(*cell, 9);
+            // a real fence is held (`entry`): its value can be asked from any thread
+            let mine = |p: usize| {
+                let g = FENCES.lock().unwrap_or_else(|e| e.into_inner());
+                let f = &g.as_ref().unwrap()[&p];
+                (unsafe { borrowed(p, |f| f.GetCompletedValue()) }, f.signalled, f.waited)
+            };
+            assert_eq!(mine(p as usize), (Some(9), 7, 0));
+            // a CPU Signal forward, below what a queue waits for or was told to signal: theirs stay
+            note_queue_wait(p as usize, 20);
+            note_queue_signal(p as usize, 15);
+            fence.Signal(12).unwrap();
+            note_cpu_signal(p as usize, 12, 9);
+            assert_eq!(mine(p as usize), (Some(12), 15, 20));
+            // a rewind (below the value it had): what queues were told is behind it
+            fence.Signal(2).unwrap();
+            note_cpu_signal(p as usize, 2, 12);
+            assert_eq!(mine(p as usize), (Some(2), 2, 2));
+            assert_eq!(*cell, 2);
             std::mem::forget(fence); // the map keeps its address
         }
     }

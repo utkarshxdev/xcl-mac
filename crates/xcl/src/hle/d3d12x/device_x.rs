@@ -1277,6 +1277,9 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
                 super::indirect::register(sig, stride, &list);
             } else if matches!(list.as_slice(), [a] if a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32) {
                 super::bind::note_dispatch_mesh_signature(sig, stride);
+            } else if matches!(list.as_slice(), [a] if a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32) {
+                // (its group counts are checked before the GPU runs them: `indirect::sanitize`)
+                super::indirect::note_plain_dispatch(sig, stride);
             }
         } else if needs_root {
             super::bind::note_root_changing_signature(sig);

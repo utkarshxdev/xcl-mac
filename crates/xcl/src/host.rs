@@ -90,6 +90,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 if let Some(l) = crate::hle::d3d12x::lazy_stats() {
                     crate::xlog_info!("{l}");
                 }
+                crate::xlog_info!("{}", crate::hle::d3d12x::gpu_work_line());
                 if let Some(v) = unwrap.now() {
                     crate::xlog_info!("video memory: {} MB local{} (upload staging {} MB)", v >> 20, if unwrap.wraps { " – unwrapped" } else { "" }, crate::gpu::texture::staging_bytes() >> 20);
                 }
