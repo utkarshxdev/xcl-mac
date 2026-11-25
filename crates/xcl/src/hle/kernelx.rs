@@ -226,6 +226,34 @@ pub mod mirrors {
 /// pages – GPU-visible on the console like all title memory.
 const MEM_64K_PAGES: u32 = 0x2040_0000;
 
+/// `XCL_SPARSE_64K_MAX_MB` (per title; unset: no limit): a reservation of 64 KiB pages made with no
+/// commit, and a block of physical pages (`AllocateTitlePhysicalPages`), of more than this many MB
+/// are plain memory, outside the sparse windows. GTA VI on Series S reserves its physical-page
+/// pool so (one 3.9 GB reservation; its pages' homes one block): in the windows each page of it got
+/// a 64 KiB tile of video memory the GPU never reads there – its streamed textures are kept in step
+/// from the CPU view – about 4 GB of Metal private memory, and a tile mapping and a clear for each
+/// page that moved while it loaded. On Series X the same pool lies outside the windows already.
+fn sparse_64k_max() -> usize {
+    #[cfg(test)]
+    if let Some(m) = TEST_SPARSE_64K_MAX.with(|c| c.get()) {
+        return m;
+    }
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("XCL_SPARSE_64K_MAX_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(usize::MAX, |mb| mb.saturating_mul(1 << 20));
+        if max != usize::MAX {
+            crate::xlog_info!("kernelx: reservations of 64 KiB pages and blocks of physical pages over {} MB are plain memory, outside the sparse windows (XCL_SPARSE_64K_MAX_MB)", max >> 20);
+        }
+        max
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `sparse_64k_max` for this test thread
+    static TEST_SPARSE_64K_MAX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Commit `[a, a + n)` of a sparse window (the title's reservations there) and give it video
 /// memory (`d3d12x::sparse`).
 unsafe fn commit_sparse(a: usize, n: usize, p: u32) -> *mut c_void {
@@ -248,8 +276,13 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
         trace_mem("VirtualAlloc (sparse commit)", addr as usize, size, t as u64, p, q as usize);
         return q;
     }
-    // the title's own reservations of 64 KiB pages: in a sparse window, so the GPU sees them
-    if addr.is_null() && t & 0x2000 != 0 && t & MEM_64K_PAGES == MEM_64K_PAGES {
+    // the title's own reservations of 64 KiB pages: in a sparse window, so the GPU sees them –
+    // but one made with no commit over `sparse_64k_max`, which is plain memory below
+    let over = t & 0x1000 == 0 && size > sparse_64k_max();
+    if over && addr.is_null() && t & MEM_64K_PAGES == MEM_64K_PAGES {
+        crate::xlog_info!("kernelx: a reservation of {size:#x} bytes of 64 KiB pages is plain memory, outside the sparse windows (XCL_SPARSE_64K_MAX_MB)");
+    }
+    if addr.is_null() && t & 0x2000 != 0 && t & MEM_64K_PAGES == MEM_64K_PAGES && !over {
         if let Some(q) = uma.and_then(|u| u.sparse_reserve(size)) {
             if t & 0x1000 != 0 && commit_sparse(q, size, p).is_null() {
                 uma.map(|u| u.sparse_release(q));
@@ -1389,10 +1422,20 @@ pub unsafe extern "system" fn AllocateTitlePhysicalPages(_p: HANDLE, _t: u32, nu
     // (a sparse or plain home is committed when it is used: `home_again`); without room in
     // unified memory plain memory (pages mapped into the title's own reservations never use
     // their home: a retail game's 6.1 GB of them did not fit next to its GPU heaps)
-    let block = u.sparse_alloc(bytes, PHYS_PAGE).map(|(p, _)| p).or_else(|| u.alloc(bytes, PHYS_PAGE).map(|p| p as usize)).or_else(|| {
+    // (a block over `sparse_64k_max`: plain memory whatever the room)
+    let over = bytes > sparse_64k_max();
+    let in_uma = if over {
+        crate::xlog_info!("AllocateTitlePhysicalPages({n}): over XCL_SPARSE_64K_MAX_MB – their home is plain memory");
+        None
+    } else {
+        u.sparse_alloc(bytes, PHYS_PAGE).map(|(p, _)| p).or_else(|| u.alloc(bytes, PHYS_PAGE).map(|p| p as usize))
+    };
+    let block = in_uma.or_else(|| {
         let p = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| crate::xlog_info!("AllocateTitlePhysicalPages({n}): no room in unified memory – their home is plain memory"));
+        if !over {
+            ONCE.call_once(|| crate::xlog_info!("AllocateTitlePhysicalPages({n}): no room in unified memory – their home is plain memory"));
+        }
         (p != 0).then_some(p)
     });
     let Some(block) = block else {
@@ -2419,6 +2462,65 @@ mod tests {
             assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, pages.as_mut_ptr()), 1);
             assert!(!PHYS_BLOCKS.lock().unwrap().contains_key(&page_index(pages[0]).unwrap()));
             assert!(MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, 4, pages.as_mut_ptr()).is_null());
+        }
+    }
+
+    /// `XCL_SPARSE_64K_MAX_MB`: a reservation of 64 KiB pages with no commit and a block of
+    /// physical pages over it are plain memory (no tile of video memory); its pages mapped into
+    /// the reservation, moved, sent home and mapped again keep their bytes.
+    #[test]
+    fn a_page_pool_over_the_limit_is_plain_memory_and_keeps_its_pages() {
+        unsafe {
+            let Some(u) = crate::gpu::uma::get() else { return };
+            if !u.has_sparse() {
+                return;
+            }
+            TEST_SPARSE_64K_MAX.with(|c| c.set(Some(4 * PHYS_PAGE)));
+            let t = MEM_64K_PAGES | mem::MEM_RESERVE;
+            let pool = VirtualAlloc(std::ptr::null(), 8 * PHYS_PAGE, t, mem::PAGE_READWRITE) as usize;
+            let small = VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, t, mem::PAGE_READWRITE) as usize;
+            assert!(pool != 0 && !u.is_sparse(pool) && !u.contains(pool), "a reservation over the limit is plain memory");
+            assert!(small != 0 && u.is_sparse(small), "one under it is in a sparse window");
+            let mut n = 8usize;
+            let mut pages = [0usize; 8];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let home = page_home(pages[0]).unwrap();
+            assert!(!u.is_sparse(home) && !u.contains(home), "so are the homes of a block over it");
+            let mut two = 2usize;
+            let mut few = [0usize; 2];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut two, few.as_mut_ptr()), 1);
+            assert!(u.contains(page_home(few[0]).unwrap()), "a block under it has its homes in unified memory");
+            // the pages in the pool, one moved to a second place, sent home and mapped again:
+            // their bytes stay
+            assert_eq!(MapTitlePhysicalPages(pool as *mut c_void, 8, 0, 4, pages.as_mut_ptr()) as usize, pool);
+            for (i, _) in pages.iter().enumerate() {
+                *((pool + i * PHYS_PAGE + 0x40) as *mut u32) = 0xA000 + i as u32;
+            }
+            let cpu = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            let mut one = [pages[3]];
+            assert_eq!(MapTitlePhysicalPages(cpu as *mut c_void, 1, 0, 4, one.as_mut_ptr()) as usize, cpu);
+            assert_eq!(*((cpu + 0x40) as *const u32), 0xA003, "moved with its bytes");
+            let mut none = [0usize];
+            assert_eq!(MapTitlePhysicalPages(cpu as *mut c_void, 1, 0, 4, none.as_mut_ptr()) as usize, cpu);
+            let at_home = page_address(pages[3]).unwrap();
+            assert!(!u.is_sparse(at_home), "home is plain memory");
+            assert_eq!(*((at_home + 0x40) as *const u32), 0xA003, "kept at home");
+            assert_eq!(MapTitlePhysicalPages((pool + 3 * PHYS_PAGE) as *mut c_void, 1, 0, 4, one.as_mut_ptr()) as usize, pool + 3 * PHYS_PAGE);
+            for i in 0..8 {
+                assert_eq!(*((pool + i * PHYS_PAGE + 0x40) as *const u32), 0xA000 + i as u32, "page {i}");
+            }
+            assert!(
+                crate::hle::d3d12x::sparse::mapped_ranges().iter().all(|&(a, b)| b <= pool || a >= pool + 8 * PHYS_PAGE),
+                "no tile of video memory under the pool"
+            );
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 8, pages.as_mut_ptr()), 1);
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, few.as_mut_ptr()), 1);
+            TEST_SPARSE_64K_MAX.with(|c| c.set(None));
+            mem::VirtualFree(pool as *mut c_void, 0, mem::MEM_RELEASE);
+            mem::VirtualFree(cpu as *mut c_void, 0, mem::MEM_RELEASE);
+            if let Some(u) = crate::gpu::uma::get() {
+                u.sparse_release(small);
+            }
         }
     }
 
