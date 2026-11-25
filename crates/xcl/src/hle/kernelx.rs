@@ -2090,7 +2090,7 @@ fn module_handle_in(reg: &crate::hle::Registry, name: &str) -> usize {
                 // minappmodelx) fall back to the HLE pseudo handle, matching LoadLibrary.
                 // SAFETY: `wide(name)` produces a valid NUL-terminated UTF-16 string.
                 let real = unsafe { ll::GetModuleHandleW(crate::util::wide(name).as_ptr()) as usize };
-                if real != 0 {
+                if real != 0 || m.real_dll {
                     return real;
                 }
             }
@@ -2879,6 +2879,20 @@ mod tests {
         }
     }
 
+    /// GetModuleHandle of a name routed to a module of XCL's that stands for a real DLL
+    /// (`HleModule::real_dll`, dbghelp) answers as the system does: NULL while that DLL is not
+    /// loaded, never XCL's pseudo handle (which knows only the functions XCL overrides).
+    #[test]
+    fn get_module_handle_of_a_real_dll_not_loaded_is_null() {
+        if !crate::hle::dbghelp::enabled() {
+            return;
+        }
+        let mut cfg = crate::config::Config::default();
+        cfg.aliases.insert("xcl_unloaded_real_dll_probe.dll".into(), crate::hle::dbghelp::DBGHELP.into());
+        let reg = crate::hle::build(&cfg);
+        assert_eq!(module_handle_in(&reg, "xcl_unloaded_real_dll_probe.dll"), 0);
+    }
+
     /// A move whose destination cannot be committed fails with the page still mapped away where
     /// it was: its bytes and both lookups are kept.
     #[test]
@@ -2886,9 +2900,10 @@ mod tests {
         unsafe {
             let old = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
             *(old as *mut u32) = 7;
-            // an address with nothing reserved: committing there fails
-            let at = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
-            mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE);
+            // an address where nothing is ever reserved (the low 64 KiB): committing there fails.
+            // (An address freed here first could be reserved by another thread before the move –
+            // a test thread suspended in between while another dumped the process.)
+            let at = 0x1000usize;
             let page = 0x7E57_0000usize;
             let mut away = Away::default();
             away.at.insert(old, page);

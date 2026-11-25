@@ -385,6 +385,9 @@ pub fn load_library(name: &str) -> Option<usize> {
                 if let Some(h) = system_module(name) {
                     return Some(h);
                 }
+                if m.real_dll {
+                    return None;
+                }
             }
             return Some(modules::hle_handle(m.name));
         }

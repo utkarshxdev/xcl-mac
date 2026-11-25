@@ -476,7 +476,8 @@ impl std::ops::Deref for PageList {
 /// it named (snapshot at enqueue, as for a request that runs).
 enum FillTarget {
     Virtual,
-    Pages(PageList),
+    /// the pages at EnqueueRequest and the title's table (`Pages::table`)
+    Pages(PageList, Option<u64>),
 }
 
 /// Fill the title's destination of `r` (exactly `destination_size` bytes) with solid blocks.
@@ -491,7 +492,10 @@ unsafe fn bcpack_fill(r: &Request, target: &FillTarget) -> bool {
         }
     };
     let ok = match target {
-        FillTarget::Pages(pages) => crate::hle::kernelx::write_physical_pages_with(pages, r.destination_page_offset as usize, n, write),
+        FillTarget::Pages(pages, table) => {
+            let now = pages_now(&Pages { snapshot: pages.to_vec(), table: *table }, r, "destination");
+            crate::hle::kernelx::write_physical_pages_with(&now, r.destination_page_offset as usize, n, write)
+        }
         FillTarget::Virtual => {
             if !writable(r.destination as usize, n) {
                 return false;
@@ -955,6 +959,137 @@ unsafe fn snapshot_page_array(ptr: u64, offset: u16, byte_len: u32) -> Result<Ve
     snapshot_page_list(ptr, offset, byte_len).map(|l| l.to_vec())
 }
 
+/// `XCL_DSTORAGE_LATE_PAGES=0`: a request's page array is what it was at EnqueueRequest (its 0
+/// entries read again at the request's turn), and a half-full queue submits all it holds – as
+/// before. Otherwise a page array the title keeps in its own memory is read when the request
+/// runs (`pages_now`) and a half-full queue leaves such requests for the title's Submit
+/// (`QueueInner::submit_auto`). GTA VI fills its streaming page table for a batch in its own
+/// submit path, right before Submit (game+0x1400e88f0), and leaves an entry as it was when it
+/// frees the page: read at EnqueueRequest, an entry was 0 – refused by the thousand – or named
+/// a page that held something else by then, and the data went there (run 63: a texture's
+/// blocks over a drawable's texture slots, which the game then read as a pointer).
+fn late_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_DSTORAGE_LATE_PAGES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether `p` lies on the calling thread's stack: a page array there is gone by the request's
+/// turn (titles pass arrays on the stack too), so its snapshot is all there is.
+fn on_own_stack(p: u64) -> bool {
+    let (mut lo, mut hi) = (0usize, 0usize);
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi) };
+    lo != 0 && (lo..hi).contains(&(p as usize))
+}
+
+/// A request's physical page array: the pages it named at EnqueueRequest, and where the title
+/// keeps it – None for an array on the enqueuing thread's stack (or `XCL_DSTORAGE_LATE_PAGES=0`).
+#[derive(Clone)]
+struct Pages {
+    snapshot: Vec<usize>,
+    table: Option<u64>,
+}
+
+impl Pages {
+    /// `byte_len` bytes at `offset` into the pages the array at `ptr` names.
+    unsafe fn take(ptr: u64, offset: u16, byte_len: u32) -> Result<Pages, HRESULT> {
+        let snapshot = snapshot_page_array(ptr, offset, byte_len)?;
+        let table = (late_pages() && !on_own_stack(ptr)).then_some(ptr);
+        Ok(Pages { snapshot, table })
+    }
+}
+
+/// Entries of the title's page tables read again at their request's turn: (filled since
+/// EnqueueRequest – 0 then –, moved to another page, cleared to 0); and requests that found an
+/// entry still 0 there: (filled while XCL looked again, left 0).
+static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// (entries filled, moved to another page, cleared since EnqueueRequest; requests whose 0 entry
+/// was filled while XCL looked again, requests whose entry stayed 0)
+pub fn late_page_counts() -> [u64; 5] {
+    std::array::from_fn(|k| LATE[k].load(Ordering::Relaxed))
+}
+
+/// Looks at a page table still naming no page (an entry 0) at its request's turn, 1 ms apart:
+/// the title may be filling it right now (a request a full queue sent before the title's
+/// Submit). Requests in a row whose looks found nothing (`ZERO_IDLE`) stop the looks for a
+/// second – a title that leaves an entry 0 on purpose must not slow its queue down by 8 ms a
+/// request.
+const ZERO_LOOKS: u32 = 8;
+const ZERO_IDLE: u32 = 4;
+static ZERO_FRUITLESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ZERO_QUIET_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `now` (the table at `at`, `len` bytes) looked at again while an entry is 0 (`ZERO_LOOKS`).
+unsafe fn look_again_while_zero(now: &mut [usize], at: u64, len: usize, r: &Request, what: &str) {
+    let ms = || (crate::log::uptime() * 1000.0) as u64;
+    if ms() < ZERO_QUIET_UNTIL_MS.load(Ordering::Relaxed) {
+        LATE[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let mut again = vec![0usize; now.len()];
+    for _ in 0..ZERO_LOOKS {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if !read_own(at as usize, again.as_mut_ptr() as *mut u8, len) {
+            break;
+        }
+        now.copy_from_slice(&again);
+        if !now.contains(&0) {
+            LATE[3].fetch_add(1, Ordering::Relaxed);
+            ZERO_FRUITLESS.store(0, Ordering::Relaxed);
+            return;
+        }
+    }
+    let n = LATE[4].fetch_add(1, Ordering::Relaxed);
+    if n < 8 {
+        crate::xlog_info!(
+            "DirectStorage: {what} page table at {at:#x} still names no page (entry {} of {} is 0) after {ZERO_LOOKS} ms; {} bytes, file offset {:#x}",
+            now.iter().position(|&e| e == 0).unwrap_or(0),
+            now.len(),
+            r.destination_size,
+            r.offset
+        );
+    }
+    if ZERO_FRUITLESS.fetch_add(1, Ordering::Relaxed) + 1 >= ZERO_IDLE {
+        ZERO_FRUITLESS.store(0, Ordering::Relaxed);
+        ZERO_QUIET_UNTIL_MS.store(ms() + 1000, Ordering::Relaxed);
+    }
+}
+
+/// The pages a request's array names at its turn: the title's table read now (`late_pages`), or
+/// the snapshot when there is no table to read or it cannot be read. With
+/// `XCL_DSTORAGE_LATE_PAGES=0`, the snapshot with its 0 entries read again (as before).
+unsafe fn pages_now(p: &Pages, r: &Request, what: &str) -> Vec<usize> {
+    let Some(at) = p.table else {
+        return p.snapshot.clone();
+    };
+    let mut now = vec![0usize; p.snapshot.len()];
+    let len = std::mem::size_of_val(&now[..]);
+    if !read_own(at as usize, now.as_mut_ptr() as *mut u8, len) {
+        return p.snapshot.clone();
+    }
+    if now.contains(&0) {
+        look_again_while_zero(&mut now, at, len, r, what);
+    }
+    for (k, (&was, &is)) in p.snapshot.iter().zip(&now).enumerate() {
+        if was == is {
+            continue;
+        }
+        let class = if was == 0 { 0 } else if is == 0 { 2 } else { 1 };
+        let n = LATE[class].fetch_add(1, Ordering::Relaxed);
+        if class != 0 && n < 8 {
+            crate::xlog_info!(
+                "DirectStorage: {what} page table entry {k} at {at:#x} changed after EnqueueRequest: {was:#x} -> {is:#x} (the page it named before: {}); {} bytes, file offset {:#x}",
+                crate::hle::kernelx::describe_physical_page(was),
+                r.destination_size,
+                r.offset
+            );
+        } else if class == 0 && n.is_power_of_two() && n >= 1024 {
+            crate::xlog_info!("DirectStorage: {} page table entries filled in after EnqueueRequest so far", n + 1);
+        }
+    }
+    now
+}
+
 unsafe fn read_own(at: usize, out: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1008,7 +1143,7 @@ pub fn counters() -> (u64, u64, u64) {
 
 /// Local diagnostic: the last request that wrote each 64 KiB page of title memory (where its
 /// bytes landed for the CPU), so a copy out of a GPU view can tell whether its source was ever
-/// streamed in (`last_write_at`).
+/// streamed in, and a crash what last wrote the memory it read (`last_write_at`).
 struct PageWrite {
     seq: u64,
     t: f64,
@@ -1019,11 +1154,21 @@ struct PageWrite {
 static PAGE_WRITES: Mutex<Option<std::collections::HashMap<usize, PageWrite>>> = Mutex::new(None);
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Whether `note_written` keeps what each request wrote where (`XCL_DSTORAGE_PAGE_LOG=0`: not):
+/// a crash names the request that last wrote the memory its registers point at (`eh`), and
+/// `XCL_TRACE_PAGES` the requests that write a traced page.
+fn page_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_DSTORAGE_PAGE_LOG").map_or(true, |v| v.trim() != "0"))
+}
+
 fn note_written(pages: impl Iterator<Item = usize>, r: &Request) {
-    // (kept only while pages are traced: `XCL_TRACE_PAGES`)
-    if !crate::hle::kernelx::tracing() {
+    if !page_log() {
         return;
     }
+    // (the addresses first: `kernelx::page_address` takes kernelx's locks, which must not be
+    // waited on while PAGE_WRITES is held – a crash's report reads it)
+    let pages: Vec<usize> = pages.collect();
     let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let t = crate::log::uptime();
     let mut traced = Vec::new();
@@ -1050,14 +1195,35 @@ fn note_written(pages: impl Iterator<Item = usize>, r: &Request) {
     }
 }
 
+/// `last_write_at` for a crash's report: the record is waited for 100 ms at most, once – a thread
+/// stopped while it held it would hold it for good; after that each call looks once.
+pub fn last_write_at_for_crash(addr: usize) -> String {
+    static GAVE_UP: AtomicBool = AtomicBool::new(false);
+    let tries = if GAVE_UP.load(Ordering::Relaxed) { 1 } else { 100 };
+    for k in 0..tries {
+        match PAGE_WRITES.try_lock() {
+            Ok(g) => return describe_write(g.as_ref().and_then(|m| m.get(&(addr & !0xFFFF)))),
+            Err(std::sync::TryLockError::Poisoned(e)) => return describe_write(e.into_inner().as_ref().and_then(|m| m.get(&(addr & !0xFFFF)))),
+            Err(std::sync::TryLockError::WouldBlock) if k + 1 < tries => std::thread::sleep(std::time::Duration::from_millis(1)),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+    GAVE_UP.store(true, Ordering::Relaxed);
+    "unknown (the record is busy)".into()
+}
+
+fn describe_write(w: Option<&PageWrite>) -> String {
+    match w {
+        Some(w) => format!("request #{} at {:.3} s (options {:#x}, destination {:#x}, {} bytes)", w.seq, w.t, w.options, w.dest, w.bytes),
+        None if page_log() => "no DirectStorage request".into(),
+        None => "not recorded (XCL_DSTORAGE_PAGE_LOG=0)".into(),
+    }
+}
+
 /// The DirectStorage request that last wrote the 64 KiB page of `addr`, as text.
 pub fn last_write_at(addr: usize) -> String {
-    let g = PAGE_WRITES.lock().unwrap();
-    match g.as_ref().and_then(|m| m.get(&(addr & !0xFFFF))) {
-        Some(w) => format!("request #{} at {:.3} s (options {:#x}, destination {:#x}, {} bytes)", w.seq, w.t, w.options, w.dest, w.bytes),
-        None if crate::hle::kernelx::tracing() => "no DirectStorage request".into(),
-        None => "not recorded (XCL_TRACE_PAGES)".into(),
-    }
+    let g = PAGE_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    describe_write(g.as_ref().and_then(|m| m.get(&(addr & !0xFFFF))))
 }
 
 /// Local diagnostic: every live queue – entries enqueued and not submitted, entries submitted
@@ -1079,11 +1245,23 @@ pub fn probe_line() -> String {
         })
         .collect();
     let (n, bytes, failed) = counters();
-    format!("DirectStorage: {n} requests, {} MB, {failed} failed; {}", bytes >> 20, parts.join("; "))
+    let l = late_page_counts();
+    format!(
+        "DirectStorage: {n} requests, {} MB, {failed} failed; title page tables at their turn: {} entries filled, {} moved, {} cleared since EnqueueRequest, 0 entries filled while waiting {} / left 0 {}; batches held for Submit {}, full queues sent {}; {}",
+        bytes >> 20,
+        l[0],
+        l[1],
+        l[2],
+        l[3],
+        l[4],
+        HELD.load(Ordering::Relaxed),
+        FULL_SENT.load(Ordering::Relaxed),
+        parts.join("; ")
+    )
 }
 
 /// Run a request; the destination gets the bytes or nothing.
-unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[usize]>, src_pages: Option<&[usize]>) -> Result<(), HRESULT> {
+unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&Pages>, src_pages: Option<&Pages>) -> Result<(), HRESULT> {
     let n = r.destination_size as usize;
     {
         // the first requests: where a title's data goes and how it is packed
@@ -1111,8 +1289,8 @@ unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[us
     let src: Vec<u8> = if r.memory_source() {
         let mut b = vec![0u8; r.source_size as usize];
         if r.source_physical_pages() {
-            let pages = src_pages.ok_or(E_ACCESS_VIOLATION)?;
-            if !crate::hle::kernelx::read_physical_pages(pages, r.source_page_offset as usize, &mut b) {
+            let pages = pages_now(src_pages.ok_or(E_ACCESS_VIOLATION)?, r, "source");
+            if !crate::hle::kernelx::read_physical_pages(&pages, r.source_page_offset as usize, &mut b) {
                 return Err(E_ACCESS_VIOLATION);
             }
         } else {
@@ -1158,32 +1336,38 @@ unsafe fn execute(r: &Request, file: Option<&FileInner>, dest_pages: Option<&[us
     let payload = if bc != 0 { bcpack_unpack(r, &stage1, n)? } else { stage1 };
 
     if r.dest_physical_pages() {
-        let pages = dest_pages.ok_or(E_ACCESS_VIOLATION)?;
-        // A page number of 0 in the snapshot taken at enqueue (no page has it): the entry is
-        // read again now. A retail title keeps its page arrays in its own tables and fills an
-        // entry after EnqueueRequest – its streaming requests were refused by the thousand
-        // with page 0. An array that had its pages at enqueue stays as it was snapshotted
-        // (titles also pass arrays on the stack).
+        let dest = dest_pages.ok_or(E_ACCESS_VIOLATION)?;
         let late: Vec<usize>;
-        let pages = if pages.contains(&0) && crate::gpu::shader::readable(r.destination as usize, std::mem::size_of_val(pages)) {
-            late = (0..pages.len()).map(|k| if pages[k] != 0 { pages[k] } else { (r.destination as *const usize).add(k).read_unaligned() }).collect();
-            &late[..]
+        let pages: &[usize] = if late_pages() {
+            // the title's table as it is now (`late_pages`)
+            late = pages_now(dest, r, "destination");
+            &late
+        } else if dest.snapshot.contains(&0) && crate::gpu::shader::readable(r.destination as usize, std::mem::size_of_val(&dest.snapshot[..])) {
+            // (as before: an entry that was 0 at enqueue read again now)
+            let snap = &dest.snapshot;
+            late = (0..snap.len()).map(|k| if snap[k] != 0 { snap[k] } else { (r.destination as *const usize).add(k).read_unaligned() }).collect();
+            &late
         } else {
-            pages
+            &dest.snapshot
         };
         let written = crate::hle::kernelx::write_physical_pages(pages, r.destination_page_offset as usize, &payload[..n]);
         if written {
             note_written(pages.iter().filter_map(|&p| crate::hle::kernelx::page_address(p)), r);
         }
         if !written {
-            // (the pages as they were when the request was made: the title's array may hold others by now)
+            // (the pages the request was given: the title's table at its turn, or the snapshot)
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            if N.fetch_add(1, Ordering::Relaxed) < 64 {
                 crate::xlog_warn!(
-                    "DirectStorage: {n} bytes (page offset {}) could not be written to its {} page(s) – the first: {}",
+                    "DirectStorage: {n} bytes (page offset {}, file offset {:#x}) could not be written to its {} page(s) – the first not written: {}",
                     r.destination_page_offset,
+                    r.offset,
                     pages.len(),
-                    pages.first().map_or("none".to_string(), |&p| crate::hle::kernelx::describe_physical_page(p))
+                    pages
+                        .iter()
+                        .find(|&&p| crate::hle::kernelx::page_address(p).is_none())
+                        .or(pages.first())
+                        .map_or("none".to_string(), |&p| crate::hle::kernelx::describe_physical_page(p))
                 );
             }
             return Err(E_ACCESS_VIOLATION);
@@ -1227,8 +1411,8 @@ enum Entry {
         seq: u64,
         req: Request,
         file: Option<Arc<FileInner>>,
-        dest_pages: Option<Vec<usize>>,
-        src_pages: Option<Vec<usize>>,
+        dest_pages: Option<Pages>,
+        src_pages: Option<Pages>,
     },
     /// refused at enqueue: reported in queue order by the worker (unless cancelled, as a request)
     Refused {
@@ -1284,6 +1468,8 @@ struct QueueInner {
     sent: AtomicU64,
     processed: AtomicU64,
     requests_run: AtomicU64,
+    /// (`submit_auto`) requests into the title's pages are held for its Submit now
+    holding: AtomicBool,
 }
 
 impl QueueInner {
@@ -1317,10 +1503,39 @@ impl QueueInner {
 
             }
         }
+        // every failure (a title does not look at a request's result: a failed one is a model or
+        // a texture left as it was); past 4096, every 1024th
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let k = LOGGED.fetch_add(1, Ordering::Relaxed);
+        if k < 4096 || k % 1024 == 0 {
+            let source = if request.memory_source() {
+                format!(
+                    "{} bytes from memory at {:#x}{}",
+                    request.source_size,
+                    request.source,
+                    if request.source_physical_pages() { format!(" (a page array, page offset {})", request.source_page_offset) } else { String::new() }
+                )
+            } else {
+                format!(
+                    "{} bytes at file offset {:#x} of {}",
+                    request.source_size,
+                    request.offset,
+                    // (a request refused at EnqueueRequest has no file of XCL's)
+                    file.map(|f| String::from_utf16_lossy(&f.path)).unwrap_or_else(|| format!("file object {:#x} (refused at EnqueueRequest)", request.source))
+                )
+            };
+            crate::xlog_warn!(
+                "DirectStorage: request failed ({hr:#x}, failure {}): options {:#x}, {} bytes into {:#x}{}, {source}",
+                k + 1,
+                request.options,
+                request.destination_size,
+                request.destination,
+                if request.dest_physical_pages() { format!(" (a page array, page offset {})", request.destination_page_offset) } else { String::new() },
+            );
+        }
         let mut e = self.errors.lock().unwrap();
         e.0 += 1;
         if e.1.is_none() {
-            crate::xlog_warn!("DirectStorage: a request failed ({hr:#x}): {} bytes from {}", request.destination_size, file.map(|f| String::from_utf16_lossy(&f.path)).unwrap_or_default());
             e.1 = Some(FirstError { hr, request, file: file.map(|f| f.path.clone()).unwrap_or_default() });
         }
         unsafe { SetEvent(self.error_event as HANDLE) };
@@ -1335,13 +1550,61 @@ impl QueueInner {
     }
 
     fn submit(self: &Arc<Self>) {
+        self.send(|entries| {
+            self.holding.store(false, Ordering::Relaxed);
+            std::mem::take(entries)
+        });
+    }
+
+    /// A half-full queue submits by itself (as on the PC), but a request whose pages come from
+    /// the title's own table (`Pages::table`), and everything after it, waits for the title's
+    /// Submit: the title fills that table for the batch right before it (`late_pages`). In
+    /// order, so a status or signal behind such a request waits with it. A full queue (one slot
+    /// left, as the console counts them) sends all – the title cannot Submit while it waits for
+    /// room.
+    fn submit_auto(self: &Arc<Self>) {
+        if !late_pages() {
+            return self.submit();
+        }
+        let capacity = self.capacity.max(2);
+        self.send(|entries| {
+            if entries.len() + 1 >= capacity {
+                if entries.iter().any(waits_for_submit) {
+                    let n = FULL_SENT.fetch_add(1, Ordering::Relaxed);
+                    if n < 4 {
+                        crate::xlog_warn!("DirectStorage: a full queue ({} entries) runs requests into the title's pages before its Submit – with its page table as it is", entries.len());
+                    }
+                }
+                self.holding.store(false, Ordering::Relaxed);
+                return std::mem::take(entries);
+            }
+            if entries.len() < (capacity / 2).max(1) {
+                // (half full when the title enqueued, no longer: a Submit took the entries meanwhile)
+                return Vec::new();
+            }
+            let k = entries.iter().position(waits_for_submit).unwrap_or(entries.len());
+            if k == entries.len() {
+                self.holding.store(false, Ordering::Relaxed);
+            } else if !self.holding.swap(true, Ordering::Relaxed) {
+                // (a batch held: counted once, however many entries the title adds after)
+                let n = HELD.fetch_add(1, Ordering::Relaxed);
+                if n < 2 || (n + 1).is_power_of_two() && n >= 63 {
+                    crate::xlog_info!("DirectStorage: a half-full queue submits {k} of its {} entries; the requests into the title's pages wait for its Submit ({} batches so far)", entries.len(), n + 1);
+                }
+            }
+            entries.drain(..k).collect()
+        });
+    }
+
+    /// The entries `take` picks from the pending ones, to the worker.
+    fn send(self: &Arc<Self>, take: impl FnOnce(&mut Vec<Entry>) -> Vec<Entry>) {
         // Lock `worker` before `pending` so concurrent `Submit()` calls always enqueue
         // batches to the channel in strict `seq` order.
         let mut w = self.worker.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        let batch = std::mem::take(&mut self.pending.lock().unwrap().entries);
+        let batch = take(&mut self.pending.lock().unwrap().entries);
         if batch.is_empty() {
             return;
         }
@@ -1399,7 +1662,7 @@ impl QueueInner {
                             continue;
                         }
                         self.requests_run.fetch_add(1, Ordering::Relaxed);
-                        if let Err(hr) = unsafe { execute(&req, file.as_deref(), dest_pages.as_deref(), src_pages.as_deref()) } {
+                        if let Err(hr) = unsafe { execute(&req, file.as_deref(), dest_pages.as_ref(), src_pages.as_ref()) } {
                             self.fail(hr, req, file.as_deref());
                             if since_status >= 0 {
                                 since_status = hr;
@@ -1469,11 +1732,11 @@ impl QueueInner {
         };
         // as on PC: a half-full queue submits by itself
         if n >= (self.capacity / 2).max(1) {
-            self.submit();
+            self.submit_auto();
         }
     }
 
-    fn enqueue_request(self: &Arc<Self>, req: Request, file: Option<Arc<FileInner>>, dest_pages: Option<Vec<usize>>, src_pages: Option<Vec<usize>>) {
+    fn enqueue_request(self: &Arc<Self>, req: Request, file: Option<Arc<FileInner>>, dest_pages: Option<Pages>, src_pages: Option<Pages>) {
         self.enqueue_numbered(|seq| Entry::Request { seq, req, file, dest_pages, src_pages });
     }
 
@@ -1494,10 +1757,24 @@ impl QueueInner {
             p.entries.len()
         };
         if n >= (self.capacity / 2).max(1) {
-            self.submit();
+            self.submit_auto();
         }
     }
 }
+
+/// Whether `e` waits for the title's Submit when a half-full queue submits by itself
+/// (`QueueInner::submit_auto`): a request whose pages come from the title's own table.
+fn waits_for_submit(e: &Entry) -> bool {
+    match e {
+        Entry::Request { dest_pages, src_pages, .. } => [dest_pages, src_pages].into_iter().flatten().any(|p| p.table.is_some()),
+        Entry::Refused { fill: Some(FillTarget::Pages(_, table)), .. } => table.is_some(),
+        _ => false,
+    }
+}
+
+/// half-full queues that left requests for the title's Submit; full queues that sent them
+static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FULL_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Drop for QueueInner {
     fn drop(&mut self) {
@@ -1577,6 +1854,7 @@ unsafe extern "system" fn factory_create_queue(_p: *mut c_void, desc: *const u8,
         sent: AtomicU64::new(0),
         processed: AtomicU64::new(0),
         requests_run: AtomicU64::new(0),
+        holding: AtomicBool::new(false),
     });
     QUEUES.lock().unwrap().push(Arc::downgrade(&inner));
     let o = new_object(queue_vtbl(), inner);
@@ -1630,7 +1908,8 @@ unsafe extern "system" fn queue_enqueue_request(p: *mut c_void, req: *const u8) 
                 fill = if !r.dest_physical_pages() {
                     Some(FillTarget::Virtual)
                 } else {
-                    snapshot_page_list(r.destination, r.destination_page_offset, r.destination_size).ok().map(FillTarget::Pages)
+                    let table = (late_pages() && !on_own_stack(r.destination)).then_some(r.destination);
+                    snapshot_page_list(r.destination, r.destination_page_offset, r.destination_size).ok().map(|l| FillTarget::Pages(l, table))
                 };
             }
         }
@@ -1648,7 +1927,7 @@ unsafe extern "system" fn queue_enqueue_request(p: *mut c_void, req: *const u8) 
         Some(Arc::clone(inner::<FileInner>(f)))
     };
     let dest_pages = if r.dest_physical_pages() {
-        match snapshot_page_array(r.destination, r.destination_page_offset, r.destination_size) {
+        match Pages::take(r.destination, r.destination_page_offset, r.destination_size) {
             Ok(pages) => Some(pages),
             Err(hr) => {
                 return q.enqueue_refused(hr, r, file, None);
@@ -1658,7 +1937,7 @@ unsafe extern "system" fn queue_enqueue_request(p: *mut c_void, req: *const u8) 
         None
     };
     let src_pages = if r.memory_source() && r.source_physical_pages() {
-        match snapshot_page_array(r.source, r.source_page_offset, r.source_size) {
+        match Pages::take(r.source, r.source_page_offset, r.source_size) {
             Ok(pages) => Some(pages),
             Err(hr) => {
                 return q.enqueue_refused(hr, r, file, None);
@@ -1708,19 +1987,36 @@ unsafe extern "system" fn queue_submit(p: *mut c_void) {
 /// executed) whose tag matches (`tag & mask == value`) are skipped without error.
 unsafe extern "system" fn queue_cancel(p: *mut c_void, mask: u64, value: u64) {
     let q = queue(p);
-    let cutoff = {
+    let (cutoff, was_holding) = {
         let mut pend = q.pending.lock().unwrap();
+        let was_holding = q.holding.load(Ordering::Relaxed);
         pend.entries.retain(|e| !matches!(e, Entry::Request { req, .. } | Entry::Refused { req, .. } if req.tag & mask == value));
-        pend.next_seq.saturating_sub(1)
+        (pend.next_seq.saturating_sub(1), was_holding)
     };
-    if cutoff == 0 {
-        return;
+    if cutoff != 0 {
+        let mut rules = q.cancels.lock().unwrap();
+        if let Some(existing) = rules.iter_mut().find(|r| r.mask == mask && r.value == value) {
+            existing.up_to_seq = existing.up_to_seq.max(cutoff);
+        } else {
+            rules.push(CancelRule { up_to_seq: cutoff, mask, value });
+        }
     }
-    let mut rules = q.cancels.lock().unwrap();
-    if let Some(existing) = rules.iter_mut().find(|r| r.mask == mask && r.value == value) {
-        existing.up_to_seq = existing.up_to_seq.max(cutoff);
-    } else {
-        rules.push(CancelRule { up_to_seq: cutoff, mask, value });
+    if was_holding {
+        // what a held batch kept back and nothing holds back now – the entries before the first
+        // request still waiting for the title's Submit, all of them when none is left (the hold
+        // ends) – goes: a queue that submits itself at half full had sent them (`submit_auto`)
+        q.send(|entries| {
+            if !q.holding.load(Ordering::Relaxed) {
+                // (the hold ended meanwhile – a Submit, a full queue's send, another Cancel: what
+                // is pending now is the title's next batch, for its Submit)
+                return Vec::new();
+            }
+            let k = entries.iter().position(waits_for_submit).unwrap_or(entries.len());
+            if k == entries.len() {
+                q.holding.store(false, Ordering::Relaxed);
+            }
+            entries.drain(..k).collect()
+        });
     }
 }
 
@@ -1805,15 +2101,25 @@ unsafe extern "system" fn queue_retrieve_error_record(p: *mut c_void, out: *mut 
     std::ptr::copy_nonoverlapping(rec.as_ptr(), out, ERROR_RECORD_BYTES);
 }
 
-/// DSTORAGE_QUEUE_INFO (0x1C): the queue's desc, empty slots, requests until it submits by itself
+/// DSTORAGE_QUEUE_INFO (0x1C): the queue's desc, empty slots, requests until it submits by
+/// itself. While a batch is held for the title's Submit (`submit_auto`) its entries count as
+/// sent – as a queue that submits itself at half full would have them – and the queue submits by
+/// itself when it is full: a title that waits for room without a Submit must not wait on them.
 unsafe extern "system" fn queue_query(p: *mut c_void, out: *mut u8) {
     if out.is_null() {
         return;
     }
     let q = queue(p);
-    let pending = q.pending.lock().unwrap().entries.len();
-    let empty = q.capacity.saturating_sub(pending) as u16;
-    let until = (q.capacity / 2).max(1).saturating_sub(pending).max(1) as u16;
+    let (pending, holding) = {
+        let p = q.pending.lock().unwrap();
+        (p.entries.len(), q.holding.load(Ordering::Relaxed))
+    };
+    let (empty, until) = if holding {
+        (q.capacity, q.capacity.saturating_sub(1 + pending).max(1))
+    } else {
+        (q.capacity.saturating_sub(pending), (q.capacity / 2).max(1).saturating_sub(pending).max(1))
+    };
+    let (empty, until) = (empty.min(u16::MAX as usize) as u16, until.min(u16::MAX as usize) as u16);
     let mut info = [0u8; 0x1C];
     info[..0x18].copy_from_slice(&q.desc);
     info[0x18..0x1A].copy_from_slice(&empty.to_le_bytes());
@@ -2530,6 +2836,320 @@ mod tests {
             queue_close(q);
             queue_release(q);
             status_release(s);
+        }
+    }
+
+    /// (tests) A queue of `capacity` entries reading from memory, a status array, and the methods
+    /// the tests call. Dropped – an assertion that fails too – it is closed, which waits for its
+    /// worker, and released: declare the buffers its requests read before it.
+    struct TestQueue {
+        q: *mut c_void,
+        s: *mut c_void,
+        enqueue: unsafe extern "system" fn(*mut c_void, *const u8),
+        status: unsafe extern "system" fn(*mut c_void, *mut c_void, u32),
+        submit: unsafe extern "system" fn(*mut c_void),
+        query: unsafe extern "system" fn(*mut c_void, *mut u8),
+        complete: unsafe extern "system" fn(*mut c_void, u32) -> bool,
+        hresult: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    }
+
+    unsafe fn test_queue(capacity: u16, statuses: u32) -> TestQueue {
+        let mut f = std::ptr::null_mut();
+        assert_eq!(DStorageGetFactory(&IID_FACTORY, &mut f), S_OK);
+        let vt = *(f as *const *const usize);
+        let create_queue: unsafe extern "system" fn(*mut c_void, *const u8, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(*vt.add(3));
+        let create_status: unsafe extern "system" fn(*mut c_void, u32, *const u8, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(*vt.add(5));
+        let mut desc = [0u8; 0x18];
+        desc[0..4].copy_from_slice(&1u32.to_le_bytes());
+        desc[8..10].copy_from_slice(&capacity.to_le_bytes());
+        desc[10] = 2;
+        let mut q = std::ptr::null_mut();
+        assert_eq!(create_queue(f, desc.as_ptr(), &IID_QUEUE, &mut q), S_OK);
+        let mut s = std::ptr::null_mut();
+        assert_eq!(create_status(f, statuses, std::ptr::null(), &IID_STATUS_ARRAY, &mut s), S_OK);
+        let (qv, sv) = (*(q as *const *const usize), *(s as *const *const usize));
+        TestQueue {
+            q,
+            s,
+            enqueue: std::mem::transmute(*qv.add(3)),
+            status: std::mem::transmute(*qv.add(4)),
+            submit: std::mem::transmute(*qv.add(6)),
+            query: std::mem::transmute(*qv.add(11)),
+            complete: std::mem::transmute(*sv.add(3)),
+            hresult: std::mem::transmute(*sv.add(4)),
+        }
+    }
+
+    impl TestQueue {
+        unsafe fn wait(&self, index: u32) -> HRESULT {
+            let t = std::time::Instant::now();
+            while !(self.complete)(self.s, index) && t.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            assert!((self.complete)(self.s, index), "status {index} never completed");
+            (self.hresult)(self.s, index)
+        }
+
+        /// DSTORAGE_QUEUE_INFO: (empty slots, requests until the queue submits by itself)
+        unsafe fn info(&self) -> (u16, u16) {
+            let mut info = [0u8; 0x1C];
+            (self.query)(self.q, info.as_mut_ptr());
+            (u16::from_le_bytes([info[0x18], info[0x19]]), u16::from_le_bytes([info[0x1A], info[0x1B]]))
+        }
+    }
+
+    impl Drop for TestQueue {
+        fn drop(&mut self) {
+            unsafe {
+                queue_close(self.q);
+                queue_release(self.q);
+                status_release(self.s);
+            }
+        }
+    }
+
+    /// (tests) `n` title physical pages mapped side by side into a new reservation at `at`, each
+    /// filled with a byte; unmapped and freed when dropped.
+    struct Mapped {
+        pages: Vec<usize>,
+        at: *mut u8,
+    }
+
+    unsafe fn mapped_pages(n: usize, fill: u8) -> Mapped {
+        use crate::hle::kernelx::{AllocateTitlePhysicalPages, MapTitlePhysicalPages, PHYS_PAGE_SIZE};
+        let mut count = n;
+        let mut pages = vec![0usize; n];
+        assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut count, pages.as_mut_ptr()), 1);
+        let reserved = windows_sys::Win32::System::Memory::VirtualAlloc(
+            std::ptr::null(),
+            n * PHYS_PAGE_SIZE,
+            windows_sys::Win32::System::Memory::MEM_RESERVE,
+            windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        );
+        assert!(!reserved.is_null());
+        assert_eq!(MapTitlePhysicalPages(reserved, n, 0, 4, pages.as_mut_ptr()), reserved);
+        std::ptr::write_bytes(reserved as *mut u8, fill, n * PHYS_PAGE_SIZE);
+        Mapped { pages, at: reserved as *mut u8 }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            use crate::hle::kernelx::{FreeTitlePhysicalPages, MapTitlePhysicalPages};
+            unsafe {
+                MapTitlePhysicalPages(self.at as *mut c_void, self.pages.len(), 0, 4, std::ptr::null_mut());
+                windows_sys::Win32::System::Memory::VirtualFree(self.at as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE);
+                FreeTitlePhysicalPages(std::ptr::null_mut(), self.pages.len(), self.pages.as_mut_ptr());
+            }
+        }
+    }
+
+    /// An entry of the title's page table that names one page at EnqueueRequest and another by the
+    /// request's turn (a page the title freed and took again for the batch): the data goes to the
+    /// page the table names then, and the first page keeps what it held. (Read at EnqueueRequest,
+    /// a texture's blocks went over a live object's data in GTA VI's world – run 63.)
+    #[test]
+    fn a_page_table_entry_changed_after_enqueue_is_read_at_the_requests_turn() {
+        use crate::hle::kernelx::PHYS_PAGE_SIZE;
+        if crate::gpu::uma::get().is_none() || !late_pages() {
+            return;
+        }
+        unsafe {
+            let m = mapped_pages(2, 0xAA);
+            let data: Vec<u8> = (0..0x400u32).map(|i| (i * 7 + 3) as u8).collect();
+            let mut table = Box::new([m.pages[0]]);
+            let t = test_queue(16, 1);
+            let moved_before = late_page_counts()[1];
+            (t.enqueue)(t.q, request_ex(SOURCE_MEMORY_BIT | DEST_PHYS_PAGES_BIT, table.as_ptr() as u64, 0x100, data.len() as u32, data.as_ptr() as u64, 0, data.len() as u32, 0, 0).as_ptr());
+            // the title's table names another page by the time it submits
+            std::ptr::write_volatile(&mut table[0], m.pages[1]);
+            (t.status)(t.q, t.s, 0);
+            (t.submit)(t.q);
+            assert_eq!(t.wait(0), S_OK);
+            let first = std::slice::from_raw_parts(m.at.add(0x100), data.len());
+            let second = std::slice::from_raw_parts(m.at.add(PHYS_PAGE_SIZE + 0x100), data.len());
+            assert_eq!(second, &data[..], "the data goes to the page the table names at the request's turn");
+            assert!(first.iter().all(|&b| b == 0xAA), "the page the table named before keeps what it held");
+            assert!(late_page_counts()[1] > moved_before);
+        }
+    }
+
+    /// A half-full queue submits by itself, but requests into the title's pages – whose table the
+    /// title fills right before its Submit – wait for that Submit: none runs with its entry still
+    /// naming the page it named before (a page the title freed: what ran early would write
+    /// there), and all run into the pages the title names when it submits.
+    #[test]
+    fn a_half_full_queue_leaves_requests_into_the_titles_pages_for_its_submit() {
+        use crate::hle::kernelx::PHYS_PAGE_SIZE;
+        if crate::gpu::uma::get().is_none() || !late_pages() {
+            return;
+        }
+        unsafe {
+            // page 0: where the batch goes; page 1: what the table named before
+            let m = mapped_pages(2, 0xEE);
+            std::ptr::write_bytes(m.at.add(PHYS_PAGE_SIZE), 0xDD, PHYS_PAGE_SIZE);
+            let before = std::slice::from_raw_parts(m.at.add(PHYS_PAGE_SIZE), PHYS_PAGE_SIZE);
+            let data: Vec<u8> = (0..0x500u32).map(|i| (i * 11 + 1) as u8).collect();
+            // one entry per request, all naming the old page when they are enqueued (half of 16
+            // is 8: the queue submits by itself at the 8th)
+            let mut table = Box::new([m.pages[1]; 10]);
+            let t = test_queue(16, 1);
+            let held = HELD.load(Ordering::Relaxed);
+            for k in 0..10usize {
+                (t.enqueue)(t.q, request_ex(SOURCE_MEMORY_BIT | DEST_PHYS_PAGES_BIT, table.as_ptr().add(k) as u64, (0x100 * k) as u16, 0x80, data.as_ptr().add(0x80 * k) as u64, 0, 0x80, 0, 0).as_ptr());
+            }
+            (t.status)(t.q, t.s, 0);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!(t.complete)(t.s, 0), "nothing runs before the title's Submit");
+            assert!(before.iter().all(|&b| b == 0xDD), "no request wrote into the page its table named before the title filled it");
+            assert!(std::slice::from_raw_parts(m.at, 0x1000).iter().all(|&b| b == 0xEE));
+            assert!(HELD.load(Ordering::Relaxed) > held, "the batch was held");
+            for k in 0..10 {
+                std::ptr::write_volatile(&mut table[k], m.pages[0]);
+            }
+            (t.submit)(t.q);
+            assert_eq!(t.wait(0), S_OK, "every request ran with the table as the title filled it");
+            for k in 0..10usize {
+                assert_eq!(std::slice::from_raw_parts(m.at.add(0x100 * k), 0x80), &data[0x80 * k..0x80 * (k + 1)], "request {k}");
+            }
+            assert!(before.iter().all(|&b| b == 0xDD), "the page the table named before keeps what it held");
+        }
+    }
+
+    /// Query tells the queue as it is: entries pending before the half-full point count against
+    /// the empty slots and toward its own submit; while a batch is held for the title's Submit
+    /// its entries count as sent and the queue says it submits by itself when it is full – and it
+    /// does: a title that waits for room without a Submit gets its requests run by enqueueing on.
+    #[test]
+    fn query_tells_a_held_batch_as_it_is_and_the_full_queue_sends_it() {
+        if crate::gpu::uma::get().is_none() || !late_pages() {
+            return;
+        }
+        unsafe {
+            let m = mapped_pages(1, 0x33);
+            let data: Vec<u8> = (0..0x780u32).map(|i| (i * 13 + 7) as u8).collect();
+            let table = Box::new([m.pages[0]; 15]);
+            let t = test_queue(16, 1);
+            let request = |k: usize| request_ex(SOURCE_MEMORY_BIT | DEST_PHYS_PAGES_BIT, table.as_ptr().add(k) as u64, (0x100 * k) as u16, 0x80, data.as_ptr().add(0x80 * k) as u64, 0, 0x80, 0, 0);
+            assert_eq!(t.info(), (16, 8), "an empty queue: all slots, half of them to its own submit");
+            for k in 0..3 {
+                (t.enqueue)(t.q, request(k).as_ptr());
+            }
+            assert_eq!(t.info(), (13, 5), "3 pending, nothing held yet");
+            // 10 requests (held at the 8th) and a status: 11 entries, 4 to the full queue's send
+            for k in 3..10 {
+                (t.enqueue)(t.q, request(k).as_ptr());
+            }
+            (t.status)(t.q, t.s, 0);
+            assert_eq!(t.info(), (16, 4));
+            for k in 10..13 {
+                (t.enqueue)(t.q, request(k).as_ptr());
+                assert_eq!(t.info(), (16, (3 - (k - 10)) as u16), "request {k}");
+            }
+            assert!(!(t.complete)(t.s, 0), "held until the queue is full");
+            (t.enqueue)(t.q, request(13).as_ptr());
+            assert_eq!(t.wait(0), S_OK, "the full queue sent the held batch without a Submit");
+            for k in 0..10usize {
+                assert_eq!(std::slice::from_raw_parts(m.at.add(0x100 * k), 0x80), &data[0x80 * k..0x80 * (k + 1)], "request {k}");
+            }
+            assert_eq!(t.info(), (16, 8), "nothing held, nothing pending");
+        }
+    }
+
+    /// Cancelling requests of a held batch: the hold lasts while a request waiting for the
+    /// title's Submit is left; once none is, the hold ends and what it kept back – a status here –
+    /// goes without a Submit, and Query tells an empty queue again.
+    #[test]
+    fn cancelling_a_held_batch_ends_the_hold_and_sends_what_it_kept_back() {
+        if crate::gpu::uma::get().is_none() || !late_pages() {
+            return;
+        }
+        unsafe {
+            let m = mapped_pages(1, 0x44);
+            let data = vec![0x5Au8; 0x80 * 10];
+            let table = Box::new([m.pages[0]; 10]);
+            let t = test_queue(16, 1);
+            // requests 0-4 tagged 0x10, 5-9 tagged 0x20 (held at the 8th), then a status
+            for k in 0..10usize {
+                let tag = if k < 5 { 0x10 } else { 0x20 };
+                (t.enqueue)(t.q, request_ex(SOURCE_MEMORY_BIT | DEST_PHYS_PAGES_BIT, table.as_ptr().add(k) as u64, (0x100 * k) as u16, 0x80, data.as_ptr().add(0x80 * k) as u64, 0, 0x80, 0, tag).as_ptr());
+            }
+            (t.status)(t.q, t.s, 0);
+            let q = queue(t.q);
+            assert!(q.holding.load(Ordering::Relaxed), "held at the 8th");
+            queue_cancel(t.q, 0xFF, 0x10);
+            assert!(q.holding.load(Ordering::Relaxed), "requests 5-9 still wait for the Submit");
+            assert_eq!(t.info(), (16, 9), "6 entries held: 9 more to the full queue's send");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!(t.complete)(t.s, 0), "the status waits behind them");
+            queue_cancel(t.q, 0xFF, 0x20);
+            assert!(!q.holding.load(Ordering::Relaxed), "no request waits for the Submit any more");
+            assert_eq!(t.wait(0), S_OK, "what the hold kept back went without a Submit");
+            assert_eq!(t.info(), (16, 8));
+            assert!(std::slice::from_raw_parts(m.at, 0x1000).iter().all(|&b| b == 0x44), "the cancelled requests wrote nothing");
+        }
+    }
+
+    /// A full queue (one slot left) sends all it holds, requests into the title's pages too: the
+    /// title cannot Submit while it waits for room.
+    #[test]
+    fn a_full_queue_sends_requests_into_the_titles_pages() {
+        if crate::gpu::uma::get().is_none() || !late_pages() {
+            return;
+        }
+        unsafe {
+            let m = mapped_pages(1, 0x11);
+            let data: Vec<u8> = (0..0x180u32).map(|i| (i * 5 + 9) as u8).collect();
+            let table = Box::new([m.pages[0]; 3]);
+            let t = test_queue(4, 1);
+            for k in 0..3usize {
+                (t.enqueue)(t.q, request_ex(SOURCE_MEMORY_BIT | DEST_PHYS_PAGES_BIT, table.as_ptr().add(k) as u64, (0x100 * k) as u16, 0x80, data.as_ptr().add(0x80 * k) as u64, 0, 0x80, 0, 0).as_ptr());
+            }
+            // 3 of 4 slots taken: sent without a Submit
+            let last = std::slice::from_raw_parts(m.at.add(0x200), 0x80);
+            let t0 = std::time::Instant::now();
+            while last != &data[0x100..0x180] && t0.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            assert_eq!(last, &data[0x100..0x180], "the full queue ran its requests without a Submit");
+            (t.status)(t.q, t.s, 0);
+            (t.submit)(t.q);
+            assert_eq!(t.wait(0), S_OK);
+        }
+    }
+
+    /// A page table naming no page at its request's turn is looked at again for a few ms: an
+    /// entry the title fills by then is used; one it leaves 0 stays 0, and after a few such
+    /// requests in a row the looks stop for a second.
+    #[test]
+    fn a_page_table_entry_still_0_at_its_turn_is_looked_at_again() {
+        unsafe {
+            ZERO_QUIET_UNTIL_MS.store(0, Ordering::Relaxed);
+            ZERO_FRUITLESS.store(0, Ordering::Relaxed);
+            let r = Request::default();
+            // filled by the time of the first look
+            let filled_table = Box::new([0x1234usize, 0x5678]);
+            let mut now = vec![0x1234usize, 0];
+            let filled = LATE[3].load(Ordering::Relaxed);
+            look_again_while_zero(&mut now, filled_table.as_ptr() as u64, 16, &r, "test");
+            assert_eq!(now, [0x1234, 0x5678]);
+            assert!(LATE[3].load(Ordering::Relaxed) > filled);
+            // left 0: the looks end with the entry 0
+            let empty = Box::new([0usize; 2]);
+            for _ in 0..ZERO_IDLE {
+                let mut now = vec![0usize; 2];
+                let left = LATE[4].load(Ordering::Relaxed);
+                look_again_while_zero(&mut now, empty.as_ptr() as u64, 16, &r, "test");
+                assert_eq!(now, [0, 0]);
+                assert!(LATE[4].load(Ordering::Relaxed) > left);
+            }
+            // … and after ZERO_IDLE such requests none looks for a second: a filled table is not
+            // read again
+            let mut now = vec![0usize; 2];
+            look_again_while_zero(&mut now, filled_table.as_ptr() as u64, 16, &r, "test");
+            assert_eq!(now, [0, 0], "no look while the looks rest");
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            look_again_while_zero(&mut now, filled_table.as_ptr() as u64, 16, &r, "test");
+            assert_eq!(now, [0x1234, 0x5678], "looks again a second later");
         }
     }
 

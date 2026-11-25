@@ -87,11 +87,10 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
             let c = &*ctx;
             // registers that point at objects: the module of their vtable (which object it is)
             let obj = |v: u64| -> String {
-                let p = v as usize;
-                if p < 0x10000 || !crate::gpu::shader::readable(p, 8) {
+                // (copied: memory unmapped meanwhile must not fault in the filter, `qwords_at`)
+                let Some(vt) = qwords_at(v as usize, 1).map(|q| q[0] as usize) else {
                     return String::new();
-                }
-                let vt = (p as *const usize).read_unaligned();
+                };
                 let d = modules::describe_address(vt);
                 if d.contains('+') { format!(" (vtable {d})") } else { String::new() }
             };
@@ -112,10 +111,91 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
         crate::xlog_error!("{msg}");
         crate::report::write_final(Some(msg));
         crate::log::flush();
+        if !ctx.is_null() {
+            crash_memory(&*ctx, &mut |line| crate::xlog_error!("{line}"));
+            crate::log::flush();
+        }
     }
     match TITLE_FILTER.load(Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         f => std::mem::transmute::<usize, unsafe extern "system" fn(*const EXCEPTION_POINTERS) -> i32>(f)(info),
+    }
+}
+
+/// `n` qwords at `at`, if all of them could be read. A copy by ReadProcessMemory: memory another
+/// thread unmaps or decommits meanwhile fails the copy, not the exception filter that asks (a
+/// fault there is a nested exception, and the title's own filter never runs); `readable` only
+/// spares the call where nothing is.
+unsafe fn qwords_at(at: usize, n: usize) -> Option<Vec<u64>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if at < 0x10000 || n == 0 || !crate::gpu::shader::readable(at, n * 8) {
+        return None;
+    }
+    let mut q = vec![0u64; n];
+    let mut done = 0usize;
+    (ReadProcessMemory(GetCurrentProcess(), at as *const std::ffi::c_void, q.as_mut_ptr().cast(), n * 8, &mut done) != 0 && done == n * 8).then_some(q)
+}
+
+/// One line of a crash's memory: `what` (`p`), the qwords around it – 8 before and 8 from the
+/// one holding `p` on (that one in brackets); near the start or the end of what is readable, as
+/// many from that one on as are –, where they are, and the DirectStorage request that last wrote
+/// their 64 KiB page. With the qwords from the one holding `p` on.
+unsafe fn crash_memory_line(what: &str, p: usize) -> Option<(String, Vec<u64>)> {
+    let at = p & !0x7;
+    let (base, q) = match qwords_at(at.saturating_sub(0x40), 16) {
+        Some(q) => (at - 0x40, q),
+        None => (at, (1..=8).rev().find_map(|n| qwords_at(at, n))?),
+    };
+    let words: Vec<String> = q
+        .iter()
+        .enumerate()
+        .map(|(k, v)| if base + 8 * k == at { format!("[{v:#018x}]") } else { format!("{v:#018x}") })
+        .collect();
+    let line = format!(
+        "crash memory: {what} {p:#x} ({}; last DirectStorage write to its 64 KiB page: {}): from {base:#x}: {}",
+        modules::describe_address(p),
+        crate::hle::dstorage::last_write_at_for_crash(p),
+        words.join(" ")
+    );
+    Some((line, q[(at - base) / 8..].to_vec()))
+}
+
+/// The label of a step further: the qword `k` from the one `p` points into, as `[reg±offset]`
+/// from `p` (`p` need not be 8-aligned: a tagged pointer).
+fn step_label(reg: &str, p: usize, k: usize) -> String {
+    let off = (8 * k) as isize - (p & 0x7) as isize;
+    if off < 0 { format!("[{reg}-{:#x}] ->", off.unsigned_abs()) } else { format!("[{reg}+{off:#x}] ->") }
+}
+
+/// The memory an unhandled exception's registers point at, and one step further – what the
+/// first qwords there point at: whether a table the title read held pointers or something
+/// streamed over it (run 63: a garbage tagged pointer read from [[rsi+0x10] + 8 * index]). Each
+/// window once; one line at a time to `out`.
+unsafe fn crash_memory(c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, out: &mut dyn FnMut(String)) {
+    let regs = [
+        ("rax", c.Rax), ("rbx", c.Rbx), ("rcx", c.Rcx), ("rdx", c.Rdx),
+        ("rsi", c.Rsi), ("rdi", c.Rdi), ("rbp", c.Rbp), ("r8", c.R8),
+        ("r9", c.R9), ("r10", c.R10), ("r11", c.R11), ("r12", c.R12),
+        ("r13", c.R13), ("r14", c.R14), ("r15", c.R15), ("rsp", c.Rsp),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for (n, v) in regs {
+        let p = v as usize;
+        if p < 0x10000 || !seen.insert(p & !0x7) {
+            continue;
+        }
+        let Some((line, after)) = crash_memory_line(n, p) else { continue };
+        out(line);
+        // one step further: the first 8 qwords from the register's that point at readable memory
+        for (k, &q) in after.iter().take(8).enumerate() {
+            let q = q as usize;
+            if q >= 0x10000 && seen.insert(q & !0x7) {
+                if let Some((line, _)) = crash_memory_line(&step_label(n, p, k), q) {
+                    out(line);
+                }
+            }
+        }
     }
 }
 
@@ -1970,6 +2050,54 @@ mod tests {
     /// MONITORX / MWAITX replaced in place: the instruction across an 8-byte boundary (GTA VI's
     /// MONITORX at +7 of its block) becomes the 3-byte NOP, its neighbours kept; a second try
     /// finds the new bytes and leaves them; one past its 16-byte block is not touched.
+    /// A crash's memory: the qwords around what a register points at, and one step further,
+    /// labelled from the register (one not 8-aligned too); near the end of what is readable as
+    /// many qwords as are; nothing for what is not readable; a context with registers of every
+    /// kind gone through without a fault.
+    #[test]
+    fn crash_memory_reads_what_registers_point_at_and_one_step_further() {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        unsafe {
+            let inner: Box<[u64; 16]> = Box::new(std::array::from_fn(|k| 0x1111_0000 + k as u64));
+            let inner_at = inner.as_ptr() as u64;
+            let mut outer: Box<[u64; 16]> = Box::new([0; 16]);
+            // the qword a register 3 bytes into outer[8] points into, and two further on
+            outer[8] = inner_at;
+            outer[10] = inner_at + 0x40;
+            let p = outer.as_ptr() as usize + 8 * 8 + 3;
+            let (line, after) = crash_memory_line("test", p).expect("readable");
+            assert!(line.contains(&format!("[{inner_at:#018x}]")), "{line}");
+            assert_eq!((after[0], after[2]), (inner_at, inner_at + 0x40));
+            assert!(crash_memory_line("test", 0x10).is_none());
+            assert!(crash_memory_line("test", 0xDEAD_0000_0000).is_none());
+            assert_eq!(step_label("rsi", p, 0), "[rsi-0x3] ->");
+            assert_eq!(step_label("rsi", p, 2), "[rsi+0xd] ->");
+            assert_eq!(step_label("rbx", 0x1000, 1), "[rbx+0x8] ->");
+            // the last 16 bytes of a region whose next page is reserved only: 2 qwords
+            let r = VirtualAlloc(std::ptr::null(), 0x2_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(r != 0 && !VirtualAlloc(r as *const _, 0x1_0000, MEM_COMMIT, PAGE_READWRITE).is_null());
+            *((r + 0x1_0000 - 16) as *mut u64) = 0x5151;
+            let (line, after) = crash_memory_line("end", r + 0x1_0000 - 16).expect("the last qwords are readable");
+            assert_eq!(after, [0x5151, 0], "{line}");
+            let mut c: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT = std::mem::zeroed();
+            c.Rsi = p as u64;
+            c.Rax = 0xDEAD_0000_0000;
+            c.Rbx = 1;
+            c.Rcx = u64::MAX;
+            c.Rdx = (r + 0x1_0000 - 8) as u64;
+            c.Rsp = &c as *const _ as u64;
+            let mut lines = Vec::new();
+            crash_memory(&c, &mut |l| lines.push(l));
+            VirtualFree(r as *mut _, 0, MEM_RELEASE);
+            let has = |s: &str| lines.iter().any(|l| l.contains(s));
+            assert!(has(&format!("crash memory: rsi {p:#x}")), "{lines:#?}");
+            assert!(has(&format!("crash memory: [rsi-0x3] -> {inner_at:#x}")), "{lines:#?}");
+            assert!(has(&format!("crash memory: [rsi+0xd] -> {:#x}", inner_at + 0x40)), "{lines:#?}");
+            assert!(has(&format!("crash memory: rdx {:#x}", r + 0x1_0000 - 8)), "{lines:#?}");
+            assert!(!has("crash memory: rax") && !has("crash memory: rbx") && !has("crash memory: rcx"), "{lines:#?}");
+        }
+    }
+
     #[test]
     fn monitorx_and_mwaitx_are_replaced_in_place() {
         use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ};
