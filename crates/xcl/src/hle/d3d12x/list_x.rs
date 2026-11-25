@@ -2172,7 +2172,7 @@ unsafe fn readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -
 unsafe fn texture_readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -> Option<bool> {
     let (tres, tva, tex) = super::title_textures::covering(src, len)?;
     let surf = tex.texels()?;
-    let desc = tres.GetDesc();
+    let desc = crate::gpu::texture::copyable_desc(&tres);
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
         return Some(false);
     }
@@ -4130,6 +4130,8 @@ unsafe fn trace_resolve(what: &str, dst: usize, src: usize, format: i32, extra: 
 /// command list #19 ResolveSubresource(dst, dst sub, src, src sub, format) (PC #19)
 pub(super) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, dst: usize, dst_sub: u32, src: usize, src_sub: u32, format: i32) {
     super::present::note_use(dst, super::present::USE_COPY);
+    // (a lazy title texture gets tiles for all of it before this list runs)
+    super::title_textures::note_gpu_write_lazy(dst);
     trace_resolve("ResolveSubresource", dst, src, format, "");
     pc::<unsafe extern "system" fn(*mut c_void, usize, u32, usize, u32, i32)>(this, PC_RESOLVE_SUBRESOURCE)(this, dst, dst_sub, src, src_sub, format)
 }
@@ -4139,6 +4141,7 @@ pub(super) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, ds
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_void, dst: usize, dst_sub: u32, x: u32, y: u32, src: usize, src_sub: u32, rect: *const windows::Win32::Foundation::RECT, format: i32, mode: i32) {
     super::present::note_use(dst, super::present::USE_COPY);
+    super::title_textures::note_gpu_write_lazy(dst);
     if super::present::trace_frame() {
         trace_resolve("ResolveSubresourceRegion", dst, src, format, &format!(" mode {mode} at ({x}, {y}) rect {:?}", rect.as_ref().map(|r| (r.left, r.top, r.right, r.bottom))));
     }

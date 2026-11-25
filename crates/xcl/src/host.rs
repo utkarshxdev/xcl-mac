@@ -40,8 +40,15 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 [p, e, d, x, f[0], f[1], f[2], f[3], r, b >> 20, fail]
             };
             let mut last = snap();
+            // D3DMetal's count of its video memory is its Metal device's allocated size modulo
+            // 4 GiB: unwrapped by its jumps between looks a quarter of a second apart (it moves
+            // in blocks of 256 MiB; a world load moved it by 1.8 GiB in one 2 s look)
+            let mut unwrap = VideoMemory::default();
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                for _ in 0..8 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    unwrap.look();
+                }
                 let now = snap();
                 let d: Vec<u64> = now.iter().zip(last).map(|(a, b)| a - b).collect();
                 crate::xlog_info!(
@@ -77,6 +84,15 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     let_go,
                     waiting
                 );
+                // the title's textures in its memory: how they were made, what is kept now, the
+                // lazy ones' tiles
+                crate::xlog_info!("{}; {}", crate::hle::d3d12x::device_x::creation_stats(), crate::hle::d3d12x::title_textures::census());
+                if let Some(l) = crate::hle::d3d12x::lazy_stats() {
+                    crate::xlog_info!("{l}");
+                }
+                if let Some(v) = unwrap.now() {
+                    crate::xlog_info!("video memory: {} MB local{} (upload staging {} MB)", v >> 20, if unwrap.wraps { " – unwrapped" } else { "" }, crate::gpu::texture::staging_bytes() >> 20);
+                }
                 last = now;
             }
         });
@@ -149,4 +165,37 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::report::write_final(None);
     crate::log::flush();
     code as i32
+}
+
+/// The local video memory D3DMetal reports, unwrapped: it gives its Metal device's allocated size
+/// truncated to 32 bits (`DXGIAdapter::QueryVideoMemoryInfo`, a MOV EAX, EAX), so a fall of more
+/// than 2 GiB between two looks is a wrap upward, a rise of more than 2 GiB after a wrap one
+/// downward. Elsewhere the figure is as given.
+#[derive(Default)]
+struct VideoMemory {
+    last: Option<u64>,
+    wrapped: u64,
+    /// unwrapping (a Mac host)
+    wraps: bool,
+}
+
+impl VideoMemory {
+    fn look(&mut self) {
+        let Some((local, _)) = crate::hle::d3d12x::real::video_memory() else { return };
+        self.wraps = crate::util::mac_host();
+        if self.wraps {
+            if let Some(last) = self.last {
+                if local + (2 << 30) < last {
+                    self.wrapped += 1;
+                } else if local > last + (2 << 30) && self.wrapped > 0 {
+                    self.wrapped -= 1;
+                }
+            }
+        }
+        self.last = Some(local);
+    }
+
+    fn now(&self) -> Option<u64> {
+        self.last.map(|l| if self.wraps { l + (self.wrapped << 32) } else { l })
+    }
 }

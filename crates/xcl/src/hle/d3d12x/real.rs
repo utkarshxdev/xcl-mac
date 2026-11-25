@@ -1042,6 +1042,9 @@ fn console_slots(kind: Kind) -> Vec<(usize, usize)> {
                 (8, x::create_command_queue_x as usize),
                 (25, x::get_resource_allocation_info_x as usize),
                 (26, x::get_custom_heap_properties_x as usize),
+                // MakeResident / Evict: a lazy title texture stays resident (`lazy_tex::residency`)
+                (34, dev_make_resident_x as usize),
+                (35, dev_evict_x as usize),
                 (29, dev_create_placed_resource_x as usize),
                 // CreateCommittedResource at its PC index too (XDefiant): console code uses the
                 // buffer's GPU address as a CPU pointer – it goes into unified memory
@@ -1391,7 +1394,7 @@ unsafe fn place_console_texture(this: *mut c_void, desc: usize, state: usize, cl
         return None;
     }
     let p = u.alloc(bytes, align)? as usize;
-    let hr = super::device_x::create_placed_resource_x(this, p as u64, desc as *const u8, state as u32, clear as *const c_void, riid, ppv);
+    let hr = super::device_x::with_source(super::device_x::Source::Committed, || super::device_x::create_placed_resource_x(this, p as u64, desc as *const u8, state as u32, clear as *const c_void, riid, ppv));
     if hr < 0 || (*ppv).is_null() {
         u.free(p);
         return None;
@@ -1916,6 +1919,7 @@ unsafe fn forget_resource(res: usize) {
     super::sparse::forget_buffer(res);
     super::present::forget(res);
     super::vram::forget(res);
+    super::lazy_tex::forget(res);
     super::title_textures::forget(res);
     let gone = UMA_BUFFERS.lock().unwrap().as_mut().and_then(|m| m.remove(&res));
     if let (Some((p, _, true)), Some(u)) = (gone, crate::gpu::uma::get()) {
@@ -2546,7 +2550,7 @@ unsafe fn resource_at(this: *mut c_void, desc: *const u8, va: u64) -> *mut c_voi
         return r as *mut c_void;
     }
     let mut r = std::ptr::null_mut();
-    let hr = super::device_x::create_placed_resource_x(this, va, x.as_ptr(), 0, std::ptr::null(), &ID3D12Resource::IID as *const _ as *const GUID, &mut r);
+    let hr = super::device_x::with_source(super::device_x::Source::ViewAt, || super::device_x::create_placed_resource_x(this, va, x.as_ptr(), 0, std::ptr::null(), &ID3D12Resource::IID as *const _ as *const GUID, &mut r));
     if hr < 0 || r.is_null() {
         static N: AtomicU64 = AtomicU64::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -2556,6 +2560,36 @@ unsafe fn resource_at(this: *mut c_void, desc: *const u8, va: u64) -> *mut c_voi
     }
     MADE.lock().unwrap().get_or_insert_with(HashMap::new).insert((va, x), r as usize);
     r
+}
+
+/// device #34 MakeResident(count, objects) as the PC's (counted; lazy title textures left out).
+unsafe extern "system" fn dev_make_resident_x(this: *mut c_void, n: u32, objects: *const *mut c_void) -> HRESULT {
+    residency_x(this, false, n, objects)
+}
+
+/// device #35 Evict(count, objects) as the PC's: a lazy title texture is a reserved resource of
+/// its own in Metal's residency set on D3DMetal – evicted, the next use of it would be of a
+/// texture that is not resident (`lazy_tex::residency`).
+unsafe extern "system" fn dev_evict_x(this: *mut c_void, n: u32, objects: *const *mut c_void) -> HRESULT {
+    residency_x(this, true, n, objects)
+}
+
+unsafe fn residency_x(this: *mut c_void, evict: bool, n: u32, objects: *const *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api(if evict { "real::dev_evict_x" } else { "real::dev_make_resident_x" });
+    type F = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT;
+    let f: F = std::mem::transmute(orig_fn(this, if evict { 35 } else { 34 }));
+    if n == 0 || objects.is_null() || n > 1 << 20 || !crate::gpu::shader::readable(objects as usize, n as usize * 8) {
+        return f(this, n, objects);
+    }
+    let all = std::slice::from_raw_parts(objects, n as usize);
+    let kept = super::lazy_tex::residency(evict, all);
+    if kept.len() == all.len() {
+        return f(this, n, objects);
+    }
+    if kept.is_empty() {
+        return S_OK;
+    }
+    f(this, kept.len() as u32, kept.as_ptr())
 }
 
 /// device #70 (a retail game): a shader resource view of memory, without a resource object:
@@ -3323,6 +3357,24 @@ unsafe fn pc_heap_desc(heap: usize) -> Option<D3D12_HEAP_DESC> {
     let mut h = D3D12_HEAP_DESC::default();
     f(heap as *mut c_void, &mut h);
     Some(h)
+}
+
+/// `pc_allocation_size`, asked once per device and description (textures the title streams
+/// come in a few hundred shapes).
+pub(super) unsafe fn pc_size(device: *mut c_void, d: &[u8; 0x38]) -> u64 {
+    static SIZES: Mutex<Option<HashMap<(usize, [u8; 0x38]), u64>>> = Mutex::new(None);
+    let key = (device as usize, *d);
+    if let Some(&n) = SIZES.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        return n;
+    }
+    let n = pc_allocation_size(device, d);
+    let n = if n == u64::MAX { 0 } else { n };
+    let mut g = SIZES.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() < 1 << 16 {
+        m.insert(key, n);
+    }
+    n
 }
 
 /// The PC driver's size for a (PC) resource description (GetResourceAllocationInfo, slot 25).

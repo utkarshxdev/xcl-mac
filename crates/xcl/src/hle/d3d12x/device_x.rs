@@ -1022,12 +1022,15 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         }
     }
     // render targets, depth buffers, UAV textures: in video memory, aliased by address (`vram`);
-    // sampled textures: on the same shared 64 KiB pages when tiled resources allow, else committed
+    // sampled textures: on the same shared 64 KiB pages when tiled resources allow, else – in a
+    // GPU view, `lazy_tex` – reserved with tiles where the title's memory is, else committed
     let flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
     let mut placed_hr = None;
+    let mut made = Made::Committed;
+    let mut pc_bytes = 0u64;
+    let console_bytes = if buffer { None } else { crate::hle::xg::Texture::new(&x).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && s != 0) };
     if !buffer {
         let pc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
-        let console_bytes = crate::hle::xg::Texture::new(&x).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && s != 0);
         if super::vram::gpu_owned(flags) {
             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
@@ -1035,11 +1038,28 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                         super::title_textures::retire_overlapping(va as usize, bytes as usize);
                     }
                     real::note_title_address(*ppv as usize, va as usize);
+                    note_made(Made::Arena, console_bytes.unwrap_or(0), 0);
                 }
                 return hr;
             }
+            made = Made::OwnedCommitted;
+            if super::title_textures::census_on() {
+                pc_bytes = real::pc_size(this, &d);
+            }
         } else {
             placed_hr = super::vram::place_pages(this, va as usize, &pc, state, clear, console_bytes, riid, ppv);
+            if placed_hr.is_some() {
+                made = Made::Pages;
+            } else {
+                // (the PC's size: what a lazy texture's tiles are weighed against, and the census)
+                if super::lazy_tex::enabled() || super::title_textures::census_on() {
+                    pc_bytes = real::pc_size(this, &d);
+                }
+                placed_hr = super::lazy_tex::create(this, va as usize, &pc, &x, pc_bytes, state, clear, riid, ppv, &|a, n| super::title_textures::pages_present(a, n));
+                if placed_hr.is_some() {
+                    made = Made::Lazy;
+                }
+            }
         }
     }
     let hr = match placed_hr {
@@ -1051,20 +1071,24 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     };
     if hr >= 0 && !buffer && !(*ppv).is_null() {
         static M: AtomicU64 = AtomicU64::new(0);
-        match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)) {
+        note_made(made, console_bytes.unwrap_or(0), pc_bytes);
+        match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32), pc_bytes) {
             Ok(()) => {
                 real::note_title_address(*ppv as usize, va as usize);
+                note_source(console_bytes.unwrap_or(0));
                 return hr;
             }
-            Err(e) if once(&M, 4) => {
-                let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
-                crate::xlog_warn!(
-                    "D3D12.X: CreatePlacedResourceX texture at {va:#x} (dimension {} {}x{}x{}, {} mips, format {}, {} samples, layout {:#x}, flags {:#x}): not kept in step with the memory ({e})",
-                    u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
-                    u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()), u(0x20), u(0x24), u(0x2C), u(0x30)
-                )
+            Err(e) => {
+                note_made(Made::NotKept, console_bytes.unwrap_or(0), pc_bytes);
+                if once(&M, 4) {
+                    let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
+                    crate::xlog_warn!(
+                        "D3D12.X: CreatePlacedResourceX texture at {va:#x} (dimension {} {}x{}x{}, {} mips, format {}, {} samples, layout {:#x}, flags {:#x}): not kept in step with the memory ({e})",
+                        u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
+                        u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()), u(0x20), u(0x24), u(0x2C), u(0x30)
+                    )
+                }
             }
-            Err(_) => {}
         }
     }
     if hr >= 0 && !(*ppv).is_null() {
@@ -1089,7 +1113,95 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
 pub(super) unsafe extern "system" fn create_placed_resource_layout_x(this: *mut c_void, va: u64, desc: *const u8, layout: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let _xcl_api = crate::waitwatch::api("device_x::create_placed_resource_layout_x");
     real::note_newer_device_method(133);
-    create_placed_resource_x(this, va, desc, layout_state(layout), clear, riid, ppv)
+    with_source(Source::Layout, || create_placed_resource_x(this, va, desc, layout_state(layout), clear, riid, ppv))
+}
+
+/// How a title texture placed in its memory was made (`creation_stats`).
+#[derive(Clone, Copy)]
+enum Made {
+    /// sampled: committed
+    Committed,
+    /// sampled: reserved with tiles where the title's memory is (`lazy_tex`)
+    Lazy,
+    /// sampled: on shared pages (`vram::place_pages`)
+    Pages,
+    /// GPU-owned: in an arena (`vram::place`)
+    Arena,
+    /// GPU-owned: committed (no arena for it)
+    OwnedCommitted,
+    /// of those above, not kept in step with the memory (`title_textures::register` refused it:
+    /// render targets, depth buffers, the console's 116 / 117 floats)
+    NotKept,
+}
+
+/// Which method of the title's made a resource (`with_source`).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Source {
+    /// device #44 CreatePlacedResourceX
+    Placed,
+    /// device #133, the same with a barrier layout
+    Layout,
+    /// a view by address (device #70 / #71, `real::resource_at`)
+    ViewAt,
+    /// CreateCommittedResource of a texture in console memory (`real::place_console_texture`)
+    Committed,
+}
+
+thread_local! {
+    static SOURCE: std::cell::Cell<Source> = const { std::cell::Cell::new(Source::Placed) };
+}
+
+/// `f` making resources for the title's method `s`.
+pub(super) fn with_source<R>(s: Source, f: impl FnOnce() -> R) -> R {
+    let was = SOURCE.with(|c| c.replace(s));
+    let r = f();
+    SOURCE.with(|c| c.set(was));
+    r
+}
+
+/// (count, console bytes, PC bytes) by `Made`
+static MADE: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
+/// (count, console bytes) of the textures kept in step by `Source`
+static SOURCES: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+fn note_made(m: Made, console: u64, pc: u64) {
+    let k = &MADE[m as usize];
+    k[0].fetch_add(1, Ordering::Relaxed);
+    k[1].fetch_add(console, Ordering::Relaxed);
+    k[2].fetch_add(pc, Ordering::Relaxed);
+}
+
+fn note_source(console: u64) {
+    let k = &SOURCES[SOURCE.with(|c| c.get()) as usize];
+    k[0].fetch_add(1, Ordering::Relaxed);
+    k[1].fetch_add(console, Ordering::Relaxed);
+}
+
+/// The title textures placed in its memory so far by how they were made and by the method that
+/// made them, as text (`XCL_ACTIVITY`).
+pub fn creation_stats() -> String {
+    let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let m = |k: Made| {
+        let x = &MADE[k as usize];
+        format!("{} ({} MB, {} MB on the PC)", l(&x[0]), l(&x[1]) >> 20, l(&x[2]) >> 20)
+    };
+    let s = |k: Source| {
+        let x = &SOURCES[k as usize];
+        format!("{} ({} MB)", l(&x[0]), l(&x[1]) >> 20)
+    };
+    format!(
+        "title textures made: sampled committed {}, lazy {}, on pages {}; GPU-owned in arenas {}, committed {}; of those not kept in step {}; kept in step from #44 {}, #133 {}, views by address {}, committed by the title {}",
+        m(Made::Committed),
+        m(Made::Lazy),
+        m(Made::Pages),
+        m(Made::Arena),
+        m(Made::OwnedCommitted),
+        m(Made::NotKept),
+        s(Source::Placed),
+        s(Source::Layout),
+        s(Source::ViewAt),
+        s(Source::Committed)
+    )
 }
 
 /// The resource state (D3D12_RESOURCE_STATES) of a D3D12_BARRIER_LAYOUT (undefined: COMMON).

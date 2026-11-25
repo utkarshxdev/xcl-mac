@@ -27,10 +27,16 @@ pub mod gpu_views;
 pub mod guard;
 pub mod indirect;
 mod late_release;
+mod lazy_tex;
 
 /// The deferred releases' counters (references held so far, let go so far, held now).
 pub(crate) fn deferred_releases() -> (u64, u64, usize) {
     late_release::stats()
+}
+
+/// The lazy title textures' line for the activity log (None: off, none made).
+pub(crate) fn lazy_stats() -> Option<String> {
+    lazy_tex::stats()
 }
 pub mod layout;
 pub mod list_x;

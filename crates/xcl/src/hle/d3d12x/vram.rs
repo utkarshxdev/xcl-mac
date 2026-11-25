@@ -886,7 +886,7 @@ mod tests {
     /// arenas no target uses go. Needs a hardware adapter (skips on WARP).
     #[test]
     fn d32s8_targets_take_their_own_size_of_video_memory() {
-        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap();
+        let _vram_guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // (its targets' last releases wait for the GPU: no other test's work in flight meanwhile)
         let _clocks = super::super::late_release::TEST_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
         use windows::core::Interface;

@@ -152,6 +152,11 @@ pub unsafe fn create(dev: &ID3D12Device, queue: &ID3D12CommandQueue, t: &Image, 
 pub const SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
 
 fn validate_subresources(subs: &[Subresource]) -> Result<(), String> {
+    validate_subresources_masked(subs, None)
+}
+
+/// `validate_subresources`; one `mask` leaves out (not copied) may have no texels.
+fn validate_subresources_masked(subs: &[Subresource], mask: Option<&[bool]>) -> Result<(), String> {
     if subs.is_empty() {
         return Err("texture upload without subresources".into());
     }
@@ -164,7 +169,8 @@ fn validate_subresources(subs: &[Subresource]) -> Result<(), String> {
             .checked_mul(s.rows)
             .and_then(|n| n.checked_mul(s.row_bytes))
             .ok_or_else(|| format!("texture subresource {i} size overflow"))?;
-        if s.data.len() < bytes {
+        let copied = mask.is_none_or(|m| m.get(i).copied().unwrap_or(false));
+        if copied && s.data.len() < bytes {
             return Err(format!("texture subresource {i} has {} B, needs {bytes} B", s.data.len()));
         }
     }
@@ -224,9 +230,26 @@ unsafe impl Send for Uploader {}
 /// queue (raw pointer) → its uploader, while no batch uses it
 static UPLOADERS: std::sync::Mutex<Option<std::collections::HashMap<usize, Uploader>>> = std::sync::Mutex::new(None);
 
+/// bytes of the upload buffers kept (`Uploader::staging`; one left behind by a timed-out
+/// upload stays counted – it is never dropped)
+static STAGING_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The upload buffers' bytes (`XCL_ACTIVITY`).
+pub fn staging_bytes() -> u64 {
+    STAGING_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// the smallest upload buffer made, and the placement alignment of texture data in it
 const STAGING_MIN: u64 = 4 << 20;
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+
+impl Drop for Uploader {
+    fn drop(&mut self) {
+        if let Some((_, _, cap)) = &self.staging {
+            STAGING_BYTES.fetch_sub(*cap, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 
 impl Uploader {
     unsafe fn new(dev: &ID3D12Device) -> Result<Uploader, String> {
@@ -248,6 +271,8 @@ impl Uploader {
         let b = buffer(dev, cap)?;
         let mut p = std::ptr::null_mut();
         b.Map(0, None, Some(&mut p)).map_err(err)?;
+        let old = self.staging.as_ref().map_or(0, |s| s.2);
+        STAGING_BYTES.fetch_add(cap - old, std::sync::atomic::Ordering::Relaxed);
         self.staging = Some((b.clone(), p as *mut u8, cap));
         Ok((b, p as *mut u8))
     }
@@ -258,6 +283,31 @@ impl Uploader {
 /// order). A failure of one is returned with its index; the others still run. The texels go
 /// through the queue's kept upload buffer (`Uploader`).
 pub unsafe fn upload_batch(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[(ID3D12Resource, Vec<Subresource>, Vec<D3D12_RESOURCE_STATES>)]) -> Result<Vec<(usize, String)>, String> {
+    upload_batch_masked(dev, queue, items, &[])
+}
+
+/// `upload_batch` copying only the subresources `masks[i]` says of item i (None, or no mask for
+/// it: all of them) – a reserved texture with tiles for some of its subresources
+/// (`lazy_tex`). The barriers are the same.
+pub unsafe fn upload_batch_masked(
+    dev: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    items: &[(ID3D12Resource, Vec<Subresource>, Vec<D3D12_RESOURCE_STATES>)],
+    masks: &[Option<Vec<bool>>],
+) -> Result<Vec<(usize, String)>, String> {
+    upload_batch_masked_run(dev, queue, items, masks, &mut false)
+}
+
+/// `upload_batch_masked`; `executed` says, on an error too, whether the copies were submitted
+/// (then they land on `queue` in its order – a wait that timed out, a Signal that failed).
+pub unsafe fn upload_batch_masked_run(
+    dev: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    items: &[(ID3D12Resource, Vec<Subresource>, Vec<D3D12_RESOURCE_STATES>)],
+    masks: &[Option<Vec<bool>>],
+    executed: &mut bool,
+) -> Result<Vec<(usize, String)>, String> {
+    *executed = false;
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -272,7 +322,8 @@ pub unsafe fn upload_batch(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items
     let mut planned = Vec::with_capacity(items.len());
     let mut total = 0u64;
     for (k, (res, subs, states)) in items.iter().enumerate() {
-        match layout(dev, res, subs, states, states) {
+        let mask = masks.get(k).and_then(|m| m.as_deref());
+        match layout_masked(dev, res, subs, states, states, mask) {
             Ok(l) => {
                 let base = total.div_ceil(PLACEMENT) * PLACEMENT;
                 total = base + l.total;
@@ -290,16 +341,22 @@ pub unsafe fn upload_batch(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items
     up.list.Reset(&up.alloc, None).map_err(err)?;
     for (k, l, base) in &planned {
         let (res, subs, states) = &items[*k];
-        record_into(&up.list, res, subs, l, states, states, &staging, mapped, *base);
+        let mask = masks.get(*k).and_then(|m| m.as_deref());
+        record_into(&up.list, res, subs, l, states, states, &staging, mapped, *base, mask);
     }
     up.list.Close().map_err(err)?;
     {
         let _ops = crate::hle::d3d12x::d3d_ops();
         queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&up.list).map_err(err)?)]);
     }
+    *executed = true;
     up.value += 1;
     let copy_error = |e| format!("texture copy: {e}");
-    queue.Signal(&up.fence, up.value).map_err(|e| copy_error(fence::api_error(dev, "Signal", e)))?;
+    if let Err(e) = queue.Signal(&up.fence, up.value) {
+        // (the list was submitted: it and the upload buffer it reads stay alive, as below)
+        std::mem::forget(up);
+        return Err(copy_error(fence::api_error(dev, "Signal", e)));
+    }
     if let Err(e) = fence::wait(&up.fence, up.value, dev, None, 10_000) {
         // the GPU may still read the upload buffer and run the list: they stay alive (a fresh
         // uploader next time) – freeing them under the GPU removed the device
@@ -335,7 +392,7 @@ pub unsafe fn record_upload_states(
     let up = buffer(dev, l.total)?;
     let mut p = std::ptr::null_mut();
     up.Map(0, None, Some(&mut p)).map_err(err)?;
-    record_into(list, res, subs, &l, before, after, &up, p as *mut u8, 0);
+    record_into(list, res, subs, &l, before, after, &up, p as *mut u8, 0, None);
     up.Unmap(0, None);
     Ok(up)
 }
@@ -350,8 +407,13 @@ struct Layout {
 
 /// The `Layout` of uploading `subs` into `res`, checked against the resource.
 unsafe fn layout(dev: &ID3D12Device, res: &ID3D12Resource, subs: &[Subresource], before: &[D3D12_RESOURCE_STATES], after: &[D3D12_RESOURCE_STATES]) -> Result<Layout, String> {
-    validate_subresources(subs)?;
-    let rd = res.GetDesc();
+    layout_masked(dev, res, subs, before, after, None)
+}
+
+/// `layout`, the subresources `mask` leaves out (not copied) allowed to have no texels.
+unsafe fn layout_masked(dev: &ID3D12Device, res: &ID3D12Resource, subs: &[Subresource], before: &[D3D12_RESOURCE_STATES], after: &[D3D12_RESOURCE_STATES], mask: Option<&[bool]>) -> Result<Layout, String> {
+    validate_subresources_masked(subs, mask)?;
+    let rd = copyable_desc(res);
     let n = subs.len();
     validate_subresource_count(&rd, n)?;
     for s in [before, after] {
@@ -375,13 +437,38 @@ unsafe fn layout(dev: &ID3D12Device, res: &ID3D12Resource, subs: &[Subresource],
     Ok(Layout { fps, rows, total })
 }
 
+/// The description of `res` for GetCopyableFootprints: a reserved texture's 64 KiB tiled
+/// layout as the default one (the footprints of the texels are the same; `lazy_tex`).
+pub unsafe fn copyable_desc(res: &ID3D12Resource) -> D3D12_RESOURCE_DESC {
+    let mut d = res.GetDesc();
+    if d.Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE || d.Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE {
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    }
+    d
+}
+
 /// Write `subs` into the mapped upload buffer `up` (`mapped`) from `base` (a multiple of
 /// D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) as `l` places them, and record their copies into
-/// `res` on `list` (barriers from `before` and back to `after`).
+/// `res` on `list` (barriers from `before` and back to `after`) – those `mask` has (None: all).
 #[allow(clippy::too_many_arguments)]
-unsafe fn record_into(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource, subs: &[Subresource], l: &Layout, before: &[D3D12_RESOURCE_STATES], after: &[D3D12_RESOURCE_STATES], up: &ID3D12Resource, mapped: *mut u8, base: u64) {
+unsafe fn record_into(
+    list: &ID3D12GraphicsCommandList,
+    res: &ID3D12Resource,
+    subs: &[Subresource],
+    l: &Layout,
+    before: &[D3D12_RESOURCE_STATES],
+    after: &[D3D12_RESOURCE_STATES],
+    up: &ID3D12Resource,
+    mapped: *mut u8,
+    base: u64,
+    mask: Option<&[bool]>,
+) {
     let n = subs.len();
-    for ((s, fp), &nrows) in subs.iter().zip(&l.fps).zip(&l.rows) {
+    let wanted = |k: usize| mask.is_none_or(|m| m.get(k).copied().unwrap_or(false));
+    for (k, ((s, fp), &nrows)) in subs.iter().zip(&l.fps).zip(&l.rows).enumerate() {
+        if !wanted(k) {
+            continue;
+        }
         let pitch = fp.Footprint.RowPitch as usize;
         let row = s.row_bytes.min(pitch);
         // depth slices are NumRows rows apart (rows of 4×4 blocks for BCn)
@@ -398,6 +485,9 @@ unsafe fn record_into(list: &ID3D12GraphicsCommandList, res: &ID3D12Resource, su
         list.ResourceBarrier(&to_copy);
     }
     for (k, fp) in l.fps.iter().enumerate() {
+        if !wanted(k) {
+            continue;
+        }
         let dst = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(res),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
