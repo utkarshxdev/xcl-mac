@@ -36,3 +36,4 @@ pub mod util;
 pub mod vfs;
 pub mod vfs_hooks;
 pub mod waitwatch;
+pub mod widestore;
