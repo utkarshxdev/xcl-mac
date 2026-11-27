@@ -7,7 +7,7 @@
 //! * An unhandled-exception filter logs crashes with module+RVA and writes the report.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -135,6 +135,51 @@ unsafe fn qwords_at(at: usize, n: usize) -> Option<Vec<u64>> {
     let mut q = vec![0u64; n];
     let mut done = 0usize;
     (ReadProcessMemory(GetCurrentProcess(), at as *const std::ffi::c_void, q.as_mut_ptr().cast(), n * 8, &mut done) != 0 && done == n * 8).then_some(q)
+}
+
+/// What is left of a crash report's wait for XCL's locks, in ms: 100 in all, once – a thread
+/// stopped while it held one would hold it for good, and the faulting thread may hold one itself.
+/// Once it is spent, each lock is looked at once.
+static CRASH_WAIT_MS: AtomicU32 = AtomicU32::new(100);
+
+/// The wait a crash's report has left (`try_lock_within`), shared by every lock it tries.
+pub(crate) fn crash_wait() -> &'static AtomicU32 {
+    &CRASH_WAIT_MS
+}
+
+/// `m` tried every ms while `left_ms` lasts – each wait takes the time it took from it (a
+/// Sleep(1) may take more here); a poisoned lock is taken as it is. None: still busy.
+pub(crate) fn try_lock_within<'a, T>(m: &'a Mutex<T>, left_ms: &AtomicU32) -> Option<std::sync::MutexGuard<'a, T>> {
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if left_ms.load(Ordering::Relaxed) == 0 {
+                    return None;
+                }
+                let t = std::time::Instant::now();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let spent = (t.elapsed().as_millis() as u32).max(1);
+                let _ = left_ms.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(spent)));
+            }
+        }
+    }
+}
+
+/// (tests) Thread `tid`'s description (Rust's thread names reach it), empty if none
+#[cfg(test)]
+pub(crate) fn thread_name_of(tid: u32) -> String {
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+        if h.is_null() {
+            return String::new();
+        }
+        let s = thread_name(h);
+        windows_sys::Win32::Foundation::CloseHandle(h);
+        s
+    }
 }
 
 /// One line of a crash's memory: `what` (`p`), the qwords around it – 8 before and 8 from the
@@ -1612,8 +1657,6 @@ pub fn syscall_frames(tid: u32, n: usize) -> Option<(usize, usize, Vec<usize>, V
     }
 }
 
-/// `XCL_THREAD_DUMP_AT`: every other thread of the process stopped for a moment – where it is
-/// (RIP) and the calls on its stack that lead there, in the log.
 /// Local diagnostic (stall hunting): every thread's RIP and the module return addresses found
 /// by scanning 16 KiB of its stack, logged one line per thread. Unlike `dump_threads` it takes
 /// no lock a stuck thread may hold: no unwinder (RtlLookupFunctionEntry), no loader
@@ -1722,6 +1765,8 @@ pub fn dump_threads_raw(out: &mut std::fs::File) {
     }
 }
 
+/// `XCL_THREAD_DUMP_AT`: every other thread of the process stopped for a moment – where it is
+/// (RIP) and the calls on its stack that lead there, in the log.
 pub fn dump_threads() {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64};
@@ -2096,6 +2141,38 @@ mod tests {
             assert!(has(&format!("crash memory: rdx {:#x}", r + 0x1_0000 - 8)), "{lines:#?}");
             assert!(!has("crash memory: rax") && !has("crash memory: rbx") && !has("crash memory: rcx"), "{lines:#?}");
         }
+    }
+
+    /// A crash report's wait for a lock (`try_lock_within`), on mutexes of the test's own (the
+    /// report's own wait is spent once a process): a free lock is taken with the wait spent – each
+    /// is looked at once; one another thread holds is given up when all of the wait is spent; one
+    /// this thread holds itself (a fault inside the kernel's page map) is given up too, no deadlock.
+    #[test]
+    fn a_lock_is_tried_within_the_wait_left() {
+        let free = Mutex::new(1u32);
+        assert!(try_lock_within(&free, &AtomicU32::new(0)).is_some(), "a spent wait still looks once");
+        let held = std::sync::Arc::new(Mutex::new(2u32));
+        let (taken, is_taken) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let helper = {
+            let held = std::sync::Arc::clone(&held);
+            std::thread::spawn(move || {
+                let _g = held.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = taken.send(());
+                let _ = gone.recv_timeout(std::time::Duration::from_secs(2));
+            })
+        };
+        let _ = is_taken.recv();
+        let left = AtomicU32::new(20);
+        let busy = try_lock_within(&held, &left).is_none();
+        // (the helper lets go before anything is asserted)
+        drop(go);
+        let _ = helper.join();
+        assert!(busy, "a lock another thread holds is given up");
+        assert_eq!(left.load(Ordering::Relaxed), 0, "once all of the wait is spent");
+        assert!(try_lock_within(&held, &AtomicU32::new(0)).is_some(), "let go: taken at its one look");
+        let _mine = free.lock().unwrap();
+        assert!(try_lock_within(&free, &AtomicU32::new(5)).is_none(), "held by this thread: given up, no deadlock");
     }
 
     #[test]

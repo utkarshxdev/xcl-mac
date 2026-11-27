@@ -208,6 +208,10 @@ pub fn uma_gpu_va() -> u64 {
 
 /// GPU virtual addresses of the UMA window buffers (`u2`, `u3`.. of the shader ABI).
 pub fn uma_window_vas() -> Vec<u64> {
+    #[cfg(test)]
+    if let Some(v) = TEST_WINDOW_VAS.with(|t| t.borrow().clone()) {
+        return v;
+    }
     UMA_BUFFER.lock().map(|g| g.iter().map(|b| b.1).collect()).unwrap_or_default()
 }
 
@@ -1298,6 +1302,18 @@ unsafe fn view_shape(res: &ID3D12Resource, format: windows::Win32::Graphics::Dxg
     Some((fmt, ty, w, h, depth, mips))
 }
 
+/// `view_shape`, with a view of a shape XCL cannot describe counted (`outside`; `uav`: a UAV) –
+/// and for a buffer's (a NULL desc: a view XCL could have made raw) whether the buffer is in
+/// unified memory.
+unsafe fn shape_or_count(r: &ID3D12Resource, uav: bool, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, dim: i32, array: u32, mips: u32) -> Option<(u32, crate::gpu::desc::ImageType, u32, u32, u32, u32)> {
+    let s = view_shape(r, format, dim, array, mips);
+    if s.is_none() {
+        let buffer = (r.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then(|| console_buffer(r.as_raw() as usize).is_some());
+        super::outside::note_empty_view(if uav { super::outside::EmptyView::UavShape } else { super::outside::EmptyView::SrvShape }, None, buffer);
+    }
+    s
+}
+
 fn resource_dim_to_view(r: &D3D12_RESOURCE_DESC) -> i32 {
     match r.Dimension {
         D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
@@ -1319,14 +1335,13 @@ fn resource_dim_to_view(r: &D3D12_RESOURCE_DESC) -> i32 {
     }
 }
 
-static NON_UMA_BUFFER_VIEWS: AtomicU64 = AtomicU64::new(0);
 /// acceleration structure SRVs outside unified memory (an empty BVH descriptor each)
 static RTAS_OUTSIDE_UMA: AtomicU64 = AtomicU64::new(0);
 
-/// Views made of title memory outside unified memory so far: (buffer views – an empty V#
-/// each, acceleration structures – an empty BVH descriptor each).
+/// Views made of title memory outside unified memory so far: (views given an empty descriptor –
+/// all kinds, `outside` –, acceleration structures – an empty BVH descriptor each).
 pub fn outside_uma_views() -> (u64, u64) {
-    (NON_UMA_BUFFER_VIEWS.load(Ordering::Relaxed), RTAS_OUTSIDE_UMA.load(Ordering::Relaxed))
+    (super::outside::empty_views(), RTAS_OUTSIDE_UMA.load(Ordering::Relaxed))
 }
 
 /// V# of a buffer view (raw: 4-byte elements, num_records in bytes; structured / typed:
@@ -1340,8 +1355,23 @@ fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_
         unsafe { super::list_x::view_mirror(ta as u64, width, "buffer view") }.map(|m| (m, width))
     });
     let Some((at, bytes)) = console_buffer(res).or(mirrored) else {
-        note_buffer_view();
-        note_empty_view_at(if raw { "raw buffer view" } else { "buffer view" }, title_address(res).unwrap_or(0).saturating_add((first as usize).saturating_mul(stride.max(if raw { 4 } else { 1 }) as usize)), n as u64 * stride.max(4) as u64);
+        let ta = title_address(res);
+        // the title memory it views, its elements as its V# would have them (`outside`: the
+        // count by kind, the pages)
+        let elem = u64::from(if raw {
+            4
+        } else if stride > 0 {
+            stride
+        } else {
+            crate::gpu::desc::format_bytes(crate::gpu::desc::gfx10_format(format).unwrap_or(22))
+        });
+        super::outside::note_empty_view(
+            if uav { super::outside::EmptyView::BufferUav } else { super::outside::EmptyView::BufferSrv },
+            ta.map(|t| (t.saturating_add(first.saturating_mul(elem) as usize), u64::from(n).saturating_mul(elem))),
+            None,
+        );
+        // ([diag] as before: its addresses compare with runs 62-64's)
+        note_empty_view_at(if raw { "raw buffer view" } else { "buffer view" }, ta.unwrap_or(0).saturating_add((first as usize).saturating_mul(stride.max(if raw { 4 } else { 1 }) as usize)), n as u64 * stride.max(4) as u64);
         return [0; 4];
     };
     let fmt = crate::gpu::desc::gfx10_format(format).unwrap_or(22);
@@ -1357,6 +1387,27 @@ fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_
     let room = (bytes as u64).saturating_sub(first * elem as u64);
     let records = if stride == 0 { (n as u64 * 4).min(room) } else { (n as u64).min(room / stride as u64) };
     crate::gpu::desc::buffer_words(base, stride, records as u32, fmt)
+}
+
+/// The title memory a buffer view of `res` names – its first element's address and the bytes of
+/// its elements, as `buffer_view` counts an empty one (`outside`) – for XCL's record of the views
+/// it writes (`console_heap::write_view`; None: no title address).
+fn view_memory(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool) -> Option<(usize, u64)> {
+    let elem = u64::from(if raw {
+        4
+    } else if stride > 0 {
+        stride
+    } else {
+        crate::gpu::desc::format_bytes(crate::gpu::desc::gfx10_format(format).unwrap_or(22))
+    });
+    title_address(res).map(|t| (t.saturating_add(first.saturating_mul(elem) as usize), u64::from(n).saturating_mul(elem)))
+}
+
+/// The title address of a texture of a view (`title_textures`, a placed one), for XCL's record of
+/// the views it writes (its bytes not counted: 0) – looked up when a line names the view's slot
+/// (`console_heap::write_texture_view`): key lookups, `res` is never touched.
+pub(super) fn texture_address(res: usize) -> Option<(usize, u64)> {
+    super::title_textures::address(res).or_else(|| title_address(res)).map(|a| (a, 0))
 }
 
 /// Console buffer → a placed resource in the unified memory heap, so its console address is
@@ -1618,6 +1669,37 @@ pub(super) fn set_test_buffer_delta(res: usize, delta: Option<u64>) {
     match delta {
         Some(d) => {
             g.get_or_insert_with(HashMap::new).insert(res, d);
+        }
+        None => {
+            if let Some(m) = g.as_mut() {
+                m.remove(&res);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_title_address(res: usize, va: Option<usize>) {
+    let mut g = TITLE_ADDRESS.lock().unwrap();
+    match va {
+        Some(v) => {
+            g.get_or_insert_with(HashMap::new).insert(res, v);
+        }
+        None => {
+            if let Some(m) = g.as_mut() {
+                m.remove(&res);
+            }
+        }
+    }
+}
+
+/// `res` as a console buffer in unified memory at `at` (not XCL's memory: nothing is freed with it)
+#[cfg(test)]
+pub(super) fn set_test_console_buffer(res: usize, at: Option<(usize, usize)>) {
+    let mut g = UMA_BUFFERS.lock().unwrap();
+    match at {
+        Some((p, n)) => {
+            g.get_or_insert_with(HashMap::new).insert(res, (p, n, false));
         }
         None => {
             if let Some(m) = g.as_mut() {
@@ -1925,8 +2007,11 @@ unsafe fn forget_resource(res: usize) {
     if let Some(m) = BUFFER_DELTA.lock().unwrap().as_mut() {
         m.remove(&res);
     }
-    if let Some(m) = TITLE_ADDRESS.lock().unwrap().as_mut() {
-        m.remove(&res);
+    // (a resource the title placed at its address: its census entry goes too, when it has one –
+    // `outside`; the other releases never look at the census's lock)
+    let placed = TITLE_ADDRESS.lock().unwrap().as_mut().is_some_and(|m| m.remove(&res).is_some());
+    if placed {
+        super::outside::forget(res);
     }
     super::sparse::forget_buffer(res);
     super::present::forget(res);
@@ -1999,11 +2084,44 @@ pub fn is_translated_compute(pso: usize) -> bool {
     pso != 0 && TRANSLATED_COMPUTE.lock().unwrap().as_ref().is_some_and(|s| s.contains(&pso))
 }
 
+/// pipelines the title got with XCL's fallback shaders – its own console shaders have no
+/// translation, or the driver refused its shaders – → whether they compute: they draw and compute
+/// nothing, and no bind gives them to the PC (`bind::unbuilt`)
+static FALLBACK_PSOS: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+
+unsafe fn note_fallback_pso(ppv: *mut *mut c_void, compute: bool) {
+    if !ppv.is_null() && !(*ppv).is_null() {
+        FALLBACK_PSOS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, compute);
+    }
+}
+
+/// Whether `pso` is a pipeline of XCL's fallback shaders: Some(it computes).
+pub fn fallback_kind(pso: usize) -> Option<bool> {
+    if pso == 0 {
+        return None;
+    }
+    FALLBACK_PSOS.lock().unwrap().as_ref()?.get(&pso).copied()
+}
+
+#[cfg(test)]
+pub(super) fn register_fallback_for_test(pso: usize, compute: bool) {
+    if pso != 0 {
+        FALLBACK_PSOS.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, compute);
+    }
+}
+
 #[cfg(test)]
 pub(super) fn register_translated_compute_for_test(pso: usize) {
     if pso != 0 {
         TRANSLATED_COMPUTE.lock().unwrap().get_or_insert_with(HashSet::new).insert(pso);
     }
+}
+
+/// (tests) `pso` runs the console compute program `hash` (`threads` in a group), as a translated
+/// pipeline does (`pso_console_cs`).
+#[cfg(test)]
+pub(super) fn register_console_cs_for_test(pso: usize, hash: u64, threads: u32) {
+    PSO_CS.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, (hash, threads));
 }
 
 #[cfg(test)]
@@ -2042,6 +2160,9 @@ fn forget_pso(pso: usize) {
         m.remove(&pso);
     }
     if let Some(m) = PSO_CS.lock().unwrap().as_mut() {
+        m.remove(&pso);
+    }
+    if let Some(m) = FALLBACK_PSOS.lock().unwrap().as_mut() {
         m.remove(&pso);
     }
     super::device_x::forget_base(pso);
@@ -2119,12 +2240,6 @@ unsafe fn texture_memory(res: *mut c_void) -> Option<usize> {
     Some(p)
 }
 
-fn note_buffer_view() {
-    if NON_UMA_BUFFER_VIEWS.fetch_add(1, Ordering::Relaxed) == 0 {
-        crate::xlog_warn!("buffer view in the console heap: the buffer is not in UMA – the shader gets an empty V# (num_records 0)");
-    }
-}
-
 /// local diagnostic: an empty V# for a view of title memory at `va` (`kind`), logged once per
 /// address for the first 64 addresses (which memory shaders lose their access to)
 fn note_empty_view_at(kind: &str, va: usize, bytes: u64) {
@@ -2200,14 +2315,20 @@ unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *const D3D12
     if crate::hle::kernelx::traced_range(va as usize, size as usize) {
         crate::xlog_info!("[trace] CBV at {va:#x} ({size} bytes) over a traced page; from {}", crate::hle::kernelx::callers(1));
     }
+    super::console_heap::write_view(&slot, &cbv_view(va, size), "CBV", || (va != 0).then_some((va as usize, u64::from(size))));
+}
+
+/// The V# of a CBV of `size` bytes at `va` (`desc::cbv_words`): of unified memory, of a view
+/// mirror, else empty – counted (`outside`) and its first 64 addresses logged (`note_empty_view_at`).
+unsafe fn cbv_view(va: u64, size: u32) -> [u32; 4] {
     let in_uma = crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize));
     let mirror = if in_uma { None } else { super::list_x::view_mirror(va, size as usize, "constant buffer view") };
     if !in_uma && mirror.is_none() {
-        note_buffer_view();
+        super::outside::note_empty_view(super::outside::EmptyView::Cbv, (va != 0).then_some((va as usize, u64::from(size))), None);
         note_empty_view_at("CBV", va as usize, size as u64);
     }
     let (va, size) = if in_uma { (va, size) } else if let Some(m) = mirror { (m as u64, size) } else { (0, 0) };
-    super::console_heap::write(&slot, &crate::gpu::desc::cbv_words(va, size));
+    crate::gpu::desc::cbv_words(va, size)
 }
 
 /// #22 CreateSampler: the PC sampler at the slot's index, the S# in XCL ABI form (word 3
@@ -2216,7 +2337,7 @@ pub(super) unsafe extern "system" fn dev_create_sampler_x(this: *mut c_void, des
     let f: unsafe extern "system" fn(*mut c_void, *const D3D12_SAMPLER_DESC, u64) = std::mem::transmute(orig_fn(this, 22));
     let Some(slot) = super::console_heap::slot(cpu).filter(|s| s.sampler) else { return f(this, desc, cpu) };
     f(this, desc, slot.pc_srv);
-    super::console_heap::write(&slot, &[0, 0, 0, slot.index & 0xFFF]);
+    super::console_heap::write_view(&slot, &[0, 0, 0, slot.index & 0xFFF], "sampler", || None);
 }
 
 /// Copy `n` console slots from `src` to `dst` (both in console heaps of one kind): the PC
@@ -2458,12 +2579,12 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
         let in_uma = va != 0 && crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize));
         if in_uma {
             let w = crate::gpu::desc::bvh_words(va, true);
-            return super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
+            return super::console_heap::write_view(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0], "acceleration structure SRV", || Some((va as usize, 0)));
         }
         if RTAS_OUTSIDE_UMA.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::xlog_warn!("D3D12.X: CreateShaderResourceView(RAYTRACING_ACCELERATION_STRUCTURE) at {va:#x} is not in unified memory – writing empty BVH descriptor");
         }
-        return super::console_heap::write(&slot, &[0; 8]);
+        return super::console_heap::write_view(&slot, &[0; 8], "acceleration structure SRV", || (va != 0).then_some((va as usize, 0)));
     }
     // translated shaders declare every cube T# as a TextureCubeArray: a title's TEXTURECUBE
     // view becomes the cube array of that one cube (a dimension mismatch is undefined in D3D12)
@@ -2490,12 +2611,13 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
         }
     }
     let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else {
-        return super::console_heap::write(&slot, &[0; 8]);
+        return super::console_heap::write_view(&slot, &[0; 8], "SRV of no resource", || None);
     };
     if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-        return super::console_heap::write(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw, false));
+        let named = || view_memory(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
+        return super::console_heap::write_view(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw, false), "buffer SRV", named);
     }
     let (format, dim, array, mips) = match desc.as_ref() {
         Some(v) => {
@@ -2518,12 +2640,9 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
             (d.Format, resource_dim_to_view(&d), d.DepthOrArraySize as u32, d.MipLevels as u32)
         }
     };
-    match view_shape(r, format, dim, array, mips) {
-        Some((fmt, ty, w, h, d, m)) => super::console_heap::write(&slot, &crate::gpu::desc::xcl_image_for_view(slot.index, fmt, ty, w, h, d, m)),
-        None => {
-            note_buffer_view();
-            super::console_heap::write(&slot, &[0; 8]);
-        }
+    match shape_or_count(r, false, format, dim, array, mips) {
+        Some((fmt, ty, w, h, d, m)) => super::console_heap::write_texture_view(&slot, &crate::gpu::desc::xcl_image_for_view(slot.index, fmt, ty, w, h, d, m), "texture SRV", res as usize),
+        None => super::console_heap::write_texture_view(&slot, &[0; 8], "SRV of a shape XCL cannot describe", res as usize),
     }
 }
 
@@ -2620,9 +2739,15 @@ unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdesc: *const u
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
         let words = buffer_words_at(va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
-        return super::console_heap::write(&slot, &words);
+        // (its V# names the memory itself)
+        return super::console_heap::write_view(&slot, &words, "buffer SRV by address", || None);
     }
-    dev_create_srv_x(this, resource_at(this, rdesc, va), &v, cpu);
+    let r = resource_at(this, rdesc, va);
+    // (no texture XCL could make for it: the slot gets an empty descriptor – counted, `outside`)
+    if r.is_null() && va != 0 {
+        super::outside::note_no_texture();
+    }
+    dev_create_srv_x(this, r, &v, cpu);
 }
 
 /// device #71: the same for an unordered access view ({ the PC's UAV desc; GPU address @0x28;
@@ -2639,9 +2764,15 @@ unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdesc: *const u
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
         let words = buffer_words_at(va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
-        return super::console_heap::write(&slot, &words);
+        // (its V# names the memory itself)
+        return super::console_heap::write_view(&slot, &words, "buffer UAV by address", || None);
     }
-    dev_create_uav_x(this, resource_at(this, rdesc, va), std::ptr::null_mut(), &v, cpu);
+    let r = resource_at(this, rdesc, va);
+    // (no texture XCL could make for it: the slot gets an empty descriptor – counted, `outside`)
+    if r.is_null() && va != 0 {
+        super::outside::note_no_texture();
+    }
+    dev_create_uav_x(this, r, std::ptr::null_mut(), &v, cpu);
 }
 
 /// V# of `n` elements from element `first` of the buffer at `va`.
@@ -2656,7 +2787,11 @@ fn buffer_words_at(va: u64, format: windows::Win32::Graphics::Dxgi::Common::DXGI
         (false, s) => (s, s),
     };
     let records = if stride == 0 { n.saturating_mul(4) } else { n };
-    crate::gpu::desc::buffer_words(va + first * elem as u64, stride, records, fmt)
+    let base = va + first * elem as u64;
+    // (outside unified memory: counted – translated programs read 0 there, below 4 GiB window 0's
+    // bytes, and write nowhere)
+    super::outside::note_view_by_address(va, base);
+    crate::gpu::desc::buffer_words(base, stride, records, fmt)
 }
 
 unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, cpu: u64) {
@@ -2703,13 +2838,14 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
     super::console_heap::publish(&slot, true);
     super::console_heap::note_resource(&slot, res as usize);
     let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else {
-        return super::console_heap::write(&slot, &[0; 8]);
+        return super::console_heap::write_view(&slot, &[0; 8], "UAV of no resource", || None);
     };
     let rd = r.GetDesc();
     if let Some(v) = desc.as_ref().filter(|v| v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
-        return super::console_heap::write(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw, true));
+        let named = || view_memory(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
+        return super::console_heap::write_view(&slot, &buffer_view(res as usize, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw, true), "buffer UAV", named);
     }
     // UAV dimensions: 1 buffer, 2 tex1d, 3 tex1d array, 4 tex2d, 5 tex2d array, 8 tex3d
     let (format, dim, array, mip) = match desc.as_ref() {
@@ -2727,9 +2863,8 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
         }
         None => (rd.Format, resource_dim_to_view(&rd), rd.DepthOrArraySize as u32, 0),
     };
-    let Some((fmt, ty, w, h, d, _)) = view_shape(r, format, dim, array, 1) else {
-        note_buffer_view();
-        return super::console_heap::write(&slot, &[0; 8]);
+    let Some((fmt, ty, w, h, d, _)) = shape_or_count(r, true, format, dim, array, 1) else {
+        return super::console_heap::write_texture_view(&slot, &[0; 8], "UAV of a shape XCL cannot describe", res as usize);
     };
     // RDNA images have no SRV / UAV distinction: console shaders may read this slot too
     if dim == 4 {
@@ -2747,7 +2882,7 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
         super::console_heap::publish(&slot, false);
     }
     let (w, h) = ((w >> mip).max(1), (h >> mip).max(1));
-    super::console_heap::write(&slot, &crate::gpu::desc::xcl_image_for_view(slot.index, fmt, ty, w, h, d, 1));
+    super::console_heap::write_texture_view(&slot, &crate::gpu::desc::xcl_image_for_view(slot.index, fmt, ty, w, h, d, 1), "texture UAV", res as usize);
 }
 
 /// device #127 (a retail game): CreateCommittedResource with a barrier layout in the initial state's place
@@ -3995,7 +4130,44 @@ fn note_fallback(what: &str, hr: HRESULT, ok: bool) {
 
 type PsoFn = unsafe extern "system" fn(*mut c_void, *const c_void, *const GUID, *mut *mut c_void) -> HRESULT;
 
+#[cfg(test)]
+thread_local! {
+    /// (tests) the next `finish_pso` on this thread fails as a driver refusing the shaders would
+    static REJECT_NEXT_PSO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (tests) this thread's windows' GPU addresses (`uma_window_vas`): a test of a bind needs open
+    /// windows, which only XCL's device creation opens
+    static TEST_WINDOW_VAS: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn reject_next_pso_for_test() {
+    REJECT_NEXT_PSO.with(|r| r.set(true));
+}
+
+/// (tests) `uma_window_vas` gives `vas` on this thread until the guard goes.
+#[cfg(test)]
+pub(super) fn window_vas_for_test(vas: Vec<u64>) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_WINDOW_VAS.with(|t| *t.borrow_mut() = None);
+        }
+    }
+    TEST_WINDOW_VAS.with(|t| *t.borrow_mut() = Some(vas));
+    Restore
+}
+
+/// (tests) `pso` was made with root signature `rs`, as a translated pipeline is (`note_pso_rs`).
+#[cfg(test)]
+pub(super) fn set_pso_root_signature_for_test(pso: usize, rs: usize) {
+    PSO_RS.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, rs);
+}
+
 unsafe fn finish_pso(this: *mut c_void, f: PsoFn, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    #[cfg(test)]
+    if REJECT_NEXT_PSO.with(|r| r.replace(false)) {
+        return E_INVALIDARG;
+    }
     let mut hr = f(this, desc, riid, ppv);
     if hr == E_NOINTERFACE {
         let iid = pc_iid(Kind::PipelineState);
@@ -4155,7 +4327,7 @@ unsafe fn abi_rs_raw(this: *mut c_void) -> Option<*mut c_void> {
 /// shader the recompiler could not take, `Some(Ok(hr))` = translated pipeline created (or the
 /// driver's verdict on it).
 /// DXIL size from which a compute pipeline's driver compile goes to the background
-const BIG_DRIVER_COMPILE: usize = 256 << 10;
+const BIG_DRIVER_COMPILE: usize = super::pso_async::BIG_DXIL;
 
 /// A counting semaphore: background driver compiles of big programs at once.
 struct Slots {
@@ -4188,6 +4360,7 @@ static BIG_COMPILES: Slots = Slots { n: Mutex::new(0), cv: std::sync::Condvar::n
 
 /// Before a big driver compile in the background: until 3 GB of commit are free (each takes
 /// ~1.5 GB; the title loading next to it must not run out – no minute's grace as for DXC).
+/// (Wine's commit figures on a Mac: 7.5 GB available at GTA VI's world load, run 64.)
 fn wait_for_commit() {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     loop {
@@ -4200,8 +4373,129 @@ fn wait_for_commit() {
     }
 }
 
+/// Whether a driver compile of a big program (`big`, no blob of an earlier build: `uncached`) on
+/// this thread (`pool`: a pipeline worker's, `xcl-pso*`) takes a `BIG_COMPILES` slot, and whether
+/// it waits for commit first. Without a big lane every worker's takes the one slot, one at a time
+/// as before 0023; with one none does – the big lane's threads are the bound, and no worker waits
+/// behind a compile that does not end (run 64: 56c0cd3b82a00c6e's held the one slot for good) –
+/// and every worker's still waits for commit.
+fn big_compile_gate(big: bool, uncached: bool, pool: bool, big_lane: bool) -> (bool, bool) {
+    let gated = big && uncached && pool;
+    (gated && !big_lane, gated)
+}
+
+/// Why a translated program is never handed to the driver (`refusal`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Refusal {
+    /// `XCL_NO_BUILD_CS` names it
+    Listed,
+    /// its DXIL is over `XCL_PSO_MAX_DXIL_KB`
+    TooBig,
+}
+
+/// `XCL_PSO_MAX_DXIL_KB` (default 4096; 0: no limit). GTA VI's only programs over it are the six
+/// whose HLSL went over 8 MiB (DXC -O0: 5.4 – 29.8 MB of DXIL; the next is 2.1 MB): the driver's
+/// compile of the biggest had not ended after 7 min (run 64).
+fn max_dxil_kb() -> u64 {
+    static C: OnceLock<u64> = OnceLock::new();
+    *C.get_or_init(|| std::env::var("XCL_PSO_MAX_DXIL_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4096))
+}
+
+/// `XCL_NO_BUILD_CS=<hash>,…` (`stall::parse_hashes`): console compute programs never built –
+/// their stand-ins stay and their work is skipped (`bind`). Logged once when not empty.
+fn no_build_list() -> &'static [u64] {
+    static L: OnceLock<Vec<u64>> = OnceLock::new();
+    L.get_or_init(|| {
+        let v = super::stall::parse_hashes(&std::env::var("XCL_NO_BUILD_CS").unwrap_or_default());
+        if !v.is_empty() {
+            let names: Vec<String> = v.iter().map(|h| format!("{h:016x}")).collect();
+            crate::xlog_warn!("XCL_NO_BUILD_CS: {} are never built (their stand-ins stay; their work is skipped)", names.join(", "));
+        }
+        v
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) the refusal switches of this thread's calls: (XCL_PSO_MAX_DXIL_KB, XCL_NO_BUILD_CS)
+    static TEST_REFUSAL: std::cell::RefCell<Option<(u64, Vec<u64>)>> = const { std::cell::RefCell::new(None) };
+    /// (tests) what the translation cache says of a compute program's DXIL (`translated_size`):
+    /// Some(None) nothing, Some(Some(n)) n bytes
+    static TEST_DXIL: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+fn refusal_switches() -> (u64, std::borrow::Cow<'static, [u64]>) {
+    #[cfg(test)]
+    if let Some((cap, list)) = TEST_REFUSAL.with(|t| t.borrow().clone()) {
+        return (cap, std::borrow::Cow::Owned(list));
+    }
+    (max_dxil_kb(), std::borrow::Cow::Borrowed(no_build_list()))
+}
+
+/// More DXIL than `cap_kb` KB (0: no limit).
+fn over_cap(dxil: usize, cap_kb: u64) -> bool {
+    cap_kb != 0 && dxil as u64 > cap_kb << 10
+}
+
+/// (pure) Why program `hash` of stage `what` with `dxil` bytes of DXIL (None: not known – an
+/// estimate is never given) is refused, with these switches.
+fn refusal_by(what: &str, hash: u64, dxil: Option<usize>, cap_kb: u64, no_build: &[u64]) -> Option<Refusal> {
+    if what == "CS" && hash != 0 && no_build.contains(&hash) {
+        return Some(Refusal::Listed);
+    }
+    dxil.filter(|&n| over_cap(n, cap_kb)).map(|_| Refusal::TooBig)
+}
+
+/// `refusal_by` with this run's switches. A refused program is logged once
+/// (`pso_async::note_refused`: "[pso] refused …") and noted as a translation error (one reason per
+/// stage and cause; run 64's list was full by 49 s, so the `[pso]` line is the evidence).
+fn refusal(what: &'static str, hash: u64, dxil: Option<usize>) -> Option<Refusal> {
+    let (cap, list) = refusal_switches();
+    let why = refusal_by(what, hash, dxil, cap, &list)?;
+    let text = match why {
+        Refusal::Listed => "XCL_NO_BUILD_CS".to_string(),
+        Refusal::TooBig => format!("{} KB of DXIL over XCL_PSO_MAX_DXIL_KB={cap}", dxil.unwrap_or(0) >> 10),
+    };
+    super::pso_async::note_refused(hash, what, &text);
+    note_translation_error(match why {
+        Refusal::Listed => format!("a {what} refused (XCL_NO_BUILD_CS)"),
+        Refusal::TooBig => format!("a {what} refused (its DXIL over XCL_PSO_MAX_DXIL_KB={cap})"),
+    });
+    Some(why)
+}
+
+/// A graphics or mesh path's result for a refused program: never given to the title – its two
+/// callers (`graphics_pso`, `dev_create_pipeline_state`) give the title XCL's dummy shaders
+/// instead, never its console bytecode nor a failed call. HRESULT_FROM_WIN32(ERROR_CANCELLED):
+/// no driver's answer to a pipeline creation.
+const E_REFUSED: HRESULT = 0x8007_04C7u32 as i32;
+
+/// What a call does with a pipeline it did not translate: the title's description to the driver
+/// – unless its program was refused (`refused`) or no PC driver compiles one of its shaders on a
+/// Mac host (`mac_refused`): XCL's dummy shaders then.
+fn untranslated_to_driver(refused: bool, mac_refused: bool) -> bool {
+    !refused && !mac_refused
+}
+
+/// How a compute pipeline's CS is translated – stage, sampler base, split flag: what
+/// `console_to_dxil_for` gets in `translated_compute_pso`, and the file `program_of` sizes it by.
+fn compute_translation(this: *mut c_void) -> (crate::gpu::recomp::pso::Stage, u32, bool) {
+    (crate::gpu::recomp::pso::Stage::Compute, 0, wave32_only(this))
+}
+
+/// The bytes of DXIL the translation cache holds for console CS `cs` (None: not translated yet,
+/// or the cache off).
+fn translated_size(this: *mut c_void, cs: &[u8]) -> Option<usize> {
+    #[cfg(test)]
+    if let Some(t) = TEST_DXIL.with(|t| t.get()) {
+        return t;
+    }
+    let (stage, sampler_base, split) = compute_translation(this);
+    crate::gpu::recomp::pso::translated_dxil_len(cs, stage, sampler_base, split)
+}
+
 unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<Result<HRESULT, ()>> {
-    use crate::gpu::recomp::pso::{console_to_dxil_for, is_console, Stage};
+    use crate::gpu::recomp::pso::{console_to_dxil_for, is_console};
     if !crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_COMPUTE_PIPELINE_STATE_DESC>()) {
         return None;
     }
@@ -4214,7 +4508,16 @@ unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_voi
     if super::pso_async::lazy() && crate::gpu::recomp::dxc::defer() {
         return Some(Err(()));
     }
-    let compiled = match console_to_dxil_for(cs, Stage::Compute, 0, wave32_only(this)) {
+    // (the program's name from here on)
+    let cs_hash = crate::gpu::shader::fnv64(cs);
+    // never handed to the driver: listed, or its translation over the cap – known from the
+    // translation cache's header before anything is loaded (29 MB for the biggest)
+    if refusal("CS", cs_hash, translated_size(this, cs)).is_some() {
+        let _ = crate::gpu::recomp::dxc::defer();
+        return Some(Err(()));
+    }
+    let (stage, sampler_base, split) = compute_translation(this);
+    let compiled = match console_to_dxil_for(cs, stage, sampler_base, split) {
         Ok(b) => b,
         Err(e) => {
             note_translation_error(format!("CS: {e}"));
@@ -4222,6 +4525,13 @@ unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_voi
         }
     };
     let dxil = compiled.dxil;
+    super::pso_async::note_dxil(dxil.len());
+    // … and one not in the translation cache before, once translated (DXC's -O0 output of HLSL
+    // over 8 MiB: 5 – 30 MB; 56c0cd3b82a00c6e's compile had not ended after 7 min, run 64)
+    if refusal("CS", cs_hash, Some(dxil.len())).is_some() {
+        let _ = crate::gpu::recomp::dxc::defer();
+        return Some(Err(()));
+    }
     // a big program: the driver's compile takes it seconds to a minute (a retail game's 1 MB
     // ray-tracing resolve programs ~30 s each, ~600 of them): built in the background like one
     // whose DXIL is missing – the title's loading does not wait for it, its first bind does
@@ -4249,12 +4559,15 @@ unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_voi
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE { pCachedBlob: b.as_ptr() as *const c_void, CachedBlobSizeInBytes: b.len() };
     }
     let started = std::time::Instant::now();
-    // in the background, one at a time and within the commit left (each ~1.5 GB in the driver)
-    let _slot = (big && cached.is_none() && std::thread::current().name().is_some_and(|n| n.starts_with("xcl-pso"))).then(|| {
-        let slot = BIG_COMPILES.acquire();
+    // a big compile in the background: within the commit left (each ~1.5 GB in the driver), and
+    // one at a time when there is no big lane (`big_compile_gate`)
+    let pool = std::thread::current().name().is_some_and(|n| n.starts_with("xcl-pso"));
+    let (slot, commit) = big_compile_gate(big, cached.is_none(), pool, super::pso_async::big_threads() > 0);
+    let _slot = slot.then(|| BIG_COMPILES.acquire());
+    if commit {
         wait_for_commit();
-        slot
-    });
+    }
+    let clock = super::pso_async::driver_clock();
     let mut hr = finish_pso(this, f, &copy as *const _ as *const c_void, riid, ppv);
     if hr < 0 && cached.is_some() {
         // a blob the driver does not take (another root signature at the same address…): compiled
@@ -4265,6 +4578,8 @@ unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_voi
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
         hr = finish_pso(this, f, &copy as *const _ as *const c_void, riid, ppv);
     }
+    super::pso_async::note_driver_time(&clock);
+    drop(clock);
     let reused = hr >= 0 && cached.is_some() && copy.CachedPSO.CachedBlobSizeInBytes != 0;
     if hr >= 0 && !reused {
         keep_compute_blob(key, *ppv, dxil.len());
@@ -4283,7 +4598,6 @@ unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_voi
     if let Some(n) = crate::gpu::recomp::pso::compute_user_sgprs(cs) {
         PSO_USER_SGPRS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, n);
     }
-    let cs_hash = crate::gpu::shader::fnv64(cs);
     let threads = crate::gpu::recomp::pso::compute_threads(cs).map_or(0, |t| t.iter().product());
     PSO_CS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (cs_hash, threads));
     note_translated_compute(hr, ppv);
@@ -4563,6 +4877,15 @@ unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: *const c_vo
         Some(p) => Some(p.to_vec()),
         None => None,
     };
+    super::pso_async::note_dxil(vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len));
+    // a program the driver does not get through is never handed to it (`refusal`)
+    let ps_console = shader_bytes(&d.PS).filter(|p| is_console(p));
+    if refusal("VS", crate::gpu::shader::fnv64(vs), Some(vs_dxil.len())).is_some()
+        || ps_console.zip(ps_dxil.as_ref()).is_some_and(|(p, x)| refusal("PS", crate::gpu::shader::fnv64(p), Some(x.len())).is_some())
+    {
+        let _ = crate::gpu::recomp::dxc::defer();
+        return Some(E_REFUSED);
+    }
     let rs = abi_rs_for(this, &samplers)?;
     let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(d);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
@@ -4587,7 +4910,10 @@ unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: *const c_vo
     if debug_pso_switch("XCL_DEBUG_NO_CULL", ps_hash) {
         copy.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     }
+    let clock = super::pso_async::driver_clock();
     let hr = retry_without_rect_gs(&mut copy, rect_gs.is_some(), |c| finish_pso(this, f, c as *const _ as *const c_void, riid, ppv));
+    super::pso_async::note_driver_time(&clock);
+    drop(clock);
     if hr < 0 {
         note_translation_error(format!(
             "the driver rejected the PSO with the translated shaders ({hr:#x}; topology type {}, {} render targets, DSV format {}, HS {}, GS {})",
@@ -4673,7 +4999,8 @@ unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: *const c_vo
 enum OwnedDesc {
     Compute(Box<D3D12_COMPUTE_PIPELINE_STATE_DESC>, Vec<Vec<u8>>),
     Graphics(Box<D3D12_GRAPHICS_PIPELINE_STATE_DESC>, Vec<Vec<u8>>, Vec<D3D12_INPUT_ELEMENT_DESC>, Vec<std::ffi::CString>),
-    Stream(Box<[usize; 2]>, Vec<u8>, Vec<Vec<u8>>),
+    /// (the stream, its bytes, the shaders' copies, which of them is its MS)
+    Stream(Box<[usize; 2]>, Vec<u8>, Vec<Vec<u8>>, Option<usize>),
 }
 
 unsafe impl Send for OwnedDesc {}
@@ -4707,7 +5034,7 @@ impl OwnedDesc {
         shaders_key(match self {
             OwnedDesc::Compute(_, b) => b,
             OwnedDesc::Graphics(_, b, ..) => b,
-            OwnedDesc::Stream(_, _, b) => b,
+            OwnedDesc::Stream(_, _, b, _) => b,
         })
     }
 
@@ -4773,6 +5100,7 @@ unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
     }
     let mut buf = std::slice::from_raw_parts(base as *const u8, size).to_vec();
     let mut blobs: Vec<Vec<u8>> = Vec::new();
+    let mut ms = None;
     let mut off = 0usize;
     while off + 8 <= size {
         let ty = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
@@ -4785,6 +5113,9 @@ unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
                 if p != 0 && n != 0 && crate::gpu::shader::readable(p, n) {
                     blobs.push(std::slice::from_raw_parts(p as *const u8, n).to_vec());
                     buf[at..at + 8].copy_from_slice(&(blobs.last().unwrap().as_ptr() as u64).to_le_bytes());
+                    if ty == 25 {
+                        ms = Some(blobs.len() - 1);
+                    }
                 }
             }
             7 | 12 | 22 if buf[at..at + psize].iter().any(|&b| b != 0) => return None,
@@ -4794,7 +5125,7 @@ unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
         off += ((at - off) + psize + 7) & !7;
     }
     let d = Box::new([buf.len(), buf.as_ptr() as usize]);
-    Some(OwnedDesc::Stream(d, buf, blobs))
+    Some(OwnedDesc::Stream(d, buf, blobs, ms))
 }
 
 /// Raw pointers a worker needs (the device lives for the process).
@@ -4831,7 +5162,31 @@ unsafe fn standin_stream(this: *mut c_void, f: PsoFn, desc: *const c_void, riid:
     finish_pso(this, f, new_desc.as_ptr() as *const c_void, riid, ppv)
 }
 
-/// Hand the title `standin`'s result now and build the real pipeline with `build` on a worker.
+/// What `owned` is built from (`pso_async::Program`): its console program's hash; a compute one's
+/// DXIL from the translation cache's header – the file `translated_compute_pso` loads
+/// (`compute_translation`) – when the cap or the big lane needs it, else `DXIL_PER_CONSOLE_BYTE`
+/// times the program's bytes (names only).
+unsafe fn program_of(this: *mut c_void, owned: &OwnedDesc, key: u64) -> super::pso_async::Program {
+    use super::pso_async::{Program, DXIL_PER_CONSOLE_BYTE};
+    match owned {
+        OwnedDesc::Compute(_, blobs) => {
+            let Some(cs) = blobs.first() else { return Program { kind: b'C', key, ..Default::default() } };
+            let hash = crate::gpu::shader::fnv64(cs);
+            let sized = (max_dxil_kb() != 0 || super::pso_async::big_threads() > 0).then(|| translated_size(this, cs)).flatten();
+            super::pso_async::note_sizing(sized.is_some());
+            let (dxil, estimated) = match sized {
+                Some(n) => (n, false),
+                None => (cs.len().saturating_mul(DXIL_PER_CONSOLE_BYTE), true),
+            };
+            Program { hash, kind: b'C', dxil: dxil.min(u32::MAX as usize) as u32, estimated, key }
+        }
+        OwnedDesc::Graphics(_, blobs, ..) => Program { hash: blobs.first().map_or(0, |b| crate::gpu::shader::fnv64(b)), kind: b'G', key, ..Default::default() },
+        OwnedDesc::Stream(_, _, blobs, ms) => Program { hash: (*ms).and_then(|i| blobs.get(i)).map_or(0, |b| crate::gpu::shader::fnv64(b)), kind: b'M', key, ..Default::default() },
+    }
+}
+
+/// Hand the title `standin`'s result now and build the real pipeline with `build` on a worker –
+/// or never, for a refused program (`refusal`).
 unsafe fn go_background(
     this: *mut c_void,
     f: PsoFn,
@@ -4853,6 +5208,16 @@ unsafe fn go_background(
     }
     let dev = Dev(this as usize, f as usize);
     let key = owned.shaders_key();
+    let prog = program_of(this, &owned, key);
+    let lazy = super::pso_async::lazy();
+    // `used` knows lazy pipelines only, as before
+    let used_key = if lazy { key } else { 0 };
+    // a refused program (XCL_NO_BUILD_CS; XCL_PSO_MAX_DXIL_KB by the translation cache's header –
+    // an estimate never refuses): the stand-in stays, nothing is queued, no bind waits for it
+    if compute && refusal("CS", prog.hash, (!prog.estimated).then_some(prog.dxil as usize)).is_some() {
+        super::pso_async::submit_refused(*ppv as usize, compute, used_key, prog);
+        return Some(hr);
+    }
     let job: super::pso_async::Job = Box::new(move || {
         let mut out: *mut c_void = std::ptr::null_mut();
         if unsafe { build(dev, &owned, &mut out) } && !out.is_null() {
@@ -4861,11 +5226,7 @@ unsafe fn go_background(
             0
         }
     });
-    if super::pso_async::lazy() {
-        super::pso_async::submit_lazy(*ppv as usize, compute, job, key);
-    } else {
-        super::pso_async::submit(*ppv as usize, compute, job);
-    }
+    super::pso_async::submit_program(*ppv as usize, compute, job, lazy, used_key, prog);
     Some(hr)
 }
 
@@ -4893,19 +5254,25 @@ unsafe fn graphics_pso(this: *mut c_void, desc: *const c_void, riid: *const GUID
     super::null::capture_graphics_desc(desc as *const u8);
     let f: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreateGraphicsPipelineState")));
     let (translated, missed) = if super::pso_async::enabled() { attempt(|| translated_graphics_pso(this, f, desc, riid, ppv)) } else { (translated_graphics_pso(this, f, desc, riid, ppv), false) };
-    if missed {
+    let translated = if missed {
         if let Some(hr) = own_graphics(desc).and_then(|o| go_background(this, f, desc, riid, ppv, false, o, standin_graphics, build_graphics)) {
             return hr;
         }
-        if let Some(hr) = translated_graphics_pso(this, f, desc, riid, ppv) {
-            return hr;
-        }
-    } else if let Some(hr) = translated {
-        return hr;
+        translated_graphics_pso(this, f, desc, riid, ppv)
+    } else {
+        translated
+    };
+    // a refused program (`refusal`): XCL's dummy shaders below – never the title's console bytecode
+    let mut refused = false;
+    match translated {
+        Some(E_REFUSED) => refused = true,
+        Some(hr) => return hr,
+        None => {}
     }
     let pc = untranslated_stream_desc(desc, stream);
     let readable = crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>());
-    let hr = if readable && refused_on_mac_host(pc.as_ref().unwrap_or(&*(desc as *const D3D12_GRAPHICS_PIPELINE_STATE_DESC))) {
+    let mac_refused = readable && refused_on_mac_host(pc.as_ref().unwrap_or(&*(desc as *const D3D12_GRAPHICS_PIPELINE_STATE_DESC)));
+    let hr = if readable && !untranslated_to_driver(refused, mac_refused) {
         E_INVALIDARG
     } else {
         finish_pso(this, f, pc.as_ref().map_or(desc, |g| g as *const _ as *const c_void), riid, ppv)
@@ -4925,6 +5292,9 @@ unsafe fn graphics_pso(this: *mut c_void, desc: *const c_void, riid: *const GUID
     copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
     pc_topology_type(&mut copy);
     let hr2 = finish_pso(this, f, &copy as *const _ as *const c_void, riid, ppv);
+    if hr2 >= 0 {
+        note_fallback_pso(ppv, false);
+    }
     note_fallback("graphics PSO", hr, hr2 >= 0);
     if hr2 >= 0 {
         hr2
@@ -4969,6 +5339,9 @@ unsafe extern "system" fn dev_create_compute_pso(this: *mut c_void, desc: *const
     copy.CS = bytecode(&dummy().cs);
     copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
     let hr2 = finish_pso(this, f, &copy as *const _ as *const c_void, riid, ppv);
+    if hr2 >= 0 {
+        note_fallback_pso(ppv, true);
+    }
     note_fallback("compute PSO", hr, hr2 >= 0);
     if hr2 >= 0 {
         hr2
@@ -5175,6 +5548,10 @@ unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *
             return Some(E_INVALIDARG);
         }
     };
+    if refusal("MS", crate::gpu::shader::fnv64(ms), Some(tp.cs.len().max(tp.ms.len()))).is_some() {
+        let _ = crate::gpu::recomp::dxc::defer();
+        return Some(E_REFUSED);
+    }
     let Some(rs) = abi_rs_for(this, &ps_samplers) else { return Some(E_INVALIDARG) };
     // the title's state (blend, rasteriser, depth, formats …) with XCL's RS and shaders
     let mut out = StreamOut::default();
@@ -5251,6 +5628,10 @@ unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIPELINE_STATE
             return E_INVALIDARG;
         }
     };
+    if refusal("GS", crate::gpu::shader::fnv64(gs), Some(tp.cs.len().max(tp.ms.len()))).is_some() {
+        let _ = crate::gpu::recomp::dxc::defer();
+        return E_REFUSED;
+    }
     let Some(rs) = abi_rs_for(this, &ps_samplers) else { return E_INVALIDARG };
     let mut out = StreamOut::default();
     out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &rs);
@@ -5525,15 +5906,19 @@ pub(super) unsafe extern "system" fn dev_create_pipeline_state(this: *mut c_void
     super::null::capture_stream_desc(desc as *const u8);
     let f: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
     let (translated, missed) = if super::pso_async::enabled() { attempt(|| translated_mesh_stream(this, desc, riid, ppv)) } else { (translated_mesh_stream(this, desc, riid, ppv), false) };
-    if missed {
+    let translated = if missed {
         if let Some(hr) = own_stream(desc).and_then(|o| go_background(this, f, desc, riid, ppv, false, o, standin_stream, build_stream)) {
             return hr;
         }
-        if let Some(hr) = translated_mesh_stream(this, desc, riid, ppv) {
-            return hr;
-        }
-    } else if let Some(hr) = translated {
-        return hr;
+        translated_mesh_stream(this, desc, riid, ppv)
+    } else {
+        translated
+    };
+    match translated {
+        // a refused program: XCL's dummy stream, never the console MS nor a failed call
+        Some(E_REFUSED) => return fallback_stream_pso(this, f, desc, riid, ppv, E_INVALIDARG),
+        Some(hr) => return hr,
+        None => {}
     }
     match stream_pipeline(desc) {
         StreamPipeline::Graphics(d) => return graphics_pso(this, &*d as *const _ as *const c_void, riid, ppv, true),
@@ -5544,17 +5929,26 @@ pub(super) unsafe extern "system" fn dev_create_pipeline_state(this: *mut c_void
     if hr >= 0 || !crate::gpu::shader::readable(desc as usize, 16) {
         return hr;
     }
+    fallback_stream_pso(this, f, desc, riid, ppv, hr)
+}
+
+/// XCL's dummy shaders in the title's stream (`fallback_stream`), known as a fallback
+/// (`note_fallback_pso`); `failed` when there is none.
+unsafe fn fallback_stream_pso(this: *mut c_void, f: PsoFn, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, failed: HRESULT) -> HRESULT {
     let Some((buf, _)) = fallback_stream(desc as *const u8) else {
-        note_fallback("PSO stream", hr, false);
-        return hr;
+        note_fallback("PSO stream", failed, false);
+        return failed;
     };
     let new_desc: [usize; 2] = [buf.len(), buf.as_ptr() as usize];
     let hr2 = finish_pso(this, f, new_desc.as_ptr() as *const c_void, riid, ppv);
-    note_fallback("PSO stream", hr, hr2 >= 0);
+    if hr2 >= 0 {
+        note_fallback_pso(ppv, false);
+    }
+    note_fallback("PSO stream", failed, hr2 >= 0);
     if hr2 >= 0 {
         hr2
     } else {
-        hr
+        failed
     }
 }
 
@@ -6367,6 +6761,274 @@ mod standin_tests {
 }
 
 #[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    /// A compute pipeline whose shader the driver refused is made with XCL's fallback shader and
+    /// is known as a fallback (`fallback_kind`: binds skip its work) until it is forgotten, as
+    /// `gone` forgets it when it is released – a later pipeline at its address is none.
+    #[test]
+    fn a_compute_fallback_is_known_until_forgotten() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let dev = dev.unwrap();
+            // (XCL's device: `dev_create_compute_pso` calls the driver through its table)
+            adopt(dev.as_raw(), Kind::Device);
+            let mut ser = None;
+            D3D12SerializeRootSignature(&D3D12_ROOT_SIGNATURE_DESC::default(), D3D_ROOT_SIGNATURE_VERSION_1, &mut ser, None).expect("serialize RS");
+            let ser = ser.unwrap();
+            let rs: ID3D12RootSignature = dev
+                .CreateRootSignature(0, std::slice::from_raw_parts(ser.GetBufferPointer() as *const u8, ser.GetBufferSize()))
+                .expect("CreateRootSignature");
+            // a PC program, not a console one: no translation is tried, the driver gets it
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                CS: bytecode(dummy_cs_bytecode()),
+                ..Default::default()
+            };
+            let iid = pc_iid(Kind::PipelineState);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            // refused as a driver refusing its shader would; the fallback with XCL's shader is
+            // then made by the driver
+            reject_next_pso_for_test();
+            let hr = dev_create_compute_pso(dev.as_raw(), &desc as *const _ as *const c_void, &iid, &mut out);
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            assert!(hr >= 0 && !out.is_null(), "the fallback is made: {hr:#x}");
+            assert_eq!(fallback_kind(out as usize), Some(true), "a compute fallback");
+            forget_pso_for_test(out as usize);
+            assert_eq!(fallback_kind(out as usize), None, "forgotten with its pipeline");
+            drop(ID3D12PipelineState::from_raw(out));
+        }
+    }
+}
+
+#[cfg(test)]
+mod big_compile_tests {
+    use super::*;
+
+    /// With a big lane no thread takes the one `BIG_COMPILES` slot (no worker waits behind a
+    /// compile that does not end), and every pipeline worker still waits for commit before a big
+    /// compile; without one the slot is taken as before 0023.
+    #[test]
+    fn the_slot_is_taken_only_without_a_big_lane() {
+        // (big, uncached, on a pipeline worker, big lane) → (slot, commit)
+        assert_eq!(big_compile_gate(true, true, true, true), (false, true));
+        assert_eq!(big_compile_gate(true, true, true, false), (true, true));
+        assert_eq!(big_compile_gate(true, true, false, true), (false, false));
+        assert_eq!(big_compile_gate(true, false, true, false), (false, false));
+        assert_eq!(big_compile_gate(false, true, true, false), (false, false));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// The refusal switches and what the translation cache says of a CS, for this thread's calls
+    /// until dropped.
+    struct Switches;
+
+    impl Switches {
+        fn set(cap_kb: u64, list: Vec<u64>, dxil: Option<Option<usize>>) -> Switches {
+            TEST_REFUSAL.with(|t| *t.borrow_mut() = Some((cap_kb, list)));
+            TEST_DXIL.with(|t| t.set(dxil));
+            Switches
+        }
+    }
+
+    impl Drop for Switches {
+        fn drop(&mut self) {
+            TEST_REFUSAL.with(|t| *t.borrow_mut() = None);
+            TEST_DXIL.with(|t| t.set(None));
+        }
+    }
+
+    thread_local! {
+        /// the stand-in the fake stand-in function gives next
+        static NEXT_STANDIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// the fake driver's creations on this thread
+        static PSO_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    static BUILT_FAKE: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn fake_standin(_: *mut c_void, _: PsoFn, _: *const c_void, _: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+        *ppv = NEXT_STANDIN.with(|n| n.get()) as *mut c_void;
+        S_OK
+    }
+
+    unsafe fn fake_build(_: Dev, _: &OwnedDesc, _: *mut *mut c_void) -> bool {
+        BUILT_FAKE.store(true, Ordering::Release);
+        false
+    }
+
+    unsafe extern "system" fn fake_driver(_: *mut c_void, _: *const c_void, _: *const GUID, _: *mut *mut c_void) -> HRESULT {
+        PSO_CALLS.with(|n| n.set(n.get() + 1));
+        E_FAIL
+    }
+
+    /// `go_background` of a compute pipeline of `blob` on `this`, the stand-in `standin`.
+    unsafe fn background(this: *mut c_void, blob: &[u8], standin: usize) -> (Option<HRESULT>, usize) {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { CS: bytecode(blob), ..Default::default() };
+        let owned = own_compute(&desc as *const _ as *const c_void).unwrap();
+        NEXT_STANDIN.with(|n| n.set(standin));
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = go_background(this, fake_driver, &desc as *const _ as *const c_void, std::ptr::null(), &mut out, true, owned, fake_standin, fake_build);
+        (hr, out as usize)
+    }
+
+    #[test]
+    fn dxil_over_the_cap_only_and_none_with_the_cap_off() {
+        assert!(!over_cap(4 << 20, 4096));
+        assert!(over_cap((4 << 20) + 1, 4096));
+        assert!(over_cap(29_756_576, 4096), "GTA VI's biggest (run 64)");
+        assert!(!over_cap(2_097_444, 4096), "the next one, 2.1 MB");
+        assert!(!over_cap(usize::MAX, 0), "0: no cap");
+    }
+
+    #[test]
+    fn a_listed_or_too_big_program_is_refused_and_an_estimate_never() {
+        let (h, h2) = (0x56c0cd3b82a00c6e, 0x958400d2caf07244);
+        assert_eq!(refusal_by("CS", h, None, 4096, &[h]), Some(Refusal::Listed));
+        assert_eq!(refusal_by("VS", h, None, 4096, &[h]), None, "XCL_NO_BUILD_CS lists compute programs");
+        assert_eq!(refusal_by("CS", h2, Some(30 << 20), 4096, &[]), Some(Refusal::TooBig));
+        assert_eq!(refusal_by("CS", h2, Some(2 << 20), 4096, &[]), None);
+        assert_eq!(refusal_by("CS", h2, None, 1, &[]), None, "a size not known is never refused");
+    }
+
+    /// A compute pipeline whose program is refused – listed, or over the cap by the translation
+    /// cache's header – gets its stand-in and an entry that is over with no pipeline: never queued,
+    /// never waited for, never built. A program sized by an estimate is never refused.
+    #[test]
+    fn a_refused_compute_pipeline_gets_its_stand_in_and_is_never_queued() {
+        use super::super::pso_async::{self, StandinState};
+        if !pso_async::lazy() || (max_dxil_kb() == 0 && pso_async::big_threads() == 0) {
+            return crate::gpu::recomp::runner::skip_config("pipelines are not lazy, or not sized (XCL_LAZY_PSO, XCL_ASYNC_PSO, XCL_PSO_MAX_DXIL_KB=0 with XCL_PSO_BIG_THREADS=0)");
+        }
+        let refused = Some(StandinState { compute: true, built: false, done: true, late: false });
+        unsafe {
+            // (1) listed
+            let blob = vec![0x5Au8; 64];
+            let switches = Switches::set(4096, vec![crate::gpu::shader::fnv64(&blob)], Some(None));
+            let (hr, out) = background(std::ptr::null_mut(), &blob, 0x7E57_A001);
+            assert_eq!((hr, out), (Some(S_OK), 0x7E57_A001), "the title gets its stand-in");
+            assert!(!pso_async::is_pending(out));
+            assert_eq!(pso_async::standin_state(out), refused, "over, not built");
+            assert_eq!(pso_async::state_for_test(out).map(|s| s.3), Some(true), "refused");
+            assert_eq!(pso_async::resolve_wait(out), out, "not waited for");
+            drop(switches);
+            // (2) over the cap by the translation cache's header
+            let blob = vec![0x5Bu8; 64];
+            let switches = Switches::set(4096, Vec::new(), Some(Some(30 << 20)));
+            let (hr, out2) = background(std::ptr::null_mut(), &blob, 0x7E57_A002);
+            assert_eq!((hr, out2), (Some(S_OK), 0x7E57_A002));
+            assert_eq!(pso_async::standin_state(out2), refused);
+            assert_eq!(pso_async::state_for_test(out2).map(|s| s.3), Some(true), "refused");
+            drop(switches);
+            // (3) under it: built when first bound
+            let blob = vec![0x5Cu8; 64];
+            let switches = Switches::set(4096, Vec::new(), Some(Some(2 << 20)));
+            let (_, out3) = background(std::ptr::null_mut(), &blob, 0x7E57_A003);
+            assert!(pso_async::is_pending(out3), "a lazy entry");
+            assert_eq!(pso_async::state_for_test(out3).map(|s| s.3), Some(false));
+            drop(switches);
+            // (4) not translated yet: 300 KB of console code, ~4.8 MB of DXIL by the estimate
+            let blob = vec![0x5Du8; 300 << 10];
+            let switches = Switches::set(4096, Vec::new(), Some(None));
+            let (_, out4) = background(std::ptr::null_mut(), &blob, 0x7E57_A004);
+            assert!(pso_async::is_pending(out4), "an estimate never refuses");
+            drop(switches);
+            assert!(!BUILT_FAKE.load(Ordering::Acquire), "nothing was built");
+            for s in [out, out2, out3, out4] {
+                assert_eq!(pso_async::released(s), 0);
+            }
+        }
+    }
+
+    /// (GPU and DXC) A translated compute program over the cap never reaches the driver: refused
+    /// once translated, and from the translation cache's header when made – sized by the file its
+    /// translation is (`compute_translation` on both sides). Its own fresh `XCL_DXIL_CACHE`: the
+    /// user's caches stay untouched, and a warm folder would let a mutation pass.
+    #[test]
+    #[ignore]
+    fn gpu_translated_compute_over_the_cap_never_reaches_the_driver() {
+        use crate::gpu::recomp::pso::{console_to_dxil_for, Stage};
+        use crate::gpu::xbox::tests::{fssm, sample, CODE};
+        use super::super::pso_async;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        if std::env::var_os("XCL_DXIL_CACHE").is_none() || std::env::var("XCL_TRANSLATED_CACHE").is_ok_and(|v| v == "0") {
+            return crate::gpu::recomp::runner::skip_config("XCL_DXIL_CACHE (a fresh folder of its own) not set, or the translation cache off");
+        }
+        // pso.rs's bench program: 256 times two instructions, then its end
+        let mut code = Vec::new();
+        for _ in 0..256 {
+            code.extend_from_slice(&CODE[..8]);
+        }
+        code.extend_from_slice(&CODE[8..]);
+        let mut f = fssm(&code, &[(6, 0)]);
+        for offset in [0x13C, 0x140, 0x144] {
+            f[offset..offset + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let blob = sample(5, &[f]);
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let dev = dev.unwrap();
+            // (XCL's device: its root signatures are made through its table)
+            adopt(dev.as_raw(), Kind::Device);
+            let this = dev.as_raw();
+            let (stage, sampler_base, split) = compute_translation(this);
+            assert!(crate::gpu::recomp::pso::translated_dxil_len(&blob, stage, sampler_base, split).is_none(), "XCL_DXIL_CACHE must be a fresh folder: this program is translated there already");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { CS: bytecode(&blob), ..Default::default() };
+            let iid = pc_iid(Kind::PipelineState);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            // (1) refused once translated: the driver never sees it
+            let switches = Switches::set(1, Vec::new(), None);
+            PSO_CALLS.with(|n| n.set(0));
+            let r = translated_compute_pso(this, fake_driver, &desc as *const _ as *const c_void, &iid, &mut out);
+            assert!(matches!(r, Some(Err(()))), "refused");
+            assert_eq!(PSO_CALLS.with(|n| n.get()), 0, "the driver never got it");
+            // (2) sized by its translation's file
+            let dxil = console_to_dxil_for(&blob, Stage::Compute, 0, wave32_only(this)).expect("translated").dxil;
+            assert!(dxil.len() > 1 << 10, "more DXIL than the cap of (1): {} B", dxil.len());
+            let owned = own_compute(&desc as *const _ as *const c_void).unwrap();
+            let prog = program_of(this, &owned, 1);
+            assert!(!prog.estimated && prog.dxil as usize == dxil.len(), "sized from the translation cache: {prog:?}, {} B", dxil.len());
+            // (3) refused from the header when made
+            let (hr, standin) = background(this, &blob, 0x7E57_A011);
+            assert_eq!(hr, Some(S_OK));
+            assert!(!pso_async::is_pending(standin) && pso_async::state_for_test(standin).is_some_and(|s| s.3), "a refused entry");
+            assert_eq!(PSO_CALLS.with(|n| n.get()), 0);
+            drop(switches);
+            // (4) no cap: the driver gets it (and the fake one refuses it)
+            let switches = Switches::set(0, Vec::new(), None);
+            let r = translated_compute_pso(this, fake_driver, &desc as *const _ as *const c_void, &iid, &mut out);
+            assert!(matches!(r, Some(Err(()))));
+            assert_eq!(PSO_CALLS.with(|n| n.get()), 1, "one driver call");
+            drop(switches);
+            assert_eq!(pso_async::released(standin), 0);
+        }
+    }
+
+    /// A refused graphics or mesh program gets XCL's dummy shaders: never its console bytecode
+    /// in the driver, never a failed call.
+    #[test]
+    fn a_refused_graphics_or_mesh_program_never_gives_the_driver_its_console_shaders() {
+        assert!(!untranslated_to_driver(true, false));
+        assert!(!untranslated_to_driver(false, true));
+        assert!(untranslated_to_driver(false, false));
+        assert!(![S_OK, E_FAIL, E_INVALIDARG, E_NOINTERFACE].contains(&E_REFUSED));
+        assert!(E_REFUSED < 0, "a failure code: no caller takes it for a pipeline");
+    }
+}
+
+#[cfg(test)]
 mod cache_report_tests {
     use super::*;
 
@@ -7097,5 +7759,200 @@ mod release_tests {
         }
         assert_eq!(f.ended.load(Ordering::SeqCst), 1, "ended once");
         assert!(!kept(), "forgotten before its end");
+    }
+
+    /// A buffer the title placed that got a PC resource of its own leaves the census of such
+    /// buffers with its last Release: on the Mac when the ledger lets it go (on its worker, where
+    /// a test's `outside::on` is not), elsewhere inside the hook.
+    #[test]
+    fn a_placed_buffer_leaves_the_census_with_its_release() {
+        use super::super::outside;
+        super::super::late_release::init();
+        let _census = outside::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::late_release::TEST_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let f = fake(1);
+        let p = f as *const Fake as usize;
+        set_test_title_address(p, Some(0x7_6543_0000));
+        outside::note_for_test(p, 0x7_6543_0000, 4096);
+        assert!(outside::in_census_for_test(p));
+        assert_eq!(unsafe { hooked_release(p as *mut c_void, Kind::Resource) }, 0, "the title's last Release");
+        let t = std::time::Instant::now();
+        while outside::in_census_for_test(p) || f.ended.load(Ordering::SeqCst) == 0 {
+            assert!(t.elapsed().as_secs() < 10, "its census entry went with its release (in the census: {})", outside::in_census_for_test(p));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(f.ended.load(Ordering::SeqCst), 1, "ended once");
+        assert!(!outside::in_census_for_test(p));
+    }
+}
+
+#[cfg(test)]
+mod outside_view_tests {
+    use super::super::outside::{self, EmptyView, Noted};
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS};
+
+    unsafe extern "system" fn no_srv(_this: *mut c_void, _res: *mut c_void, _desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, _cpu: u64) {}
+
+    unsafe extern "system" fn no_uav(_this: *mut c_void, _res: *mut c_void, _counter: *mut c_void, _desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, _cpu: u64) {}
+
+    /// A view by address as devices #70 and #71 take it: the PC's view desc, the GPU address at 0x28.
+    fn view_at<T: Copy>(desc: &T, va: u64) -> [u8; 0x40] {
+        let mut b = [0u8; 0x40];
+        let n = std::mem::size_of::<T>().min(0x28);
+        unsafe { std::ptr::copy_nonoverlapping(desc as *const T as *const u8, b.as_mut_ptr(), n) };
+        b[0x28..0x30].copy_from_slice(&va.to_le_bytes());
+        b
+    }
+
+    /// Each view given an empty descriptor is noted with its kind – buffer SRV or UAV, CBV – and
+    /// the title memory its V# would have named (its elements as the V# has them, none without a
+    /// title address); views by address of buffers outside unified memory with their V#'s base,
+    /// and texture views by address XCL could make no texture for. Views of unified memory, null
+    /// views and views at address 0 are not.
+    #[test]
+    fn empty_views_are_noted_by_kind_with_their_title_memory() {
+        let _g = outside::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(u) = crate::gpu::uma::get() else { return };
+        let Some(inside) = (0..u.windows()).map(|k| u.window(k)).find(|w| w.1 > 0x20_0000).map(|w| w.0 + 0x10_0000) else { return };
+        if u.contains(0x8470_0000) {
+            return crate::gpu::recomp::runner::skip_config("a window over 0x84700000");
+        }
+        unsafe {
+            let out = VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(out, 0, "a reservation outside the windows");
+            // (a stand-in resource with a title address – a UAV view never looks at its resource –
+            // and one without – an SRV view looks at it only when it has one)
+            let (with_ta, without) = (0x7D0D_1000usize, 0x7D0D_2000usize);
+            struct Undo(usize, usize);
+            impl Drop for Undo {
+                fn drop(&mut self) {
+                    set_test_title_address(self.0, None);
+                    unsafe { VirtualFree(self.1 as *mut c_void, 0, MEM_RELEASE) };
+                }
+            }
+            let _undo = Undo(with_ta, out);
+            set_test_title_address(with_ta, Some(out));
+            // a device whose CreateShaderResourceView and CreateUnorderedAccessView do nothing
+            let mut orig = vec![0usize; 20];
+            orig[18] = no_srv as usize;
+            orig[19] = no_uav as usize;
+            let (_table, vt) = test_ext_table(&orig);
+            let mut object = vt as usize;
+            let dev = &mut object as *mut usize as *mut c_void;
+            let _ = outside::take_noted_for_test();
+            let before = outside::views().by_address;
+            assert_eq!(buffer_view(with_ta, DXGI_FORMAT_R32_TYPELESS, 4, 16, 0, true, true), [0; 4]);
+            assert_eq!(buffer_view(with_ta, DXGI_FORMAT_R16G16B16A16_FLOAT, 4, 3, 0, false, true), [0; 4], "a typed view: 8-byte elements");
+            assert_eq!(buffer_view(without, DXGI_FORMAT_UNKNOWN, 0, 8, 16, false, false), [0; 4]);
+            assert_eq!(cbv_view(out as u64 + 0x100, 256), crate::gpu::desc::cbv_words(0, 0));
+            assert_eq!(cbv_view(inside as u64, 256), crate::gpu::desc::cbv_words(inside as u64, 256), "a CBV of unified memory");
+            let _ = buffer_words_at(0x8470_0000, DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true);
+            let _ = buffer_words_at(out as u64 + 0x4000, DXGI_FORMAT_R32_TYPELESS, 2, 16, 0, true);
+            let _ = buffer_words_at(inside as u64, DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true);
+            let _ = buffer_words_at(0, DXGI_FORMAT_R32_TYPELESS, 5, 16, 0, true);
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 } },
+            };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+            // (no resource desc: no texture can be made at the address)
+            for va in [out as u64 + 0x2_0000, 0] {
+                dev_create_srv_at_x(dev, std::ptr::null(), view_at(&srv, va).as_ptr(), 0);
+                dev_create_uav_at_x(dev, std::ptr::null(), view_at(&uav, va).as_ptr(), 0);
+            }
+            let after = outside::views().by_address;
+            assert_eq!(
+                outside::take_noted_for_test(),
+                vec![
+                    Noted::Empty(EmptyView::BufferUav, Some((out + 0x10, 64)), None),
+                    Noted::Empty(EmptyView::BufferUav, Some((out + 0x20, 24)), None),
+                    Noted::Empty(EmptyView::BufferSrv, None, None),
+                    Noted::Empty(EmptyView::Cbv, Some((out + 0x100, 256)), None),
+                    Noted::ByAddress(0x8470_0000),
+                    Noted::ByAddress(out as u64 + 0x4008),
+                    Noted::NoTexture,
+                    Noted::NoTexture,
+                ]
+            );
+            let low = u64::from(out as u64 + 0x4008 < 1 << 32);
+            assert_eq!(std::array::from_fn::<u64, 3, _>(|k| after[k] - before[k]), [2, 1 + low, 2], "views by address counted (no other test makes them)");
+        }
+    }
+
+    /// XCL's record of the views it writes names a buffer view's memory as an empty one of it is
+    /// counted (`view_memory`, `buffer_view`'s element sizes: raw, typed, structured); none without
+    /// a title address.
+    #[test]
+    fn a_buffer_view_s_recorded_memory_is_what_its_empty_view_names() {
+        let _g = outside::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // (a stand-in resource: a UAV view never looks at it; an address no window holds)
+        let res = 0x7F0F_7000usize;
+        if crate::gpu::uma::get().is_some_and(|u| u.contains(0x5F_0000_0000)) {
+            return crate::gpu::recomp::runner::skip_config("a window over 0x5f00000000");
+        }
+        set_test_title_address(res, Some(0x5F_0000_0000));
+        let _ = outside::take_noted_for_test();
+        for (format, first, n, stride, raw) in [(DXGI_FORMAT_R32_TYPELESS, 4, 16, 0, true), (DXGI_FORMAT_R16G16B16A16_FLOAT, 4, 3, 0, false), (DXGI_FORMAT_UNKNOWN, 2, 8, 24, false)] {
+            assert_eq!(buffer_view(res, format, first, n, stride, raw, true), [0; 4]);
+            let named = view_memory(res, format, first, n, stride, raw);
+            assert!(named.is_some());
+            assert_eq!(outside::take_noted_for_test(), vec![Noted::Empty(EmptyView::BufferUav, named, None)], "{format:?}");
+        }
+        assert_eq!(view_memory(res, DXGI_FORMAT_UNKNOWN, 2, 8, 24, false), Some((0x5F_0000_0030, 192)));
+        set_test_title_address(res, None);
+        assert_eq!(view_memory(res, DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true), None, "no title address");
+    }
+
+    /// A view of a shape XCL cannot describe is noted with whether its resource is a buffer – a
+    /// NULL desc of one – and whether that buffer is in unified memory; a view with a shape is not.
+    #[test]
+    fn views_of_shapes_xcl_cannot_describe_are_noted_with_their_resource() {
+        unsafe {
+            let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_11_0) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let make = |d: &D3D12_RESOURCE_DESC| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, d, D3D12_RESOURCE_STATE_COMMON, None, &mut r).expect("a committed resource");
+                r.unwrap()
+            };
+            let sample = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let buffer = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 65536, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: sample,
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+            };
+            let texture = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: sample, ..Default::default()
+            };
+            let (buf, buf2, tex) = (make(&buffer), make(&buffer), make(&texture));
+            // (`buf2` a console buffer in unified memory until the test ends – before the buffers go)
+            struct Undo(usize);
+            impl Drop for Undo {
+                fn drop(&mut self) {
+                    set_test_console_buffer(self.0, None);
+                }
+            }
+            set_test_console_buffer(buf2.as_raw() as usize, Some((0x1000, 65536)));
+            let _undo = Undo(buf2.as_raw() as usize);
+            let _ = outside::take_noted_for_test();
+            assert!(shape_or_count(&buf, false, DXGI_FORMAT_UNKNOWN, resource_dim_to_view(&buf.GetDesc()), 1, 1).is_none(), "a NULL desc of a buffer");
+            assert!(shape_or_count(&buf2, true, DXGI_FORMAT_UNKNOWN, 1, 1, 1).is_none());
+            assert!(shape_or_count(&tex, true, DXGI_FORMAT_UNKNOWN, 4, 1, 1).is_some(), "a 2D texture's view has a shape");
+            assert!(shape_or_count(&tex, false, DXGI_FORMAT_UNKNOWN, 0, 1, 1).is_none(), "a dimension XCL does not know");
+            assert_eq!(
+                outside::take_noted_for_test(),
+                vec![
+                    Noted::Empty(EmptyView::SrvShape, None, Some(false)),
+                    Noted::Empty(EmptyView::UavShape, None, Some(true)),
+                    Noted::Empty(EmptyView::SrvShape, None, None),
+                ]
+            );
+        }
     }
 }

@@ -19,6 +19,11 @@
 //! until the process was killed; macOS freed the GPU about 10 s later.
 //! `XCL_GPU_STALL_WATCH=0`: neither the notes nor the watch. Not covered: lists of console code
 //! (`XCL_CONSOLE_LISTS=1`, `console_list`), and a fence two queues signal out of order.
+//!
+//! A list also counts its ExecuteIndirect of translated pipelines – compute and draws – by where
+//! their arguments are, and each submission adds what it runs of them (`indirect_counts`: the
+//! `GPU work so far` line sets them against those recorded; `[stall]` lines name the draws in
+//! flight). `XCL_INDIRECT_SUBMITTED=0`: not counted.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -49,12 +54,22 @@ impl Args {
         }
     }
 
-    fn short(self) -> String {
+    pub(super) fn short(self) -> String {
         match self {
             Args::Window(k) => format!("window {k}"),
             Args::Upload => "upload".into(),
             Args::Own => "outside unified memory".into(),
             Args::Unknown => "unknown".into(),
+        }
+    }
+
+    /// Its row in the counts by place: window, upload, own, unknown (B's census uses it too).
+    pub(super) fn index(self) -> usize {
+        match self {
+            Args::Window(_) => 0,
+            Args::Upload => 1,
+            Args::Own => 2,
+            Args::Unknown => 3,
         }
     }
 }
@@ -120,15 +135,70 @@ struct Ledger {
     total: u64,
     /// how many of them a submission took already (a list KickoffX submits records on)
     taken: u64,
+    /// ExecuteIndirect of translated pipelines noted since the list began to record, by kind
+    /// (compute, draws) and place (`Args::index`) – draws have no records
+    indirect: [[u64; 4]; 2],
+    /// how many of them a submission took already
+    indirect_taken: [[u64; 4]; 2],
+}
+
+impl Ledger {
+    /// What a submission of the list runs of its ExecuteIndirect: those noted since its last
+    /// submission (`fresh`) – or, a closed list run again, all of them.
+    fn take_indirect(&mut self, fresh: bool) -> [[u64; 4]; 2] {
+        let run = std::array::from_fn(|g| std::array::from_fn(|p| if fresh { self.indirect[g][p] - self.indirect_taken[g][p] } else { self.indirect[g][p] }));
+        self.indirect_taken = self.indirect;
+        run
+    }
 }
 
 static LEDGERS: Mutex<Option<HashMap<usize, Ledger>>> = Mutex::new(None);
+
+/// ExecuteIndirect of translated pipelines by kind (compute, draws) and place of their
+/// arguments (`Args::index`), counted in each submission of the list that recorded them
+/// (`submitted`: a list run again runs them again; one never submitted, never). Those recorded
+/// are the census's (`indirect::census`: checked first or sent as they were).
+static SUBMITTED: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
+
+/// Whether the ExecuteIndirect of translated pipelines are counted by place for their lists, and
+/// as run with each submission (`XCL_INDIRECT_SUBMITTED=0`, or `XCL_GPU_STALL_WATCH=0`: not).
+pub(super) fn indirect_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    on() && *ON.get_or_init(|| std::env::var("XCL_INDIRECT_SUBMITTED").map_or(true, |v| v.trim() != "0"))
+}
+
+/// ExecuteIndirect in lists submitted so far by kind and place – Err: not counted (the switch).
+pub(super) fn indirect_counts() -> Result<[[u64; 4]; 2], &'static str> {
+    if !on() {
+        return Err("XCL_GPU_STALL_WATCH=0");
+    }
+    if !indirect_on() {
+        return Err("XCL_INDIRECT_SUBMITTED=0");
+    }
+    Ok(std::array::from_fn(|g| std::array::from_fn(|p| SUBMITTED[g][p].load(Ordering::Relaxed))))
+}
+
+/// An ExecuteIndirect of a translated draw pipeline recorded on `list` with its arguments in
+/// `args` (no record: the stall ledger names compute programs): counted for the list, and as run
+/// in each submission of it.
+pub(super) fn note_indirect_draw(list: *mut c_void, args: Args) {
+    if !indirect_on() {
+        return;
+    }
+    let mut g = LEDGERS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new).entry(list as usize).or_default().indirect[1][args.index()] += 1;
+}
 
 /// A translated dispatch recorded on `list`.
 pub(super) fn note(list: *mut c_void, rec: Rec) {
     if !on() {
         return;
     }
+    // (a compute ExecuteIndirect: by place for the list, and as run with each submission of it)
+    let place = match rec.what {
+        What::Indirect { args, .. } if indirect_on() => Some(args.index()),
+        _ => None,
+    };
     let mut g = LEDGERS.lock().unwrap_or_else(|e| e.into_inner());
     let l = g.get_or_insert_with(HashMap::new).entry(list as usize).or_default();
     if l.recs.len() == LIST_RECS {
@@ -136,6 +206,9 @@ pub(super) fn note(list: *mut c_void, rec: Rec) {
     }
     l.recs.push_back(rec);
     l.total += 1;
+    if let Some(p) = place {
+        l.indirect[0][p] += 1;
+    }
 }
 
 /// `list` records anew (Reset, a split's new segment) or is gone.
@@ -158,6 +231,8 @@ struct Sub {
     more: u64,
     /// lists run again with nothing noted since their last submission: what they recorded
     again: bool,
+    /// the submission's ExecuteIndirect by kind and place
+    indirect: [[u64; 4]; 2],
     /// fence values the queue was told to signal after it
     signals: Vec<(usize, u64)>,
 }
@@ -172,11 +247,21 @@ pub(super) fn submitted(queue: *mut c_void, lists: &[*mut c_void]) {
     }
     watch();
     let (mut recs, mut more, mut again) = (Vec::new(), 0u64, false);
+    let mut share = [[0u64; 4]; 2];
     if let Some(m) = LEDGERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         for &l in lists {
             let Some(led) = m.get_mut(&(l as usize)) else { continue };
             // what was noted since its last submission – or, a closed list run again, all of it
             let new = led.total - led.taken;
+            // its ExecuteIndirect as they run: those noted since its last submission – or, a closed
+            // list run again, all (a draw's note has no record: either kind of note makes it fresh)
+            let fresh = new > 0 || led.indirect != led.indirect_taken;
+            let run = led.take_indirect(fresh);
+            for g in 0..2 {
+                for p in 0..4 {
+                    share[g][p] += run[g][p];
+                }
+            }
             let (n, all) = if new > 0 { (new, false) } else { (led.total, true) };
             let kept = (n as usize).min(led.recs.len());
             recs.extend(led.recs.iter().skip(led.recs.len() - kept).copied());
@@ -190,7 +275,14 @@ pub(super) fn submitted(queue: *mut c_void, lists: &[*mut c_void]) {
         more += cut as u64;
         recs.drain(..cut);
     }
-    let sub = Sub { serial: SERIAL.fetch_add(1, Ordering::Relaxed) + 1, at: crate::log::uptime(), lists: lists.len(), recs, more, again, signals: Vec::new() };
+    for g in 0..2 {
+        for p in 0..4 {
+            if share[g][p] > 0 {
+                SUBMITTED[g][p].fetch_add(share[g][p], Ordering::Relaxed);
+            }
+        }
+    }
+    let sub = Sub { serial: SERIAL.fetch_add(1, Ordering::Relaxed) + 1, at: crate::log::uptime(), lists: lists.len(), recs, more, again, indirect: share, signals: Vec::new() };
     let mut g = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(HashMap::new).entry(queue as usize).or_default();
     if q.len() >= QUEUE_SUBS {
@@ -453,6 +545,11 @@ fn describe(s: &Sub, done_of: &dyn Fn(usize) -> u64) -> String {
     if s.more > 0 {
         line.push_str(&format!(" ({} not kept)", s.more));
     }
+    // (draws have no records: their count, and how many have their arguments outside unified memory)
+    let draws: u64 = s.indirect[1].iter().sum();
+    if draws > 0 {
+        line.push_str(&format!(", {draws} draw ExecuteIndirect ({} with arguments outside unified memory)", s.indirect[1][Args::Own.index()]));
+    }
     let shown = ps.len().min(16);
     for p in &ps[..shown] {
         let name = if p.hash == 0 { "an unknown program".to_string() } else { format!("{:016x}", p.hash) };
@@ -497,24 +594,58 @@ fn describe(s: &Sub, done_of: &dyn Fn(usize) -> u64) -> String {
 /// is still translated and built – its hash is known from its pipeline –, and lists of console
 /// code (`XCL_CONSOLE_LISTS=1`) are not covered.
 pub(super) fn skipped(hash: u64) -> bool {
+    #[cfg(test)]
+    if hash != 0 && TEST_SKIP.with(|s| s.borrow().contains(&hash)) {
+        return true;
+    }
+    hash != 0 && skip_list().contains(&hash)
+}
+
+/// The programs `XCL_SKIP_CS` lists (read once; `skip_roots` builds its budget from them).
+pub(super) fn skip_list() -> &'static [u64] {
     static SKIP: OnceLock<Vec<u64>> = OnceLock::new();
-    let list = SKIP.get_or_init(|| {
+    SKIP.get_or_init(|| {
         let v = parse_hashes(&std::env::var("XCL_SKIP_CS").unwrap_or_default());
         if !v.is_empty() {
             let names: Vec<String> = v.iter().map(|h| format!("{h:016x}")).collect();
             crate::xlog_warn!("XCL_SKIP_CS: dispatches of {} are not recorded", names.join(", "));
         }
         v
-    });
-    hash != 0 && list.contains(&hash)
+    })
 }
 
-fn parse_hashes(s: &str) -> Vec<u64> {
+#[cfg(test)]
+thread_local! {
+    /// (tests) programs this thread's binds skip as if `XCL_SKIP_CS` listed them
+    static TEST_SKIP: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// (tests) `hashes` are skipped on this thread until the guard goes (`skipped`; the process's
+/// list is a OnceLock of the environment's).
+#[cfg(test)]
+pub(super) fn skip_for_test(hashes: &[u64]) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SKIP.with(|s| s.borrow_mut().clear());
+        }
+    }
+    TEST_SKIP.with(|s| *s.borrow_mut() = hashes.to_vec());
+    Restore
+}
+
+pub(super) fn parse_hashes(s: &str) -> Vec<u64> {
     s.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
         .map(|t| t.trim())
         .filter(|t| !t.is_empty())
         .filter_map(|t| u64::from_str_radix(t.trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
         .collect()
+}
+
+/// `list`'s ExecuteIndirect noted since it began to record, by kind and place (none: zeros).
+#[cfg(test)]
+pub(super) fn ledger_indirect_for_test(list: *mut c_void) -> [[u64; 4]; 2] {
+    LEDGERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(list as usize))).map_or([[0; 4]; 2], |l| l.indirect)
 }
 
 #[cfg(test)]
@@ -727,6 +858,72 @@ mod tests {
         assert!(describe(s, &|_| 0).contains("600 dispatch(es) (88 not kept)"));
         drop(g);
         list_reset(list);
+    }
+
+    /// A submission of a list runs the ExecuteIndirect noted since its last one; a closed list run
+    /// again runs all it recorded once more.
+    #[test]
+    fn a_lists_indirect_run_once_per_submission_and_all_again_when_run_again() {
+        let mut l = Ledger { indirect: [[1, 0, 2, 0], [0, 0, 1, 0]], ..Default::default() };
+        assert_eq!(l.take_indirect(true), [[1, 0, 2, 0], [0, 0, 1, 0]], "its first submission: all of it");
+        assert_eq!(l.take_indirect(false), [[1, 0, 2, 0], [0, 0, 1, 0]], "run again: all of it again");
+        l.indirect[0][2] += 3;
+        assert_eq!(l.take_indirect(true), [[0, 0, 3, 0], [0; 4]], "recording on: what came since");
+        assert_eq!(l.take_indirect(false), [[1, 0, 5, 0], [0, 0, 1, 0]], "run again: all of it");
+    }
+
+    /// The ExecuteIndirect counts by place follow the lists to their queue: a submission adds what
+    /// its lists run (a list run again: all again; one that records on: what is new; one reset or
+    /// never submitted: nothing), its `[stall]` line names the draws, and the process's counts
+    /// grow by what was submitted.
+    #[test]
+    fn indirect_counts_follow_the_lists_that_go_to_a_queue() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !indirect_on() {
+            return;
+        }
+        let (compute, draws, never) = (0x5D_0000usize as *mut c_void, 0x5D_1000usize as *mut c_void, 0x5D_2000usize as *mut c_void);
+        let queue = 0x5D_3000usize as *mut c_void;
+        for l in [compute, draws, never] {
+            list_reset(l);
+        }
+        let s0 = indirect_counts().unwrap();
+        let ei = |args: Args| rec(7, What::Indirect { max: 1, args, checked: true, count: false });
+        note(compute, ei(Args::Own));
+        note(compute, ei(Args::Own));
+        note(compute, ei(Args::Window(1)));
+        note_indirect_draw(draws, Args::Own);
+        for _ in 0..5 {
+            note(never, ei(Args::Own));
+        }
+        assert_eq!(ledger_indirect_for_test(never), [[0, 0, 5, 0], [0; 4]]);
+        submitted(queue, &[compute, draws]);
+        // run again: what it recorded
+        submitted(queue, &[compute]);
+        // recording on: what came since (no ExecuteIndirect)
+        note(compute, rec(9, What::Groups([1, 1, 1])));
+        submitted(queue, &[compute]);
+        // reset: nothing of what it recorded before
+        list_reset(compute);
+        submitted(queue, &[compute]);
+        let g = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let q = &g.as_ref().unwrap()[&(queue as usize)];
+        let n = q.len();
+        assert_eq!(q[n - 4].indirect, [[1, 0, 2, 0], [0, 0, 1, 0]], "compute's and the draw's");
+        assert!(describe(&q[n - 4], &|_| 0).contains(", 1 draw ExecuteIndirect (1 with arguments outside unified memory); "), "{}", describe(&q[n - 4], &|_| 0));
+        assert_eq!(q[n - 3].indirect, [[1, 0, 2, 0], [0; 4]], "a closed list run again");
+        assert!(!describe(&q[n - 3], &|_| 0).contains("draw ExecuteIndirect"), "no draws, no clause");
+        assert_eq!(q[n - 2].indirect, [[0; 4]; 2], "recording on with no new ExecuteIndirect");
+        assert_eq!(q[n - 1].indirect, [[0; 4]; 2], "a reset list");
+        drop(g);
+        let s = indirect_counts().unwrap();
+        let own = Args::Own.index();
+        assert!(s[0][own] >= s0[0][own] + 4, "compute outside unified memory: {} → {}", s0[0][own], s[0][own]);
+        assert!(s[0][0] >= s0[0][0] + 2, "compute in a window: {} → {}", s0[0][0], s[0][0]);
+        assert!(s[1][own] >= s0[1][own] + 1, "draws outside unified memory: {} → {}", s0[1][own], s[1][own]);
+        for l in [compute, draws, never] {
+            list_reset(l);
+        }
     }
 
     #[test]

@@ -2781,9 +2781,10 @@ pub(super) unsafe extern "system" fn set_depth_bounds_x(this: *mut c_void, min: 
     pc::<unsafe extern "system" fn(*mut c_void, f32, f32)>(this, PC_OM_SET_DEPTH_BOUNDS)(this, min, max);
 }
 
-/// command list #78 DispatchX(x, y, z, flags)
-pub(super) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, _flags: u32) {
-    super::bind::dispatch(this, x, y, z);
+/// command list #78 DispatchX(x, y, z, flags): a Dispatch – its flags are named, not applied
+/// (`bind::dispatch_x`)
+pub(super) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
+    super::bind::dispatch_x(this, x, y, z, flags);
 }
 
 /// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
@@ -3284,6 +3285,14 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_b
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// (tests) Called with the depth-bias variant between `prepare_draw`'s two looks at it –
+    /// after `resolve_for_bind` gave its stand-in, before `standin_state` – where a worker's build
+    /// of it can complete.
+    static TEST_BETWEEN_LOOKS: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Apply a pending fallback `RSSetDepthBiasX` override before a draw call on `list`.
 pub(super) unsafe fn prepare_draw(list: *mut c_void) {
     if !DEPTH_BIAS_USED.load(Ordering::Acquire) {
@@ -3306,6 +3315,16 @@ pub(super) unsafe fn prepare_draw(list: *mut c_void) {
     let (target, is_fallback) = match bias {
         Some(b) => {
             static MISS: AtomicU64 = AtomicU64::new(0);
+            // (run 64 did not tell whether GTA VI calls RSSetDepthBiasX: the fallback logged only failures)
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                crate::xlog_info!(
+                    "D3D12.X: RSSetDepthBiasX – the title draws with a depth bias ({}, clamp {}, slope {} on pipeline {bound_pso:#x}): drawn with pipelines derived for each bias (the patched-PSO fallback, no native dynamic depth bias)",
+                    b.depth_bias(),
+                    b.depth_bias_clamp(),
+                    b.slope_scaled_depth_bias()
+                )
+            });
             let Some(dev) = device_of(list) else { return };
             match device_x::depth_bias_pso(dev.as_raw(), bound_pso, b) {
                 Some(derived) => (derived, true),
@@ -3319,7 +3338,42 @@ pub(super) unsafe fn prepare_draw(list: *mut c_void) {
         }
         None => (bound_pso, false),
     };
-    let resolved = super::pso_async::resolve_for_bind(target);
+    let mut resolved = super::pso_async::resolve_for_bind(target);
+    // A variant made of a translated pipeline is a stand-in until a worker builds it (`resolve` sent
+    // it): the PC list keeps the base pipeline `bind` set with XCL's root signature – a valid pair,
+    // only the bias missing –, never the stand-in, whose shaders are XCL's on the title's root
+    // signature (the pair `bind`'s gate keeps off the PC). The next draw looks again; a variant
+    // whose build is over without a pipeline (failed, refused) is not looked for again.
+    if is_fallback && resolved == target {
+        #[cfg(test)]
+        TEST_BETWEEN_LOOKS.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(target)
+            }
+        });
+        match super::pso_async::standin_state(target) {
+            Some(st) if !st.built => {
+                if !st.done {
+                    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+                        s.pso_dirty = true;
+                    }
+                }
+                static UNBUILT: AtomicU64 = AtomicU64::new(0);
+                let n = UNBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    crate::xlog_info!(
+                        "D3D12.X: RSSetDepthBiasX – a draw with the depth-bias variant {target:#x} of pipeline {bound_pso:#x} {}: drawn with the base pipeline, without the bias ({n} such draws so far)",
+                        if st.done { "whose build failed or was refused" } else { "not built yet" }
+                    );
+                }
+                return;
+            }
+            // built since `resolve_for_bind` looked (a worker's `complete` came in between): the
+            // built variant `resolve` gives now is set, not the stand-in that look gave
+            Some(_) => resolved = super::pso_async::resolve(target),
+            None => {}
+        }
+    }
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
     if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
         s.using_fallback_pso = is_fallback;
@@ -3719,6 +3773,17 @@ pub(super) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, vi
         s.index_buffer = Some(v);
     }
     set_index_buffer(this, Some(&v));
+}
+
+/// The index buffer view bound on `list` for the PC (`ia_set_index_buffer_x`: its address made the
+/// PC's), if any: the indices an indexed ExecuteIndirect may read (`indirect::draw_check`).
+pub(super) fn bound_index_buffer(list: *mut c_void) -> Option<D3D12_INDEX_BUFFER_VIEW> {
+    LISTS.lock().unwrap().as_ref()?.get(&(list as usize))?.index_buffer
+}
+
+#[cfg(test)]
+pub(super) fn bound_pso_for_test(list: *mut c_void) -> usize {
+    LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).map_or(0, |s| s.bound_pso)
 }
 
 /// command list #81 DrawIndexedX(index address, index format, index count, flags): one
@@ -4755,6 +4820,206 @@ mod tests {
         device_x::forget_base(pso_dyn_zero);
         device_x::forget_base(pso_dyn_static);
         device_x::forget_base(pso_static_only);
+    }
+
+    /// A draw with a depth bias on the patched-PSO fallback whose variant of a translated pipeline is
+    /// a stand-in still being built keeps the pipeline `bind` set on the PC – the base, its pair
+    /// with XCL's root signature valid, only the bias missing – never the stand-in, and the next draw
+    /// looks again; once the variant is built, it is set (PB-3). A variant whose build is over
+    /// without a pipeline (refused) keeps the base too, and is not looked for again. A list, device
+    /// and pipelines of the test's own: 0x7A0C_40xx.
+    #[test]
+    fn a_depth_bias_variant_not_built_yet_never_reaches_the_pc() {
+        #[repr(C)]
+        struct FakeCom {
+            vt: *const usize,
+        }
+        static DEVICE: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            /// the pipelines the PC's SetPipelineState got on this thread
+            static SET: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn query_interface(this: *mut c_void, _riid: *const windows::core::GUID, ppv: *mut *mut c_void) -> windows::core::HRESULT {
+            *ppv = this;
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
+            2
+        }
+        unsafe extern "system" fn release(_this: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "system" fn get_device(_this: *mut c_void, _riid: *const windows::core::GUID, ppv: *mut *mut c_void) -> windows::core::HRESULT {
+            *ppv = DEVICE.load(Ordering::Acquire) as *mut c_void;
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn set_pipeline_state(_this: *mut c_void, pso: usize) {
+            SET.with(|s| s.borrow_mut().push(pso));
+        }
+        let device_vt = [query_interface as usize, add_ref as usize, release as usize];
+        let mut device = FakeCom { vt: device_vt.as_ptr() };
+        DEVICE.store(&mut device as *mut FakeCom as usize, Ordering::Release);
+        let mut orig = Box::new([0usize; 96]);
+        orig[0] = query_interface as usize;
+        orig[1] = add_ref as usize;
+        orig[2] = release as usize;
+        orig[7] = get_device as usize;
+        orig[PC_SET_PIPELINE_STATE] = set_pipeline_state as usize;
+        let (_ext, vt) = real::test_ext_table(&orig[..]);
+        let mut object = FakeCom { vt };
+        let list = &mut object as *mut FakeCom as *mut c_void;
+        let key = list as usize;
+        let (base, variant, built) = (0x7A0C_4001usize, 0x7A0C_4002usize, 0x7A0C_40F1usize);
+        let bias = DepthBias::new(-100.0, 0.0, 1.5);
+        // the variant: a stand-in a worker builds once its first bind sends it, held at a gate
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        super::super::pso_async::submit_lazy(
+            variant,
+            false,
+            Box::new(move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                built
+            }),
+            0,
+        );
+        device_x::set_depth_bias_pso_for_test(base, bias, Some(variant));
+        unsafe { on_create(list, 0x7A0C_4100, base, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        let arm = |bias: DepthBias| {
+            let mut g = LISTS.lock().unwrap();
+            let s = g.as_mut().unwrap().get_mut(&key).unwrap();
+            s.depth_bias = Some(bias);
+            s.pso_dirty = true;
+            DEPTH_BIAS_USED.store(true, Ordering::Release);
+        };
+        let dirty = || LISTS.lock().unwrap().as_ref().unwrap().get(&key).unwrap().pso_dirty;
+        arm(bias);
+        unsafe { prepare_draw(list) };
+        let not_built = SET.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let retry = dirty();
+        // built (by a worker, or here if none took it yet): the next draw sets it
+        drop(open);
+        let resolved = super::super::pso_async::resolve_wait(variant);
+        arm(bias);
+        unsafe { prepare_draw(list) };
+        let once_built = SET.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let fallback = LISTS.lock().unwrap().as_ref().unwrap().get(&key).unwrap().using_fallback_pso;
+        // a variant of another bias refused when made: its build is over, with no pipeline
+        let (refused, other) = (0x7A0C_4003usize, DepthBias::new(-200.0, 0.0, 1.5));
+        let prog = super::super::pso_async::Program { hash: 0x7A0C_40A3, kind: b'G', dxil: 16 << 10, ..Default::default() };
+        super::super::pso_async::submit_refused(refused, false, 0, prog);
+        device_x::set_depth_bias_pso_for_test(base, other, Some(refused));
+        arm(other);
+        unsafe { prepare_draw(list) };
+        let over = SET.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let again = dirty();
+        device_x::set_depth_bias_pso_for_test(base, other, None);
+        let _ = super::super::pso_async::released(refused);
+        device_x::set_depth_bias_pso_for_test(base, bias, None);
+        on_release(key);
+        // (built: no release of the test's fake pipeline)
+        let _ = super::super::pso_async::released(variant);
+        assert_eq!(not_built, Vec::<usize>::new(), "an unbuilt variant's stand-in must not reach the PC");
+        assert!(retry, "the next draw looks for the variant again");
+        assert_eq!(resolved, built);
+        assert_eq!(once_built, vec![built], "a built variant is set");
+        assert!(fallback);
+        assert_eq!(over, Vec::<usize>::new(), "a refused variant's stand-in must not reach the PC");
+        assert!(!again, "a variant whose build is over is not looked for again");
+    }
+
+    /// A depth-bias variant whose build completes between `prepare_draw`'s two looks at it – after
+    /// `resolve_for_bind` gave its stand-in, before `standin_state` says it is built – is set built
+    /// on the PC, never as the stand-in that first look gave (GR-1: the draw went on with the
+    /// stand-in). A list, device and pipelines of the test's own: 0x7A0D_40xx.
+    #[test]
+    fn a_depth_bias_variant_built_between_the_two_looks_is_set_built() {
+        #[repr(C)]
+        struct FakeCom {
+            vt: *const usize,
+        }
+        static DEVICE: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            /// the pipelines the PC's SetPipelineState got on this thread
+            static SET: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn query_interface(this: *mut c_void, _riid: *const windows::core::GUID, ppv: *mut *mut c_void) -> windows::core::HRESULT {
+            *ppv = this;
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
+            2
+        }
+        unsafe extern "system" fn release(_this: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "system" fn get_device(_this: *mut c_void, _riid: *const windows::core::GUID, ppv: *mut *mut c_void) -> windows::core::HRESULT {
+            *ppv = DEVICE.load(Ordering::Acquire) as *mut c_void;
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn set_pipeline_state(_this: *mut c_void, pso: usize) {
+            SET.with(|s| s.borrow_mut().push(pso));
+        }
+        let device_vt = [query_interface as usize, add_ref as usize, release as usize];
+        let mut device = FakeCom { vt: device_vt.as_ptr() };
+        DEVICE.store(&mut device as *mut FakeCom as usize, Ordering::Release);
+        let mut orig = Box::new([0usize; 96]);
+        orig[0] = query_interface as usize;
+        orig[1] = add_ref as usize;
+        orig[2] = release as usize;
+        orig[7] = get_device as usize;
+        orig[PC_SET_PIPELINE_STATE] = set_pipeline_state as usize;
+        let (_ext, vt) = real::test_ext_table(&orig[..]);
+        let mut object = FakeCom { vt };
+        let list = &mut object as *mut FakeCom as *mut c_void;
+        let key = list as usize;
+        let (base, variant, built) = (0x7A0D_4001usize, 0x7A0D_4002usize, 0x7A0D_40F1usize);
+        let bias = DepthBias::new(-300.0, 0.0, 2.5);
+        // the variant: a stand-in a worker builds once its first bind sends it, held at a gate
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        super::super::pso_async::submit_lazy(
+            variant,
+            false,
+            Box::new(move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                built
+            }),
+            0,
+        );
+        device_x::set_depth_bias_pso_for_test(base, bias, Some(variant));
+        unsafe { on_create(list, 0x7A0D_4100, base, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        {
+            let mut g = LISTS.lock().unwrap();
+            let s = g.as_mut().unwrap().get_mut(&key).unwrap();
+            s.depth_bias = Some(bias);
+            s.pso_dirty = true;
+            DEPTH_BIAS_USED.store(true, Ordering::Release);
+        }
+        // between the two looks the gate opens and the build is waited for (by a worker, or here if
+        // none took it yet): it completes after `resolve_for_bind` gave the stand-in and sent it
+        let between = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (seen, mut open) = (between.clone(), Some(open));
+        TEST_BETWEEN_LOOKS.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |pso| {
+                if pso == variant {
+                    drop(open.take());
+                    seen.set(Some(super::super::pso_async::resolve_wait(variant)));
+                }
+            }))
+        });
+        unsafe { prepare_draw(list) };
+        TEST_BETWEEN_LOOKS.with(|h| *h.borrow_mut() = None);
+        let set = SET.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let fallback = LISTS.lock().unwrap().as_ref().unwrap().get(&key).unwrap().using_fallback_pso;
+        device_x::set_depth_bias_pso_for_test(base, bias, None);
+        on_release(key);
+        // (built – waited for here too, should the hook not have run: dropping it opened the gate,
+        // and a stand-in released while its build still runs has the build's end release the
+        // test's fake pipeline, a page fault that ends the test process)
+        let _ = super::super::pso_async::resolve_wait(variant);
+        let _ = super::super::pso_async::released(variant);
+        assert_eq!(between.get(), Some(built), "the build completed between the two looks");
+        assert_eq!(set, vec![built], "a variant built between the two looks is set built, never as its stand-in");
+        assert!(fallback);
     }
 
     #[test]

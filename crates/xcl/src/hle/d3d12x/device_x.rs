@@ -440,6 +440,22 @@ pub(super) fn depth_bias_cache_len() -> usize {
     DEPTH_BIAS_PSOS.lock().unwrap().as_ref().map_or(0, HashMap::len)
 }
 
+/// (tests) `derived` as the cached depth-bias variant of (`base`, `bias`) – Some – or that entry
+/// taken out again without releasing it – None (a test's fake pipeline is never released).
+#[cfg(test)]
+pub(super) fn set_depth_bias_pso_for_test(base: usize, bias: DepthBias, derived: Option<usize>) {
+    let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    match derived {
+        Some(d) => {
+            m.insert((base, bias), d);
+        }
+        None => {
+            m.remove(&(base, bias));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn register_test_base(pso: usize, dynamic_depth_bias: bool, static_bias: DepthBias) {
     let base = Arc::new(Base {
@@ -1093,6 +1109,10 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     }
     if hr >= 0 && !(*ppv).is_null() {
         real::note_title_address(*ppv as usize, va as usize);
+        // (a buffer reaches this point only with a PC resource of its own: the census, `outside`)
+        if buffer {
+            super::outside::note_placed(*ppv as usize, va as usize, &d);
+        }
     }
     if hr < 0 || once(&N, 4) {
         let w = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
@@ -1280,6 +1300,24 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
             } else if matches!(list.as_slice(), [a] if a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32) {
                 // (its group counts are checked before the GPU runs them: `indirect::sanitize`)
                 super::indirect::note_plain_dispatch(sig, stride);
+                super::indirect::warm_up(this as usize);
+            } else if let [a] = list.as_slice() {
+                // (a translated draw's arguments outside unified memory are checked before the GPU
+                // runs them: `indirect::draw_check`)
+                let indexed = a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 as u32;
+                if indexed || a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32 {
+                    super::indirect::note_plain_draw(sig, stride, indexed);
+                    super::indirect::warm_up(this as usize);
+                }
+            } else if list.iter().any(|a| a[0] <= D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 as u32) {
+                // a draw with vertex or index buffer views among its arguments: not checked (the first 8 told)
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_info!(
+                        "D3D12.X: a draw command signature with other arguments (stride {stride}, argument types {:?}): its ExecuteIndirect are not checked",
+                        list.iter().map(|a| a[0]).collect::<Vec<_>>()
+                    );
+                }
             }
         } else if needs_root {
             super::bind::note_root_changing_signature(sig);
@@ -1451,5 +1489,61 @@ mod tests {
         assert!(is_shader_cache_session_guid(&IID_SHADER_CACHE_SESSION1));
         assert!(!is_shader_cache_session_guid(&IID_XBOX_DMA_COMMAND_LIST));
         assert!(!is_shader_cache_session_guid(&IID_GRAPHICS_COMMAND_LIST));
+    }
+
+    /// The title's plain draw signatures (one DRAW, or one DRAW_INDEXED) are noted when it makes
+    /// them – the draw check reads their commands – and forgotten with them (`gone`); a draw
+    /// signature with a vertex buffer view among its arguments is none.
+    #[test]
+    fn plain_draw_signatures_are_noted_when_made() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        if !crate::util::mac_host() {
+            return;
+        }
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let dev = dev.unwrap();
+            // (XCL's device: `real::dev_create_command_signature` calls the driver through its table)
+            real::adopt(dev.as_raw(), real::Kind::Device);
+            let iid = GUID::from_u128(ID3D12CommandSignature::IID.to_u128());
+            // a console desc (stride, count, the arguments, node mask); null: refused
+            let make = |stride: u32, args: &[[u32; 4]]| -> *mut c_void {
+                let mut desc = [0u8; 24];
+                desc[0..4].copy_from_slice(&stride.to_le_bytes());
+                desc[4..8].copy_from_slice(&(args.len() as u32).to_le_bytes());
+                desc[8..16].copy_from_slice(&(args.as_ptr() as u64).to_le_bytes());
+                let mut out: *mut c_void = std::ptr::null_mut();
+                if create_command_signature_x(dev.as_raw(), desc.as_ptr(), 0, &iid, &mut out) < 0 {
+                    return std::ptr::null_mut();
+                }
+                out
+            };
+            let (draw, indexed) = (D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 as u32);
+            let vertex_buffer = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW.0 as u32;
+            let sigs = [
+                (make(16, &[[draw, 0, 0, 0]]), Some((16, false))),
+                (make(20, &[[indexed, 0, 0, 0]]), Some((20, true))),
+                (make(32, &[[indexed, 0, 0, 0]]), Some((32, true))),
+                (make(32, &[[vertex_buffer, 0, 0, 0], [draw, 0, 0, 0]]), None),
+            ];
+            for (k, &(sig, want)) in sigs.iter().enumerate() {
+                if sig.is_null() {
+                    // (the driver may refuse the last one: its branch only logs)
+                    assert_eq!(k, 3, "signature {k} was not made");
+                    crate::gpu::recomp::runner::skip_config("its last case only: the driver refused a draw signature with a vertex buffer view");
+                    continue;
+                }
+                assert_eq!(super::super::indirect::plain_draw(sig as usize), want, "signature {k}");
+            }
+            for (sig, _) in sigs.into_iter().filter(|s| !s.0.is_null()) {
+                // (what `gone` calls when the title releases it)
+                super::super::bind::forget_mac_signatures(sig as usize);
+                assert_eq!(super::super::indirect::plain_draw(sig as usize), None, "forgotten with it");
+                drop(ID3D12CommandSignature::from_raw(sig));
+            }
+        }
     }
 }

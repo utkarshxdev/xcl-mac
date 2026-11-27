@@ -64,7 +64,7 @@ const KINDS: [&str; 15] = [
 static REAL: [AtomicUsize; KINDS.len()] = [const { AtomicUsize::new(0) }; KINDS.len()];
 
 /// XCL's own blocking points (kinds `KINDS.len()` + index): a title thread held inside XCL.
-const XCL_KINDS: [&str; 7] = [
+const XCL_KINDS: [&str; 8] = [
     "XCL: waiting for the GPU (fence)",
     "XCL: WaitFrameEventX",
     "XCL: waiting for a pipeline still being built",
@@ -72,6 +72,7 @@ const XCL_KINDS: [&str; 7] = [
     "XCL: building a pipeline (worker)",
     "XCL: waiting for a sparse window's queue",
     "XCL: waiting for the DXIL cache mutex",
+    "XCL: building a pipeline (big lane)",
 ];
 pub const X_GPU_FENCE: usize = 0;
 pub const X_FRAME_EVENT: usize = 1;
@@ -80,6 +81,7 @@ pub const X_BUILD_HERE: usize = 3;
 pub const X_BUILD_WORKER: usize = 4;
 pub const X_SPARSE: usize = 5;
 pub const X_DXC_MUTEX: usize = 6;
+pub const X_BUILD_BIG: usize = 7;
 
 fn kind_name(k: u32) -> &'static str {
     let i = k as usize - 1;
@@ -147,6 +149,97 @@ pub fn xcl(what: usize, arg: u64) -> Marker {
     Marker(unsafe { enter(KINDS.len() + what, arg, true) })
 }
 
+/// `xcl` for XCL's pipeline states (`X_PIPELINE_WAIT`, `X_BUILD_*`): `hash` the console program,
+/// `info` its stage and DXIL size (`program_info`) – named in the waits lines.
+#[inline(never)]
+pub fn xcl_program(what: usize, hash: u64, info: u64) -> Marker {
+    if !on() {
+        return Marker(None);
+    }
+    start_watcher();
+    Marker(unsafe { enter_with(KINDS.len() + what, hash, info, true) })
+}
+
+/// (pso_async) This thread's pipeline state now has `info` (its translation said its size).
+pub fn set_program_info(info: u64) {
+    if !on() {
+        return;
+    }
+    if let Some(s) = slot() {
+        if pipeline_kind(s.kind.load(Ordering::Relaxed)) && s.in_call.load(Ordering::Relaxed) != 0 {
+            s.arg2.store(info, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A program's stage letter (b'C', b'G', b'M'), KB of DXIL and whether estimated, for `xcl_program`.
+pub fn program_info(kind: u8, kb: u32, estimated: bool) -> u64 {
+    (1 << 63) | ((estimated as u64) << 40) | ((kind as u64) << 32) | kb as u64
+}
+
+fn xcl_index(kind: u32) -> Option<usize> {
+    (kind as usize).checked_sub(1 + KINDS.len()).filter(|&i| i < XCL_KINDS.len())
+}
+
+/// XCL's pipeline states – waits and builds – name a program (`describe_arg`).
+fn pipeline_kind(kind: u32) -> bool {
+    matches!(xcl_index(kind), Some(X_PIPELINE_WAIT | X_BUILD_HERE | X_BUILD_WORKER | X_BUILD_BIG))
+}
+
+fn build_kind(kind: u32) -> bool {
+    matches!(xcl_index(kind), Some(X_BUILD_HERE | X_BUILD_WORKER | X_BUILD_BIG))
+}
+
+/// What a state's argument says: a pipeline state's program "56c0cd3b82a00c6e, CS, 29059 KB DXIL",
+/// else the handle / address / value as before.
+fn describe_arg(kind: u32, arg: u64, arg2: u64) -> String {
+    if pipeline_kind(kind) && arg2 >> 63 == 1 {
+        let kb = arg2 as u32;
+        let what = match (arg2 >> 32) as u8 {
+            b'C' => "CS",
+            b'G' => "VS",
+            b'M' => "MS",
+            _ => "pipeline",
+        };
+        let size = match (kb, (arg2 >> 40) & 1) {
+            (0, _) => "DXIL size not known".to_string(),
+            (k, 1) => format!("~{k} KB DXIL"),
+            (k, _) => format!("{k} KB DXIL"),
+        };
+        return format!("{arg:016x}, {what}, {size}");
+    }
+    format!("{arg:#x}")
+}
+
+/// The threads held in XCL's own states now (alive): "thread 460: XCL: building a pipeline on
+/// this thread for 25.3 s (56c0cd3b82a00c6e, CS, 29059 KB DXIL)" (16 at most). Empty when off.
+pub fn in_xcl() -> Vec<String> {
+    if !on() {
+        return Vec::new();
+    }
+    let now = now_ms();
+    let used = USED.load(Ordering::Relaxed).min(SLOTS);
+    TABLE[..used]
+        .iter()
+        .filter_map(|s| {
+            let kind = s.kind.load(Ordering::Acquire);
+            xcl_index(kind)?;
+            if s.in_call.load(Ordering::Acquire) == 0 {
+                return None;
+            }
+            let tid = s.tid.load(Ordering::Relaxed);
+            unsafe { thread_cpu(tid) }.filter(|t| t.1)?;
+            Some(format!(
+                "thread {tid}: {} for {:.1} s ({})",
+                kind_name(kind),
+                now.saturating_sub(s.since.load(Ordering::Relaxed)) as f64 / 1000.0,
+                describe_arg(kind, s.arg.load(Ordering::Relaxed), s.arg2.load(Ordering::Relaxed))
+            ))
+        })
+        .take(16)
+        .collect()
+}
+
 /// Whether `XCL_WATCH_WAITS=1`.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -192,6 +285,8 @@ struct Slot {
     kind: AtomicU32,
     /// the handle / address / milliseconds waited on
     arg: AtomicU64,
+    /// a pipeline state's program: its stage and size (`program_info`; 0: none)
+    arg2: AtomicU64,
     /// when this state began (ms, `log::uptime`)
     since: AtomicU64,
     /// when the last call in it returned
@@ -218,6 +313,7 @@ impl Slot {
             tid: AtomicU32::new(0),
             kind: AtomicU32::new(0),
             arg: AtomicU64::new(0),
+            arg2: AtomicU64::new(0),
             since: AtomicU64::new(0),
             last_exit: AtomicU64::new(0),
             in_call: AtomicU32::new(0),
@@ -277,8 +373,15 @@ fn own_image() -> (usize, usize) {
 /// `keep_own`: XCL's own frames too (a wait inside XCL), else from the title's first frame.
 /// A wait inside a wait already noted (a title's WaitForSingleObject reaching kernelbase's
 /// NtWaitForSingleObject) only counts: the outer one stays what the thread is in.
-#[inline(never)]
+#[inline(always)]
 unsafe fn enter(kind: usize, arg: u64, keep_own: bool) -> Option<(&'static Slot, bool)> {
+    enter_with(kind, arg, 0, keep_own)
+}
+
+/// `enter` with `arg2` (a pipeline state's program: `program_info`). Its own frame is the one the
+/// stack is taken from, so the frames start where they did before 0023.
+#[inline(never)]
+unsafe fn enter_with(kind: usize, arg: u64, arg2: u64, keep_own: bool) -> Option<(&'static Slot, bool)> {
     let s = slot()?;
     if s.in_call.fetch_add(1, Ordering::AcqRel) > 0 {
         return Some((s, false));
@@ -289,14 +392,23 @@ unsafe fn enter(kind: usize, arg: u64, keep_own: bool) -> Option<(&'static Slot,
     let first = if keep_own { 1.min(n) } else { f[..n].iter().position(|&p| !(lo..hi).contains(&(p as usize))).unwrap_or(n) };
     let title = &f[first..n];
     let at = |i: usize| title.get(i).map_or(0, |&p| p as usize);
-    let now = now_ms();
-    let k = kind as u32 + 1;
-    // the same wait from the same place again soon after the last one returned: one state
-    let same = s.kind.load(Ordering::Relaxed) == k
-        && s.frames[0].load(Ordering::Relaxed) == at(0)
-        && s.frames[1].load(Ordering::Relaxed) == at(1)
-        && now.saturating_sub(s.last_exit.load(Ordering::Relaxed)) < 500;
-    if !same {
+    note_state(s, kind as u32 + 1, arg, arg2, at, now_ms());
+    Some((s, true))
+}
+
+/// The same wait from the same place again soon after the last one returned is one state – but a
+/// build of another program is a state of its own (a worker's builds one after another are not
+/// one long build); binds waiting for one pipeline after another stay one polling state.
+fn same_state(prev: (u32, [usize; 2], u64, u64), kind: u32, frames: [usize; 2], arg: u64, now: u64) -> bool {
+    let (k, f, parg, last_exit) = prev;
+    k == kind && f == frames && now.saturating_sub(last_exit) < 500 && !(build_kind(kind) && parg != arg)
+}
+
+/// A wait begins in `s` (`enter_with`'s state update): a new state unless `same_state`; its
+/// argument and the program info `arg2` are the latest call's.
+fn note_state(s: &Slot, k: u32, arg: u64, arg2: u64, at: impl Fn(usize) -> usize, now: u64) {
+    let prev = (s.kind.load(Ordering::Relaxed), [s.frames[0].load(Ordering::Relaxed), s.frames[1].load(Ordering::Relaxed)], s.arg.load(Ordering::Relaxed), s.last_exit.load(Ordering::Relaxed));
+    if !same_state(prev, k, [at(0), at(1)], arg, now) {
         s.since.store(now, Ordering::Relaxed);
         s.calls.store(0, Ordering::Relaxed);
         for (i, fr) in s.frames.iter().enumerate() {
@@ -305,8 +417,8 @@ unsafe fn enter(kind: usize, arg: u64, keep_own: bool) -> Option<(&'static Slot,
         s.kind.store(k, Ordering::Release);
     }
     s.arg.store(arg, Ordering::Relaxed);
+    s.arg2.store(arg2, Ordering::Relaxed);
     s.calls.fetch_add(1, Ordering::Relaxed);
-    Some((s, true))
 }
 
 fn leave(s: Option<(&Slot, bool)>) {
@@ -628,11 +740,11 @@ unsafe fn scan() {
         s.reported_at.store(now, Ordering::Relaxed);
         let frames: Vec<String> = s.frames.iter().map(|f| f.load(Ordering::Relaxed)).take_while(|&f| f != 0).map(crate::modules::describe_address).collect();
         crate::xlog_info!(
-            "[waits] thread {} {} {}({:#x}) for {:.0} s{}; from {}",
+            "[waits] thread {} {} {}({}) for {:.0} s{}; from {}",
             s.tid.load(Ordering::Relaxed),
             if in_call { "blocked in" } else { "polling" },
             kind_name(kind),
-            s.arg.load(Ordering::Relaxed),
+            describe_arg(kind, s.arg.load(Ordering::Relaxed), s.arg2.load(Ordering::Relaxed)),
             d as f64 / 1000.0,
             if polling { format!(" ({} calls)", s.calls.load(Ordering::Relaxed)) } else { String::new() },
             frames.join(" < ")
@@ -715,7 +827,7 @@ unsafe fn snapshot() {
         if !in_call && now.saturating_sub(last_exit) >= 1500 {
             running.push(tid);
         }
-        crate::xlog_info!("[waits]   thread {tid}: {state} ({:#x}){}; at {}", s.arg.load(Ordering::Relaxed), api_of(s, now), frames.join(" < "));
+        crate::xlog_info!("[waits]   thread {tid}: {state} ({}){}; at {}", describe_arg(kind, s.arg.load(Ordering::Relaxed), s.arg2.load(Ordering::Relaxed)), api_of(s, now), frames.join(" < "));
         let _ = (cpu, grew);
     }
     if running.is_empty() {
@@ -1453,5 +1565,61 @@ fn dump_exception_ring() {
         let (t, tc, a, f, rsp, bytes) = (e[0].load(Ordering::Relaxed), e[1].load(Ordering::Relaxed), e[2].load(Ordering::Relaxed) as usize, e[3].load(Ordering::Relaxed), e[4].load(Ordering::Relaxed), e[5].load(Ordering::Relaxed));
         let place = if crate::modules::image_base_for_addr(a).is_some() { crate::modules::describe_address(a) } else { format!("{a:#x}") };
         crate::xlog_warn!("[waits]   {:.3} s: thread {}, exception {:#010x} at {place} (fault address {f:#x}, rsp {rsp:#x}, code there {:02x?})", t as f64 / 1000.0, tc >> 32, tc as u32, bytes.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the state number of XCL's own `x` (`X_*`)
+    fn kind(x: usize) -> u32 {
+        (KINDS.len() + x + 1) as u32
+    }
+
+    /// A pipeline state names its program by hash, stage and DXIL size; any other state, and a
+    /// pipeline state without a program (a stand-in's pointer), prints its argument as before.
+    #[test]
+    fn a_pipeline_state_names_its_program() {
+        let build = kind(X_BUILD_HERE);
+        assert_eq!(describe_arg(build, 0x56c0cd3b82a00c6e, program_info(b'C', 29059, false)), "56c0cd3b82a00c6e, CS, 29059 KB DXIL");
+        assert_eq!(describe_arg(kind(X_PIPELINE_WAIT), 0x56c0cd3b82a00c6e, program_info(b'C', 272, true)), "56c0cd3b82a00c6e, CS, ~272 KB DXIL");
+        assert_eq!(describe_arg(kind(X_BUILD_BIG), 0x1a2b, program_info(b'G', 0, false)), "0000000000001a2b, VS, DXIL size not known");
+        assert_eq!(describe_arg(kind(X_GPU_FENCE), 0x1234, 0), "0x1234");
+        assert_eq!(describe_arg(kind(X_GPU_FENCE), 0x1234, program_info(b'C', 7, false)), "0x1234", "not a pipeline state");
+        assert_eq!(describe_arg(build, 0x7fa7_17d4_b010, 0), "0x7fa717d4b010", "a stand-in without a program");
+        assert_eq!(kind_name(kind(X_BUILD_BIG)), "XCL: building a pipeline (big lane)");
+        assert_eq!(kind_name(kind(X_DXC_MUTEX)), "XCL: waiting for the DXIL cache mutex");
+    }
+
+    /// A build of another program from the same place is a new state; binds waiting for one
+    /// pipeline after another stay one state, as other waits do within 500 ms.
+    #[test]
+    fn a_build_of_another_program_is_a_new_state_and_waits_stay_one() {
+        let s = Slot::new();
+        let at = |i: usize| [0x10usize, 0x20].get(i).copied().unwrap_or(0);
+        let since = |s: &Slot| s.since.load(Ordering::Relaxed);
+        let (build, wait, fence) = (kind(X_BUILD_WORKER), kind(X_PIPELINE_WAIT), kind(X_GPU_FENCE));
+        note_state(&s, build, 0xA, 0, at, 1000);
+        s.last_exit.store(1100, Ordering::Relaxed);
+        note_state(&s, build, 0xB, 0, at, 1200);
+        assert_eq!((since(&s), s.arg.load(Ordering::Relaxed)), (1200, 0xB), "another program's build: a state of its own");
+        s.last_exit.store(1300, Ordering::Relaxed);
+        note_state(&s, wait, 0xC, program_info(b'C', 1, false), at, 1400);
+        assert_eq!(since(&s), 1400);
+        s.last_exit.store(1500, Ordering::Relaxed);
+        let d = program_info(b'C', 2, true);
+        note_state(&s, wait, 0xD, d, at, 1600);
+        assert_eq!(since(&s), 1400, "binds waiting for one pipeline after another: one state");
+        assert_eq!((s.calls.load(Ordering::Relaxed), s.arg.load(Ordering::Relaxed), s.arg2.load(Ordering::Relaxed)), (2, 0xD, d), "the latest call's program");
+        s.last_exit.store(1700, Ordering::Relaxed);
+        note_state(&s, fence, 0x1, 0, at, 1800);
+        assert_eq!(since(&s), 1800, "another kind");
+        s.last_exit.store(1900, Ordering::Relaxed);
+        note_state(&s, fence, 0x2, 0, at, 2000);
+        assert_eq!(since(&s), 1800, "the same wait 100 ms after: one state");
+        s.last_exit.store(2100, Ordering::Relaxed);
+        note_state(&s, fence, 0x3, 0, at, 2700);
+        assert_eq!(since(&s), 2700, "600 ms after: a new state");
     }
 }

@@ -106,6 +106,36 @@ pub fn console_to_dxil_for(blob: &[u8], stage: Stage, sampler_base: u32, split_w
     console_to_dxil_in(blob, stage, sampler_base, split_wave64, mem_windows())
 }
 
+/// The bytes of DXIL the translation cache holds for `blob` – the file `console_to_dxil_for`
+/// loads with these parameters and the title's memory windows – from its header (the DXIL is not
+/// read). None when there is none: not translated yet, the cache off or bypassed by a debug
+/// switch. A size found is kept for the run (a program's clones).
+pub fn translated_dxil_len(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool) -> Option<usize> {
+    if !cache_allowed(stage, |name| std::env::var_os(name).is_some()) {
+        return None;
+    }
+    static SIZES: OnceLock<Mutex<HashMap<(u64, usize, Stage, u32, u32, bool), u32>>> = OnceLock::new();
+    let sizes = SIZES.get_or_init(Default::default);
+    let windows = mem_windows();
+    let k = (crate::gpu::shader::fnv64(blob), blob.len(), stage, sampler_base, windows, split_wave64);
+    if let Some(&n) = sizes.lock().unwrap().get(&k) {
+        return Some(n as usize);
+    }
+    let n = translated::dxil_len(&dxc::cache_dir(), translated::identity(), blob, stage, sampler_base, windows, split_wave64)?;
+    sizes.lock().unwrap().insert(k, n.min(u32::MAX as usize) as u32);
+    Some(n)
+}
+
+/// This build's translator identity – the translation cache's folder (`XCL_TRANSLATED_IDENT`'s
+/// when set), also with the cache off (this binary's own then): what every translation's DXIL
+/// depends on (the built-pipelines ledger's name).
+pub fn translator_identity() -> u64 {
+    match translated::identity() {
+        0 => translated::identity_for(env!("XCL_TRANSLATOR_SOURCE_ID"), dxc::toolchain_identity()),
+        n => n,
+    }
+}
+
 /// `console_to_dxil_for` with the title's memory windows given (`xcl shaders --precompile`
 /// fills the caches without a title: the same keys as at its run).
 pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32) -> Result<Compiled, String> {
@@ -166,7 +196,7 @@ mod translated {
 
     /// Translation semantics and the DXC DLLs, independent of link metadata and build profile.
     /// Zero means the disk cache is disabled.
-    fn identity() -> u64 {
+    pub(super) fn identity() -> u64 {
         static I: OnceLock<u64> = OnceLock::new();
         *I.get_or_init(|| {
             if std::env::var("XCL_TRANSLATED_CACHE").is_ok_and(|v| v == "0") {
@@ -201,6 +231,29 @@ mod translated {
             h.extend_from_slice(&v.to_le_bytes());
         }
         h
+    }
+
+    /// The DXIL length of the translation `file` names, from its header – what `load_in` would
+    /// give, without reading the DXIL: None when the file is missing, cut, or not `blob`'s
+    /// translation for `ident` (magic, identity, length and second hash of the bytes).
+    pub(super) fn dxil_len(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool) -> Option<usize> {
+        use std::io::{Read, Seek, SeekFrom};
+        if ident == 0 {
+            return None;
+        }
+        let mut f = std::fs::File::open(file(dir, ident, blob, stage, sampler_base, windows, split)).ok()?;
+        let mut head = [0u8; 36];
+        f.read_exact(&mut head).ok()?;
+        if head[..32] != header(ident, blob)[..] {
+            return None;
+        }
+        // then 4 words and a byte a static sampler, the DXIL's length and the DXIL
+        let at = 36 + 17 * u32::from_le_bytes(head[32..36].try_into().unwrap()) as u64;
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut l = [0u8; 4];
+        f.read_exact(&mut l).ok()?;
+        let len = u32::from_le_bytes(l) as u64;
+        (len > 0 && f.metadata().ok()?.len() == at + 4 + len).then_some(len as usize)
     }
 
     pub(super) fn load_in(path: &Path, ident: u64, blob: &[u8]) -> Option<Compiled> {
@@ -832,6 +885,46 @@ mod shader_cache_tests {
         std::fs::write(&path, &full[..full.len() - 1]).unwrap();
         assert!(translated::load_in(&path, 42, b"console").is_none(), "a cut file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The DXIL's length comes from a translation's header – what `load_in` would give – for the
+    /// same bytes and identity and a whole file only.
+    #[test]
+    fn the_dxil_size_comes_from_a_translations_header() {
+        let dir = std::env::temp_dir().join(format!("xcl-dxil-len-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Compiled { dxil: vec![1, 2, 3, 4, 5], samplers: vec![([7, 8, 9, 10], true), ([1, 2, 3, 4], false)] };
+        let back = translated::cached_in(&dir, 42, b"console", Stage::Compute, 0, 4, true, || Ok(c.clone())).unwrap();
+        assert_eq!(back.dxil, c.dxil);
+        let len = |ident: u64| translated::dxil_len(&dir, ident, b"console", Stage::Compute, 0, 4, true);
+        assert_eq!(len(42), Some(5));
+        let path = translated::file(&dir, 42, b"console", Stage::Compute, 0, 4, true);
+        let good = std::fs::read(&path).unwrap();
+        translated::store_in(&path, 43, b"console", &c);
+        assert_eq!(len(42), None, "another identity in the header");
+        translated::store_in(&path, 42, b"consolf", &c);
+        assert_eq!(len(42), None, "other bytes of the same length");
+        std::fs::write(&path, &good[..good.len() - 1]).unwrap();
+        assert_eq!(len(42), None, "a cut file");
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(len(42), Some(5), "the whole file again");
+        assert_eq!(len(44), None, "no file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The ledger's identity is the translation cache's folder – also a developer's
+    /// `XCL_TRANSLATED_IDENT` one (run it with that set: an identity that recomputes the binary's
+    /// passes only without it) – and the folder's formula is today's (a change of it would
+    /// translate every program again: an hour of a retail game's start).
+    #[test]
+    fn the_translator_identity_is_the_translation_caches_folder() {
+        if std::env::var_os("XCL_TRANSLATED_CACHE").is_some() {
+            return crate::gpu::recomp::runner::skip_config("XCL_TRANSLATED_CACHE is set");
+        }
+        if std::env::var_os("XCL_TRANSLATED_IDENT").is_none() {
+            assert_eq!(translated::identity(), translated::identity_for(env!("XCL_TRANSLATOR_SOURCE_ID"), dxc::toolchain_identity()));
+        }
+        assert_eq!(translator_identity(), translated::identity());
     }
 
     #[test]

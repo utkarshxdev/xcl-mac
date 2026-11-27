@@ -352,6 +352,15 @@ pub fn counts() -> (usize, u64) {
     (MAPPED.load(Ordering::Relaxed), CALLS.load(Ordering::Relaxed))
 }
 
+/// (diagnostic) Whether the queue's mappings show each of `pages` in a GPU view now.
+pub fn pages_in_views(pages: &[usize]) -> Vec<bool> {
+    if !any() {
+        return vec![false; pages.len()];
+    }
+    let g = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    pages.iter().map(|p| g.as_ref().is_some_and(|v| v.of.contains_key(p))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +432,7 @@ mod tests {
             let ranges = [[1u32, 2, 1]];
             let batch: [usize; 3] = [gpu + 5 * PAGE, 1, ranges.as_ptr() as usize];
             update(1, batch.as_ptr() as *const u8, pool, 4);
+            assert_eq!(pages_in_views(&[pages[2], pages[1]]), [true, false], "the page shown in the view, not its neighbour");
             // (a texture over virtual pages 4..7 of the GPU's range, as the content comparison sees it)
             let hash = || crate::hle::d3d12x::title_textures::memory_hash_for_tests(gpu + 4 * PAGE + 0x30, 3 * PAGE - 0x50);
             let before = hash();
@@ -441,6 +451,7 @@ mod tests {
             update(1, batch.as_ptr() as *const u8, pool, 4);
             assert_eq!(memory_at(gpu + 5 * PAGE + 0x40), None);
             assert!(views_of(cpu + 5 * PAGE, PAGE).is_empty());
+            assert_eq!(pages_in_views(&[pages[2], pages[1]]), [false, false]);
             assert_ne!(written, hash(), "a page unmapped from the view shows too");
             assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 4, pages.as_mut_ptr()), 1);
             for r in [pool, cpu, gpu] {
