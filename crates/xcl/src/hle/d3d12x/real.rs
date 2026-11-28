@@ -4850,6 +4850,8 @@ unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: *const c_vo
     if super::pso_async::lazy() && crate::gpu::recomp::dxc::defer() {
         return None;
     }
+    // (the build's times, `note_pipeline_build`)
+    let started = std::time::Instant::now();
     // a GPU that can run 32-lane waves may run a wave64 VS / PS in waves of 32 (the driver
     // picks; RDNA2 does for pixel shaders): the lanes 32..63 it reads come from `upper_lanes`
     // (split_wave64)
@@ -4877,6 +4879,7 @@ unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: *const c_vo
         Some(p) => Some(p.to_vec()),
         None => None,
     };
+    let translating = started.elapsed();
     super::pso_async::note_dxil(vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len));
     // a program the driver does not get through is never handed to it (`refusal`)
     let ps_console = shader_bytes(&d.PS).filter(|p| is_console(p));
@@ -4911,7 +4914,9 @@ unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: *const c_vo
         copy.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     }
     let clock = super::pso_async::driver_clock();
+    let driving = std::time::Instant::now();
     let hr = retry_without_rect_gs(&mut copy, rect_gs.is_some(), |c| finish_pso(this, f, c as *const _ as *const c_void, riid, ppv));
+    let driver = driving.elapsed();
     super::pso_async::note_driver_time(&clock);
     drop(clock);
     if hr < 0 {
@@ -4985,7 +4990,87 @@ unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: *const c_vo
     if n < 5 || n % 1000 == 0 {
         crate::xlog_info!("D3D12.X: graphics PSO from translated console shaders (#{})", n + 1);
     }
+    let dxil = vs_dxil.len() + ps_dxil.as_ref().map_or(0, Vec::len);
+    // (where its times are taken here is checked only by compiling: no suite test builds a
+    // translated graphics pipeline)
+    note_pipeline_build("graphics", [("vs", crate::gpu::shader::fnv64(vs)), ("ps", ps_hash)], dxil, started, translating, driver);
     Some(hr)
+}
+
+/// "D3D12.X: graphics pipeline vs 0e2ef8da75753f92 ps c1cffdc3f13a4f2f built in 14612 ms on
+/// xcl-pso-2: 5523 ms translating its shaders, 9078 ms in the driver (634136 B DXIL, #577)" – a
+/// shader of hash 0 (none) left out.
+#[allow(clippy::too_many_arguments)]
+fn pipeline_build_line(kind: &str, shaders: [(&str, u64); 2], dxil: usize, took: std::time::Duration, translating: std::time::Duration, driver: std::time::Duration, on: &str, n: u64) -> String {
+    let named: String = shaders.iter().filter(|s| s.1 != 0).map(|(what, hash)| format!(" {what} {hash:016x}")).collect();
+    format!(
+        "D3D12.X: {kind} pipeline{named} built in {} ms on {on}: {} ms translating its shaders, {} ms in the driver ({dxil} B DXIL, #{n})",
+        took.as_millis(),
+        translating.as_millis(),
+        driver.as_millis()
+    )
+}
+
+/// The build of a `kind` pipeline of `shaders` (`dxil` bytes of DXIL) begun at `started` ended:
+/// `translating` went to its shaders' translation (the translation cache, DXC, a compile of the
+/// same shader another worker runs waited for), `driver` to the driver's compile. Every graphics,
+/// VS+GS and mesh build is named with its times, as every compute one is (run 65 made ~135 of
+/// them, ~30 KB of log: its first world frame had three graphics builds of 11 – 15 s sharing a new
+/// 608 KB pixel shader – translating it took ~5.5 s, the driver ~9.1 s – that no line named, and
+/// the build chains of a frame are read from these lines). (Its three callers – the success paths
+/// of `translated_graphics_pso`, `translated_gs_pso` and `translated_mesh_stream` – are checked
+/// only by compiling: no test of the suite builds a translated graphics pipeline.)
+fn note_pipeline_build(kind: &str, shaders: [(&str, u64); 2], dxil: usize, started: std::time::Instant, translating: std::time::Duration, driver: std::time::Duration) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    let took = started.elapsed();
+    let on = std::thread::current().name().map_or_else(|| format!("thread {}", unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }), str::to_string);
+    crate::xlog_info!("{}", pipeline_build_line(kind, shaders, dxil, took, translating, driver, &on, n));
+}
+
+#[cfg(test)]
+mod pipeline_build_tests {
+    use std::time::Duration;
+
+    /// A graphics or mesh build's line: its shaders (one of hash 0 left out), the thread, the
+    /// times – whatever its number and however short it was (every build has one: past the first 16
+    /// builds a build of 0 ms still writes its line – with the log file held, its note waits for it).
+    #[test]
+    fn graphics_and_mesh_builds_are_named_with_their_times() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            super::pipeline_build_line("VS+GS", [("vs", 0xab), ("gs", 0xcd)], 1_000, ms(0), ms(0), ms(0), "thread 9", 5000),
+            "D3D12.X: VS+GS pipeline vs 00000000000000ab gs 00000000000000cd built in 0 ms on thread 9: 0 ms translating its shaders, 0 ms in the driver (1000 B DXIL, #5000)"
+        );
+        assert_eq!(
+            super::pipeline_build_line("graphics", [("vs", 0x0e2e_f8da_7575_3f92), ("ps", 0xc1cf_fdc3_f13a_4f2f)], 634_136, ms(14_612), ms(5_523), ms(9_078), "xcl-pso-2", 577),
+            "D3D12.X: graphics pipeline vs 0e2ef8da75753f92 ps c1cffdc3f13a4f2f built in 14612 ms on xcl-pso-2: 5523 ms translating its shaders, 9078 ms in the driver (634136 B DXIL, #577)"
+        );
+        assert_eq!(
+            super::pipeline_build_line("mesh", [("ms", 0x1234), ("ps", 0)], 70_000, ms(612), ms(12), ms(600), "thread 472", 3),
+            "D3D12.X: mesh pipeline ms 0000000000001234 built in 612 ms on thread 472: 12 ms translating its shaders, 600 ms in the driver (70000 B DXIL, #3)"
+        );
+        // every build's note writes its line: 16 builds first (no other test notes one), then a 17th
+        // of 0 ms with the log file held by this thread – its note waits for the file until it is let
+        // go (~10 ms), where one that wrote nothing would be back at once
+        let note = move |kind: &'static str| super::note_pipeline_build(kind, [("vs", 0x7A1E_0E01), ("ps", 0)], 0, std::time::Instant::now(), ms(0), ms(0));
+        for _ in 0..16 {
+            note("graphics");
+        }
+        let (go, went) = std::sync::mpsc::channel::<()>();
+        let (back, came) = std::sync::mpsc::channel::<()>();
+        let noter = std::thread::spawn(move || {
+            went.recv().unwrap();
+            note("VS+GS");
+            back.send(()).unwrap();
+        });
+        let file = crate::log::soon_test::hold_file();
+        go.send(()).unwrap();
+        let waited = came.recv_timeout(ms(10)).is_err();
+        drop(file);
+        noter.join().unwrap();
+        assert!(waited, "a 17th build of 0 ms writes its line: its note waited for the log file");
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -5537,6 +5622,8 @@ unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *
         return Some(E_INVALIDARG);
     }
     let ps = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS.0 as u32).and_then(|s| payload_shader(s.1));
+    // (the build's times, `note_pipeline_build`)
+    let (started, ps_hash) = (std::time::Instant::now(), ps.map_or(0, crate::gpu::shader::fnv64));
     let (tp, (ps, ps_samplers)) = match (console_mesh(ms, ps, wave32_only(this)), two_pass_ps(ps, graphics_wave32(this))) {
         (Ok(tp), Ok(ps)) => (tp, ps),
         (Err(e), _) => {
@@ -5548,6 +5635,7 @@ unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *
             return Some(E_INVALIDARG);
         }
     };
+    let translating = started.elapsed();
     if refusal("MS", crate::gpu::shader::fnv64(ms), Some(tp.cs.len().max(tp.ms.len()))).is_some() {
         let _ = crate::gpu::recomp::dxc::defer();
         return Some(E_REFUSED);
@@ -5577,12 +5665,21 @@ unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *
             out.raw(*ty, payload, palign == 8);
         }
     }
-    Some(finish_two_pass(this, &out, tp, rs, "MS", riid, ppv))
+    let dxil = tp.cs.len() + tp.ms.len() + ps.as_ref().map_or(0, Vec::len);
+    let driving = std::time::Instant::now();
+    let hr = finish_two_pass(this, &out, tp, rs, "MS", riid, ppv);
+    if hr >= 0 {
+        // (checked only by compiling, as the graphics build's: no suite test builds one)
+        note_pipeline_build("mesh", [("ms", crate::gpu::shader::fnv64(ms)), ("ps", ps_hash)], dxil, started, translating, driving.elapsed());
+    }
+    Some(hr)
 }
 
 /// A graphics PSO with a console VS + GS: the GS pipeline in two passes, as a mesh pipeline
 /// with the description's state.
 unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, vs: &[u8], gs: &[u8], riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    // (the build's times, `note_pipeline_build`)
+    let started = std::time::Instant::now();
     let (tp, (ps, ps_samplers)) = match (
         crate::gpu::recomp::pso::console_geometry(vs, gs, shader_bytes(&d.PS), wave32_only(this)),
         two_pass_ps(shader_bytes(&d.PS), graphics_wave32(this)),
@@ -5628,6 +5725,7 @@ unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIPELINE_STATE
             return E_INVALIDARG;
         }
     };
+    let translating = started.elapsed();
     if refusal("GS", crate::gpu::shader::fnv64(gs), Some(tp.cs.len().max(tp.ms.len()))).is_some() {
         let _ = crate::gpu::recomp::dxc::defer();
         return E_REFUSED;
@@ -5652,7 +5750,14 @@ unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIPELINE_STATE
     if d.Flags.0 != 0 {
         out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, &d.Flags);
     }
-    finish_two_pass(this, &out, tp, rs, "GS", riid, ppv)
+    let dxil = tp.cs.len() + tp.ms.len() + ps.as_ref().map_or(0, Vec::len);
+    let driving = std::time::Instant::now();
+    let hr = finish_two_pass(this, &out, tp, rs, "GS", riid, ppv);
+    if hr >= 0 {
+        // (checked only by compiling, as the graphics build's: no suite test builds one)
+        note_pipeline_build("VS+GS", [("vs", crate::gpu::shader::fnv64(vs)), ("gs", crate::gpu::shader::fnv64(gs))], dxil, started, translating, driving.elapsed());
+    }
+    hr
 }
 
 /// Rewrite a pipeline state stream with stand-in shaders. None if not possible.

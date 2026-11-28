@@ -238,6 +238,13 @@ pub fn counters() -> (u64, u64) {
     (PRESENTS.load(Ordering::Relaxed), BOUNDARIES.load(Ordering::Relaxed))
 }
 
+/// (tests) A frame boundary as the title's PresentX makes one (`present_x_frame`'s first step):
+/// nothing presented.
+#[cfg(test)]
+pub(crate) fn boundary_for_test() {
+    BOUNDARIES.fetch_add(1, Ordering::Relaxed);
+}
+
 fn enabled() -> bool {
     !crate::state::config().present.eq_ignore_ascii_case("off")
 }

@@ -219,25 +219,53 @@ pub fn in_xcl() -> Vec<String> {
     }
     let now = now_ms();
     let used = USED.load(Ordering::Relaxed).min(SLOTS);
-    TABLE[..used]
-        .iter()
-        .filter_map(|s| {
-            let kind = s.kind.load(Ordering::Acquire);
-            xcl_index(kind)?;
-            if s.in_call.load(Ordering::Acquire) == 0 {
-                return None;
-            }
-            let tid = s.tid.load(Ordering::Relaxed);
-            unsafe { thread_cpu(tid) }.filter(|t| t.1)?;
-            Some(format!(
-                "thread {tid}: {} for {:.1} s ({})",
-                kind_name(kind),
-                now.saturating_sub(s.since.load(Ordering::Relaxed)) as f64 / 1000.0,
-                describe_arg(kind, s.arg.load(Ordering::Relaxed), s.arg2.load(Ordering::Relaxed))
-            ))
-        })
-        .take(16)
-        .collect()
+    TABLE[..used].iter().filter_map(|s| in_xcl_entry(s, now)).take(16).collect()
+}
+
+/// One thread of `in_xcl`: "thread 460: XCL: building …" (`held_text`) – None unless the slot's
+/// thread is in one of XCL's own states now, in a call, and alive.
+fn in_xcl_entry(s: &Slot, now: u64) -> Option<String> {
+    let kind = s.kind.load(Ordering::Acquire);
+    xcl_index(kind)?;
+    if s.in_call.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let tid = s.tid.load(Ordering::Relaxed);
+    unsafe { thread_cpu(tid) }.filter(|t| t.1)?;
+    Some(format!("thread {tid}: {}", held_text(s, kind, now)))
+}
+
+/// A thread held in XCL's own state `kind`, as `in_xcl` says it: "XCL: waiting for a pipeline
+/// still being built for 19.3 s (3b9aa67a004b9371, CS, 222 KB DXIL) (14 calls, this one 1.2 s)"
+/// – the calls at its end when the state merged several (`calls_tail`).
+fn held_text(s: &Slot, kind: u32, now: u64) -> String {
+    format!(
+        "{} for {:.1} s ({}){}",
+        kind_name(kind),
+        now.saturating_sub(s.since.load(Ordering::Relaxed)) as f64 / 1000.0,
+        describe_arg(kind, s.arg.load(Ordering::Relaxed), s.arg2.load(Ordering::Relaxed)),
+        calls_tail(s, now)
+    )
+}
+
+/// What an in-call state's text ends with when the state merged several calls (`same_state`: the
+/// same wait from the same place again within 500 ms, binds waiting for one pipeline after another):
+/// how many, and how long the one it is in now has gone on – a merged "19.3 s" of pipeline waits
+/// may be many waits of 1.5 s at most (run 65's thread 472). Nothing for a state of one call: its
+/// length is its call's.
+fn calls_tail(s: &Slot, now: u64) -> String {
+    let calls = s.calls.load(Ordering::Relaxed);
+    if calls < 2 {
+        return String::new();
+    }
+    format!(" ({calls} calls, this one {:.1} s)", now.saturating_sub(s.call_since.load(Ordering::Relaxed)) as f64 / 1000.0)
+}
+
+/// A thread in a call, as the snapshot says it: "in SleepConditionVariableSRW for 12.0 s" (`owner`:
+/// ", held by thread 8" for a critical section) – the calls at its end when the state merged
+/// several (`calls_tail`).
+fn in_text(s: &Slot, kind: u32, now: u64, owner: &str) -> String {
+    format!("in {} for {:.1} s{owner}{}", kind_name(kind), now.saturating_sub(s.since.load(Ordering::Relaxed)) as f64 / 1000.0, calls_tail(s, now))
 }
 
 /// Whether `XCL_WATCH_WAITS=1`.
@@ -292,7 +320,9 @@ struct Slot {
     /// when the last call in it returned
     last_exit: AtomicU64,
     in_call: AtomicU32,
+    /// the calls in this state (more than one: `same_state` merged them), and when the latest began
     calls: AtomicU64,
+    call_since: AtomicU64,
     /// the title's call stack at the wait (the first frame outside XCL first)
     frames: [AtomicUsize; FRAMES],
     /// (watcher) CPU time (ms) at the last snapshot
@@ -318,6 +348,7 @@ impl Slot {
             last_exit: AtomicU64::new(0),
             in_call: AtomicU32::new(0),
             calls: AtomicU64::new(0),
+            call_since: AtomicU64::new(0),
             frames: [const { AtomicUsize::new(0) }; FRAMES],
             cpu_seen: AtomicU64::new(0),
             api_ptr: AtomicUsize::new(0),
@@ -398,7 +429,8 @@ unsafe fn enter_with(kind: usize, arg: u64, arg2: u64, keep_own: bool) -> Option
 
 /// The same wait from the same place again soon after the last one returned is one state – but a
 /// build of another program is a state of its own (a worker's builds one after another are not
-/// one long build); binds waiting for one pipeline after another stay one polling state.
+/// one long build); binds waiting for one pipeline after another stay one polling state. A state
+/// in a call says how many calls it merged and how long the current one has gone on (`calls_tail`).
 fn same_state(prev: (u32, [usize; 2], u64, u64), kind: u32, frames: [usize; 2], arg: u64, now: u64) -> bool {
     let (k, f, parg, last_exit) = prev;
     k == kind && f == frames && now.saturating_sub(last_exit) < 500 && !(build_kind(kind) && parg != arg)
@@ -418,6 +450,7 @@ fn note_state(s: &Slot, k: u32, arg: u64, arg2: u64, at: impl Fn(usize) -> usize
     }
     s.arg.store(arg, Ordering::Relaxed);
     s.arg2.store(arg2, Ordering::Relaxed);
+    s.call_since.store(now, Ordering::Relaxed);
     s.calls.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -746,7 +779,7 @@ unsafe fn scan() {
             kind_name(kind),
             describe_arg(kind, s.arg.load(Ordering::Relaxed), s.arg2.load(Ordering::Relaxed)),
             d as f64 / 1000.0,
-            if polling { format!(" ({} calls)", s.calls.load(Ordering::Relaxed)) } else { String::new() },
+            scan_tail(s, polling, now),
             frames.join(" < ")
         );
         lines += 1;
@@ -766,6 +799,39 @@ unsafe fn scan() {
             let value = (addr != 0 && crate::gpu::shader::readable(addr as usize, 8)).then(|| (addr as *const u64).read_volatile());
             crate::xlog_info!("[waits] MWAITX at {}: {d} in the last 5 s, watching {addr:#x} (now {value:x?})", crate::modules::describe_address(rip));
         }
+    }
+}
+
+/// A thread's state as the snapshot says it (`in_call`, `last_exit`: as the snapshot read them): in
+/// a call (`in_text`, after a critical section's owner), polling one, or running since its last
+/// wait returned.
+unsafe fn snapshot_state(s: &Slot, kind: u32, in_call: bool, last_exit: u64, now: u64) -> String {
+    let since = s.since.load(Ordering::Relaxed);
+    if in_call {
+        let owner = {
+            let k = kind as usize - 1;
+            if k >= ANY_BASE && matches!(ANY.get(k - ANY_BASE).map(|a| a.1), Some(Wait::Cs)) {
+                format!(", held by thread {}", cs_owner(s.arg.load(Ordering::Relaxed) as usize))
+            } else {
+                String::new()
+            }
+        };
+        in_text(s, kind, now, &owner)
+    } else if now.saturating_sub(last_exit) < 1500 {
+        format!("polling {} for {:.1} s ({} calls)", kind_name(kind), now.saturating_sub(since) as f64 / 1000.0, s.calls.load(Ordering::Relaxed))
+    } else {
+        let running = now.saturating_sub(last_exit);
+        format!("RUNNING for {:.1} s since its last wait, {} returned", running as f64 / 1000.0, kind_name(kind))
+    }
+}
+
+/// What the 10-s line's state ends with: a polling state's calls, or – a state in a call that
+/// merged several – `calls_tail`.
+fn scan_tail(s: &Slot, polling: bool, now: u64) -> String {
+    if polling {
+        format!(" ({} calls)", s.calls.load(Ordering::Relaxed))
+    } else {
+        calls_tail(s, now)
     }
 }
 
@@ -806,23 +872,7 @@ unsafe fn snapshot() {
         let grew = cpu.saturating_sub(s.cpu_seen.swap(cpu, Ordering::Relaxed));
         let in_call = s.in_call.load(Ordering::Acquire) != 0;
         let last_exit = s.last_exit.load(Ordering::Relaxed);
-        let since = s.since.load(Ordering::Relaxed);
-        let state = if in_call {
-            let owner = {
-                let k = kind as usize - 1;
-                if k >= ANY_BASE && matches!(ANY.get(k - ANY_BASE).map(|a| a.1), Some(Wait::Cs)) {
-                    format!(", held by thread {}", cs_owner(s.arg.load(Ordering::Relaxed) as usize))
-                } else {
-                    String::new()
-                }
-            };
-            format!("in {} for {:.1} s{owner}", kind_name(kind), now.saturating_sub(since) as f64 / 1000.0)
-        } else if now.saturating_sub(last_exit) < 1500 {
-            format!("polling {} for {:.1} s ({} calls)", kind_name(kind), now.saturating_sub(since) as f64 / 1000.0, s.calls.load(Ordering::Relaxed))
-        } else {
-            let running = now.saturating_sub(last_exit);
-            format!("RUNNING for {:.1} s since its last wait, {} returned", running as f64 / 1000.0, kind_name(kind))
-        };
+        let state = snapshot_state(s, kind, in_call, last_exit, now);
         let frames: Vec<String> = s.frames.iter().map(|f| f.load(Ordering::Relaxed)).take_while(|&f| f != 0).map(crate::modules::describe_address).collect();
         if !in_call && now.saturating_sub(last_exit) >= 1500 {
             running.push(tid);
@@ -1621,5 +1671,58 @@ mod tests {
         s.last_exit.store(2100, Ordering::Relaxed);
         note_state(&s, fence, 0x3, 0, at, 2700);
         assert_eq!(since(&s), 2700, "600 ms after: a new state");
+    }
+
+    /// A state in a call that merged several calls – binds waiting for one pipeline after another
+    /// – ends its text with how many and how long the current one has gone on (in the "no Present"
+    /// line's threads in XCL, the snapshot and the 10-s lines, each through the function that makes
+    /// its text: `in_xcl_entry`, `snapshot_state`, `scan_tail` – their one-line uses in in_xcl,
+    /// snapshot and scan are checked by reading, as the watcher runs only with XCL_WATCH_WAITS=1):
+    /// a merged 19.4 s of waits of at most 1.3 s no longer reads as one; a state of one call reads
+    /// as before.
+    #[test]
+    fn a_merged_waits_state_says_its_calls_and_how_long_the_current_one_is() {
+        let s = Slot::new();
+        let at = |i: usize| [0x10usize, 0x20].get(i).copied().unwrap_or(0);
+        let wait = kind(X_PIPELINE_WAIT);
+        let info = program_info(b'C', 222, false);
+        note_state(&s, wait, 0x3b9a_a67a_004b_9371, info, at, 1_000);
+        assert_eq!(calls_tail(&s, 2_500), "", "one call: nothing more");
+        assert_eq!(held_text(&s, wait, 2_500), "XCL: waiting for a pipeline still being built for 1.5 s (3b9aa67a004b9371, CS, 222 KB DXIL)");
+        assert_eq!(in_text(&s, wait, 2_500, ""), "in XCL: waiting for a pipeline still being built for 1.5 s");
+        // thirteen more waits, each begun 100 ms after the one before returned: one state
+        for k in 1..14u64 {
+            s.last_exit.store(900 + 1_400 * k, Ordering::Relaxed);
+            note_state(&s, wait, 0x3b9a_a67a_004b_9371, info, at, 1_000 + 1_400 * k);
+        }
+        assert_eq!((s.since.load(Ordering::Relaxed), s.calls.load(Ordering::Relaxed)), (1_000, 14), "merged");
+        // 1.2 s into the latest (begun at 19.2 s)
+        let now = 20_400;
+        assert_eq!(calls_tail(&s, now), " (14 calls, this one 1.2 s)");
+        assert_eq!(held_text(&s, wait, now), "XCL: waiting for a pipeline still being built for 19.4 s (3b9aa67a004b9371, CS, 222 KB DXIL) (14 calls, this one 1.2 s)");
+        assert_eq!(in_text(&s, wait, now, ", held by thread 8"), "in XCL: waiting for a pipeline still being built for 19.4 s, held by thread 8 (14 calls, this one 1.2 s)");
+        // … as each line says it, in a call on this (alive) thread: the "no Present" line's threads
+        // in XCL, the snapshot, the 10-s line (its polling state says its calls as before)
+        let tid = unsafe { GetCurrentThreadId() };
+        s.tid.store(tid, Ordering::Relaxed);
+        s.in_call.store(1, Ordering::Relaxed);
+        assert_eq!(in_xcl_entry(&s, now), Some(format!("thread {tid}: XCL: waiting for a pipeline still being built for 19.4 s (3b9aa67a004b9371, CS, 222 KB DXIL) (14 calls, this one 1.2 s)")));
+        assert_eq!(unsafe { snapshot_state(&s, wait, true, now - 1_300, now) }, "in XCL: waiting for a pipeline still being built for 19.4 s (14 calls, this one 1.2 s)");
+        assert_eq!(scan_tail(&s, false, now), " (14 calls, this one 1.2 s)");
+        assert_eq!(scan_tail(&s, true, now), " (14 calls)");
+        assert_eq!(unsafe { snapshot_state(&s, wait, false, now - 100, now) }, "polling XCL: waiting for a pipeline still being built for 19.4 s (14 calls)");
+        assert_eq!(unsafe { snapshot_state(&s, wait, false, now - 2_000, now) }, "RUNNING for 2.0 s since its last wait, XCL: waiting for a pipeline still being built returned");
+        // (in_xcl: only a thread in a call, in one of XCL's own states)
+        s.in_call.store(0, Ordering::Relaxed);
+        assert_eq!(in_xcl_entry(&s, now), None, "not in a call");
+        s.in_call.store(1, Ordering::Relaxed);
+        s.kind.store(1, Ordering::Relaxed);
+        assert_eq!(in_xcl_entry(&s, now), None, "in a title's wait (WaitForSingleObject)");
+        s.kind.store(wait, Ordering::Relaxed);
+        s.in_call.store(0, Ordering::Relaxed);
+        // a new state: one call again
+        s.last_exit.store(now, Ordering::Relaxed);
+        note_state(&s, kind(X_GPU_FENCE), 0x1, 0, at, now + 100);
+        assert_eq!(calls_tail(&s, now + 600), "", "a new state: one call");
     }
 }

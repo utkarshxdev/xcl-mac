@@ -73,12 +73,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 let ms = (crate::log::uptime() * 1000.0) as u64;
                 if let Some((secs, since, frozen)) = quiet.look(ms, now[0], crate::hle::d3d12x::pso_async::frozen_ms()) {
                     let held = if crate::waitwatch::on() { crate::waitwatch::in_xcl() } else { crate::hle::d3d12x::pso_async::building() };
-                    crate::xlog_warn!(
-                        "activity: no Present for {secs} s (the last by {since:.1} s, {} so far; the process stood still {frozen} s of it); threads in XCL: {}; most skipped: {}",
-                        now[0],
-                        if held.is_empty() { "none".to_string() } else { held.join("; ") },
-                        crate::hle::d3d12x::pso_async::most_skipped(4)
+                    let line = no_present_line(
+                        (secs, since, now[0], frozen),
+                        &held,
+                        &crate::hle::d3d12x::pso_async::most_skipped(4),
+                        &crate::hle::d3d12x::pso_async::waits_since_present(),
                     );
+                    crate::xlog_warn!("{line}");
                 }
                 // where the memory is: the process's commit (under Wine: none), video memory,
                 // XCL's parts of it, what the host says
@@ -199,6 +200,18 @@ pub fn host_main(boot_path: &Path) -> i32 {
 
 /// A stretch without a Present is said once, after `NO_PRESENT_MS` (`look`).
 const NO_PRESENT_MS: u64 = 30_000;
+
+/// The "no Present" line: (its length in s, when it began in s, presents so far, s the process
+/// stood still in it), the threads in XCL (`held`), the programs skipped most, and – last, so that
+/// what parses the fields before it still finds them – the threads whose binds waited for
+/// pipelines since the last Present (`pso_async::waits_since_present`: run 65's thread 472 waited
+/// 27.5 s for ~45 in a row, which the merged waits watch showed as one wait of 19.3 s).
+fn no_present_line((secs, since, presents, frozen): (u64, f64, u64, u64), held: &[String], most_skipped: &str, waits: &str) -> String {
+    format!(
+        "activity: no Present for {secs} s (the last by {since:.1} s, {presents} so far; the process stood still {frozen} s of it); threads in XCL: {}; most skipped: {most_skipped}; pipeline waits since the last Present: {waits}",
+        if held.is_empty() { "none".to_string() } else { held.join("; ") },
+    )
+}
 
 #[derive(Default)]
 struct NoPresent {
@@ -398,6 +411,20 @@ mod no_present_tests {
             }
         }
         assert_eq!(said, vec![(232_000, (30, 202.0, 0))], "once more for the next stretch");
+    }
+
+    /// The "no Present" line keeps its text up to "most skipped: …" as before 0023.1 (the run
+    /// scripts' events find it by "activity: no Present for") and names the pipeline waits since
+    /// the last Present after it.
+    #[test]
+    fn the_no_present_line_names_the_pipeline_waits_last() {
+        let held = ["thread 472 in XCL: waiting for a pipeline still being built for 9.4 s".to_string()];
+        let waits = "thread 472 waited 27.5 s for 45 pipelines";
+        assert_eq!(
+            no_present_line((30, 160.8, 2430, 0), &held, "56c0cd3b82a00c6e ×2", waits),
+            "activity: no Present for 30 s (the last by 160.8 s, 2430 so far; the process stood still 0 s of it); threads in XCL: thread 472 in XCL: waiting for a pipeline still being built for 9.4 s; most skipped: 56c0cd3b82a00c6e ×2; pipeline waits since the last Present: thread 472 waited 27.5 s for 45 pipelines"
+        );
+        assert!(no_present_line((31, 1.0, 5, 2), &[], "none", "none").ends_with("threads in XCL: none; most skipped: none; pipeline waits since the last Present: none"));
     }
 }
 

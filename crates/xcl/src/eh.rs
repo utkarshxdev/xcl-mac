@@ -332,9 +332,16 @@ pub fn install_crash_handler() {
             }
         }
         // local diagnostic `XCL_WATCHDOG_PROBE=<file>` (GTA VI 1.0.2.1 only): every 2 s, the
-        // state of the title's stall watchdog – its active-scope counter, flags, callback, the
-        // QPC scale it uses, and the age of every open scope in its 64-group table, measured
-        // with the same QueryPerformanceCounter – appended to <file> (not the log).
+        // state of the title's stall watchdog (`title_watchdog_resume`) – its active-scope
+        // counter (active: while it is not 0 the countdown starts again every second), flags (the
+        // pause, reset and stop flags), the age of the heartbeat it counts down on (last_age:
+        // with no scope open it fires 30 checks after the last write, about 30 s; a resume does
+        // not write the heartbeat, so the next fires come about 30 s apart, at ages of about 61,
+        // 91 s …), the report hook armed (cb: none, or the bare `ret` at title+0x4380 when
+        // func_81b200 armed it), the QPC scale it uses, and the age of every open scope in its
+        // 64-group table (in its first loop a scope of 300 s or more fires when the title's
+        // tunable 0x89aee1d6 is on), measured with the same QueryPerformanceCounter – appended
+        // to <file> (not the log).
         if let Ok(path) = std::env::var("XCL_WATCHDOG_PROBE") {
             let _ = std::thread::Builder::new().name("xcl-watchdog-probe".into()).spawn(move || {
                 use std::io::Write;
@@ -816,19 +823,41 @@ fn isa_memory_accessible(addr: usize, bytes: usize, write: bool) -> bool {
     true
 }
 
-/// A retail title's stall watchdog (GTA VI 1.0.2.1, exe+0x2215b91..): a thread walks 64
-/// heartbeat slots and, when one is older than its limit, calls a hook (which stores to
-/// address 0 and returns) and then stores to address 0 itself – a deliberate crash that sends
-/// a report. A host that is slow for a moment (shader compiles, other programs) trips it
-/// although nothing hangs. `XCL_WATCHDOG_BYPASS=1` on a Mac resumes the recognized
-/// stores. `XCL_TITLE_WATCHDOG=1` keeps the crash.
+/// A retail title's stall watchdog (GTA VI 1.0.2.1: its thread runs exe+0x2215a60) ends the title
+/// on purpose when its render thread has not gone through a frame for a while. What it measures
+/// is a heartbeat – a QueryPerformanceCounter stamp at exe+0x71b6338 that the render thread's
+/// per-frame function (func_120790) writes at its start and, through func_c9e330/func_c9e350, at
+/// its end, that func_1c82b20's loading loop writes, and that the watchdog itself writes after a
+/// Sleep measured over 2.0 s or when the title's pause or reset flag is set –, not any one wait.
+/// It picks one of its two loops once, at its start (the second when exe+0x71b62f0 was set then:
+/// no writer of it was found, so it likely never runs). Every second it sleeps 1000 ms; while no
+/// scope is open (exe+0x71b6334 = 0) it counts 30 checks in a row with the stamp unchanged – an
+/// open scope, the title's pause or reset flag (exe+0x71b6330, exe+0x71b6331) or a Sleep measured
+/// over 2.0 s (the process stopped from outside) starts the count again – and then, or in its
+/// first loop when one of its 64 groups has a scope open 300 s or more and the title's tunable
+/// 0x89aee1d6 is on, it calls the report hook the title armed (exe+0x71b6348: a hook `mov dword
+/// ptr [0], imm32`, the imm32 naming the report, then `ret` or `add rsp, imm8; ret`; or none, or
+/// the bare `ret` at exe+0x4380) and then stores to address 0 itself – a deliberate crash that
+/// sends a report. A frame the host holds that long trips it although nothing hangs (run 65: the
+/// first world frame's pipelines waited for at their binds, 27.5 s on one recording thread).
+/// `XCL_WATCHDOG_BYPASS=1` on a Mac resumes:
+/// - a hook's store, only when the hook's return address (above its frame) is right after the
+///   watchdog's `call rax` and on the watchdog's own store, in the hook's image: the hook's
+///   epilogue runs and returns there;
+/// - the watchdog's own store, in either of its two loops, at the loop's heartbeat check, which
+///   starts the count again without writing the heartbeat: while the frame is still held it
+///   fires again 30 checks (about 30 s) later, at a heartbeat about 61 s old, then about 91 s …
+/// Any other store to address 0 still crashes. `XCL_TITLE_WATCHDOG=1` keeps the crash. Each
+/// resume's line waits a few ms for a log file another thread is writing (`log::try_write_soon`):
+/// one fire's line may be its only record.
 unsafe fn title_watchdog_resume(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
     if !cfg!(test) && (!crate::util::mac_host() || !WATCHDOG.load(Ordering::Acquire)) {
         return false;
     }
     static SEEN: AtomicUsize = AtomicUsize::new(0);
+    static HOOKS: AtomicUsize = AtomicUsize::new(0);
     let rip = ctx.Rip as usize;
-    if rip < 0x1_0000 || !crate::gpu::shader::readable(rip, 12) {
+    if rip < 0x1_0000 || !crate::gpu::shader::readable(rip, 16) {
         return false;
     }
     let at = |a: usize, n: usize| std::slice::from_raw_parts(a as *const u8, n);
@@ -836,20 +865,31 @@ unsafe fn title_watchdog_resume(ctx: &mut windows_sys::Win32::System::Diagnostic
     if at(rip, 7) != [0xC7, 0x04, 0x25, 0, 0, 0, 0] {
         return false;
     }
-    // the hook: `mov dword ptr [0], 0x2ef1e94b; ret`
-    if at(rip + 7, 5) == [0x4B, 0xE9, 0xF1, 0x2E, 0xC3] {
-        ctx.Rip += 11;
-        return true;
-    }
-    // the fatal error / GPU hang watchdog (`mov dword ptr [0], 0x4d8bd421`): deliberate crash
-    // tripped when world-load decompression or background compute pipeline builds take >30s
-    if at(rip + 7, 5) == [0x21, 0xD4, 0x8B, 0x4D, 0xC3] {
-        let n = SEEN.fetch_add(1, Ordering::Relaxed);
-        if n < 4 || n.is_power_of_two() {
-            crate::log::try_write(crate::log::Level::Warn,
-                format_args!("the title's fatal error / GPU hang watchdog triggered (#{n}: 0x4d8bd421 at rip={rip:#x}); resuming at the existing RET"));
+    // a report hook (the five GTA VI arms: 0x4d8bd421 – render sync, the only one with a frame:
+    // `add rsp, 0x48; ret` –, 0x2ef1e94b, 0x4d795ee1, 0xb90ee778, 0x18283088): its epilogue next,
+    // and the return address above its frame the watchdog's call
+    if let Some(frame) = hook_frame(at(rip + 11, 5)) {
+        let image = modules::image_base_for_addr(rip);
+        let Some(slot) = (ctx.Rsp as usize).checked_add(frame) else { return false };
+        if image.is_none() || !crate::gpu::shader::readable(slot, 8) {
+            return false;
         }
-        // Let the existing RET execute with the title's stack and unwind state intact.
+        let ret = (slot as *const usize).read_unaligned();
+        if !watchdog_call(ret) || modules::image_base_for_addr(ret) != image {
+            return false;
+        }
+        let imm = (rip as *const u8).add(7).cast::<u32>().read_unaligned();
+        let n = HOOKS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        WATCHDOG_RESUMED.with(|r| r.set([r.get()[0] + 1, r.get()[1], r.get()[2]]));
+        if n < 4 || n.is_power_of_two() {
+            let said = crate::log::try_write_soon(crate::log::Level::Warn, format_args!(
+                "the title's stall watchdog called its report hook (#{n}): hook {imm:#010x} at {rip:#x} (image+{:#x}); resuming at the hook's epilogue, which returns into the watchdog's own store",
+                rip - image.unwrap_or(0)
+            ));
+            watchdog_said(0, said);
+        }
+        // the hook's epilogue runs with its stack as it is and returns to the watchdog's store
         ctx.Rip += 11;
         return true;
     }
@@ -862,15 +902,87 @@ unsafe fn title_watchdog_resume(ctx: &mut windows_sys::Win32::System::Diagnostic
         && at(rip - 0x3B, 8) == [0x49, 0x89, 0xF6, 0xBD, 0x1E, 0, 0, 0]
     {
         let n = SEEN.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        WATCHDOG_RESUMED.with(|r| r.set([r.get()[0], r.get()[1] + 1, r.get()[2]]));
         if n < 4 || n.is_power_of_two() {
-            crate::log::try_write(crate::log::Level::Warn,
+            let said = crate::log::try_write_soon(crate::log::Level::Warn,
                 format_args!("the title's stall watchdog fired (#{n}); resuming at the recognized heartbeat check"));
+            watchdog_said(1, said);
         }
         ctx.Rsi = ctx.R14;
         ctx.Rip -= 0x42;
         return true;
     }
+    // its second loop (picked once, at the thread's start, when exe+0x71b62f0 was set: likely never;
+    // its walk of the scopes never fires, so only its countdown does): `mov r15, [rip+..]; mov ebp,
+    // 0x1e; jmp` – the path to the loop's heartbeat check when no slot is stale – 0x49 bytes
+    // before, its `call rax` right before, `xor eax, eax; int3` after. The loop's rsi, rdi, rbx,
+    // r14 and xmm6 live through the clock's and the hook's calls: no register to fix.
+    if crate::gpu::shader::readable(rip.wrapping_sub(0x49), 0x49 + 14)
+        && at(rip + 7, 7) == [0, 0, 0, 0, 0x31, 0xC0, 0xCC]
+        && at(rip - 2, 2) == [0xFF, 0xD0]
+        && at(rip - 0x49, 3) == [0x4C, 0x8B, 0x3D]
+        && at(rip - 0x42, 5) == [0xBD, 0x1E, 0, 0, 0]
+        && at(rip - 0x3D, 1) == [0xE9]
+    {
+        let n = SEEN.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        WATCHDOG_RESUMED.with(|r| r.set([r.get()[0], r.get()[1], r.get()[2] + 1]));
+        if n < 4 || n.is_power_of_two() {
+            let said = crate::log::try_write_soon(crate::log::Level::Warn,
+                format_args!("the title's stall watchdog fired in its second loop (#{n}); resuming at the recognized heartbeat check"));
+            watchdog_said(2, said);
+        }
+        ctx.Rip -= 0x49;
+        return true;
+    }
     false
+}
+
+/// The bytes of a report hook's frame – between its stack pointer at the store and its return
+/// address, which lies above them –, from the epilogue after the hook's store: `ret` (0) or `add
+/// rsp, imm8; ret` (imm8, below 0x80) – None for any other.
+fn hook_frame(epilogue: &[u8]) -> Option<usize> {
+    match epilogue {
+        [0xC3, ..] => Some(0),
+        &[0x48, 0x83, 0xC4, ib, 0xC3, ..] if ib < 0x80 => Some(ib as usize),
+        _ => None,
+    }
+}
+
+/// `ret` is where the title's stall watchdog's `call rax` (`ff d0`) returns: on the watchdog's own
+/// `mov dword ptr [0], 0`.
+unsafe fn watchdog_call(ret: usize) -> bool {
+    let Some(call) = ret.checked_sub(2) else { return false };
+    crate::gpu::shader::readable(call, 13)
+        && std::slice::from_raw_parts(call as *const u8, 2) == [0xFF, 0xD0]
+        && std::slice::from_raw_parts(ret as *const u8, 11) == [0xC7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) this thread's `title_watchdog_resume`s: of a report hook, of the watchdog's store in
+    /// its first loop, in its second
+    static WATCHDOG_RESUMED: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    /// (tests) the same three kinds: this thread's resumes whose line was due (`#n` below 4 or a
+    /// power of two – of the counts all threads share), and of those the lines not given up for a
+    /// busy log file (`log::try_write_soon`)
+    static WATCHDOG_SAID: std::cell::Cell<[[usize; 2]; 3]> = const { std::cell::Cell::new([[0; 2]; 3]) };
+}
+
+/// A resume of kind `k` (`WATCHDOG_SAID`: a hook, the first loop, the second) had its line due;
+/// `said`: not given up for a busy log file. Counted for the tests only.
+#[cfg_attr(not(test), inline(always))]
+fn watchdog_said(k: usize, said: bool) {
+    #[cfg(test)]
+    WATCHDOG_SAID.with(|s| {
+        let mut v = s.get();
+        v[k][0] += 1;
+        v[k][1] += said as usize;
+        s.set(v);
+    });
+    #[cfg(not(test))]
+    let _ = (k, said);
 }
 
 /// A call or jump through a null (or near-null) pointer: logged with the return address and
@@ -2381,28 +2493,680 @@ mod tests {
         }
     }
 
-    /// The title's fatal error / GPU hang watchdog at world load (`mov dword ptr [0], 0x4d8bd421`)
-    /// is resumed by skipping the crash, allowing long shader compilation to complete.
+    /// The shapes of GTA VI 1.0.2.1's report hooks and stall watchdog where the resume rule looks
+    /// (a scan of the title's code finds seven `mov dword ptr [0], imm32`: these five hooks' and the
+    /// watchdog's two). Synthetic: each sequence holds, at its place, every byte
+    /// `title_watchdog_resume` reads and every instruction the real-fault test runs
+    /// (`title_watchdog_resumes_real_faults_through_the_exception_handler`) as the title has them,
+    /// and `int3` everywhere else. `n` bytes: `parts` at their offsets, `int3` elsewhere.
+    const fn shape<const N: usize>(parts: &[(usize, &[u8])]) -> [u8; N] {
+        let mut out = [0xCC; N];
+        let mut i = 0;
+        while i < parts.len() {
+            let (at, bytes) = parts[i];
+            let mut k = 0;
+            while k < bytes.len() {
+                out[at + k] = bytes[k];
+                k += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+    /// The report hook 0x4d8bd421 (render sync), the only one with a frame: `sub rsp, 0x48` … its
+    /// store at +0x63, `add rsp, 0x48; ret`.
+    const HOOK_4D8BD421: [u8; 0x74] = shape(&[
+        (0x00, &[0x48, 0x83, 0xEC, 0x48]),                                  // sub rsp, 0x48
+        (0x63, &[0xC7, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xD4, 0x8B, 0x4D]),     // mov dword ptr [0], 0x4d8bd421
+        (0x6E, &[0x48, 0x83, 0xC4, 0x48, 0xC3]),                            // add rsp, 0x48; ret
+    ]);
+    /// … the four leaf hooks: the store, `ret`, the padding after it
+    const LEAF_HOOKS: [[u8; 16]; 4] = [
+        [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x4B, 0xE9, 0xF1, 0x2E, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC],
+        [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xE1, 0x5E, 0x79, 0x4D, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC],
+        [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x78, 0xE7, 0x0E, 0xB9, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC],
+        [0xC7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x88, 0x30, 0x28, 0x18, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC],
+    ];
+    /// … the watchdog's first loop from its heartbeat check (`mov r15, [heartbeat]`) past its own
+    /// store (+0x42, right after the hook's `call rax`) and the `int3` after it
+    const WATCHDOG_1: [u8; 0x4E] = shape(&[
+        (0x00, &[0x4C, 0x8B, 0x3D, 0, 0, 0, 0]),                            // mov r15, [rip+disp32]: the heartbeat
+        (0x07, &[0x49, 0x89, 0xF6, 0xBD, 0x1E, 0, 0, 0]),                    // mov r14, rsi; mov ebp, 0x1e
+        (0x0F, &[0x48, 0x8D, 0x74, 0x24, 0x28]),                            // lea rsi, [rsp+0x28]
+        (0x14, &[0xE9, 0, 0, 0, 0]),                                        // jmp rel32: the loop's top
+        (0x19, &[0x49, 0x89, 0xF6, 0x89, 0xEB]),                            // mov r14, rsi; mov ebx, ebp
+        (0x40, &[0xFF, 0xD0]),                                              // call rax: the hook
+        (0x42, &[0xC7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0]),                // mov dword ptr [0], 0
+    ]);
+    /// … its second loop from its heartbeat check past its own store (+0x49, right after the
+    /// hook's `call rax`) and the `xor eax, eax; int3` after it
+    const WATCHDOG_2: [u8; 0x57] = shape(&[
+        (0x00, &[0x4C, 0x8B, 0x3D, 0, 0, 0, 0]),                            // mov r15, [rip+disp32]: the heartbeat
+        (0x07, &[0xBD, 0x1E, 0, 0, 0]),                                     // mov ebp, 0x1e
+        (0x0C, &[0xE9, 0, 0, 0, 0]),                                        // jmp rel32: the loop's top
+        (0x47, &[0xFF, 0xD0]),                                              // call rax: the hook
+        (0x49, &[0xC7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0]),                // mov dword ptr [0], 0
+        (0x54, &[0x31, 0xC0]),                                              // xor eax, eax
+    ]);
+
+    /// Two pages registered as an image (`modules`) while the value lives – what
+    /// `title_watchdog_resume` takes the title's image to be.
+    struct TestImage {
+        base: usize,
+    }
+
+    impl TestImage {
+        unsafe fn new(name: &str) -> TestImage {
+            use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE};
+            let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            modules::register_mapped(std::sync::Arc::new(modules::MappedModule {
+                name: name.into(), path: name.into(), base, size: 0x2000, entry_rva: 0, is_dll: false,
+                exports: Default::default(), tls_callbacks: Mutex::new(Vec::new()), no_thread_calls: Default::default(),
+                initialized: std::sync::atomic::AtomicBool::new(true), stack_reserve: 0,
+            }));
+            TestImage { base }
+        }
+
+        /// `bytes` at `offset` into the image: their address
+        unsafe fn put(&self, offset: usize, bytes: &[u8]) -> usize {
+            assert!(offset + bytes.len() <= 0x2000);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.base + offset) as *mut u8, bytes.len());
+            self.base + offset
+        }
+    }
+
+    impl Drop for TestImage {
+        fn drop(&mut self) {
+            modules::unregister_mapped(self.base);
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(self.base as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+    }
+
+    /// a context at `rip` with its stack at `rsp`, rsi and r14 told apart, rbx and rdi set – and
+    /// every other byte of it told apart too, so that a resume writing any field shows
+    /// (`ctx_differs`)
+    fn watchdog_ctx(rip: usize, rsp: usize) -> windows_sys::Win32::System::Diagnostics::Debug::CONTEXT {
+        let mut ctx: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT = unsafe { std::mem::zeroed() };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(&mut ctx as *mut _ as *mut u8, std::mem::size_of_val(&ctx)) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        (ctx.Rip, ctx.Rsp, ctx.Rsi, ctx.R14, ctx.Rbx, ctx.Rdi) = (rip as u64, rsp as u64, 0x5151, 0x1414, 0xB0B0, 0xD1D1);
+        ctx
+    }
+
+    /// Where `a` differs from `b`: the offsets in CONTEXT of the 8-byte words not the same (none:
+    /// every byte is) – Rip is at 0xf8, Rsi at 0xa8, Rsp at 0x98.
+    fn ctx_differs(a: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, b: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> Vec<usize> {
+        let bytes = |c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT| unsafe { std::slice::from_raw_parts(c as *const _ as *const u8, std::mem::size_of_val(c)).to_vec() };
+        let (a, b) = (bytes(a), bytes(b));
+        a.chunks(8).zip(b.chunks(8)).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| 8 * i).collect()
+    }
+
+    /// GTA VI's stall watchdog on the shapes its binary has: each of its five report hooks – four
+    /// ending `ret`, 0x4d8bd421 `add rsp, 0x48; ret`, its return address 0x48 bytes up – called by
+    /// either loop's `call rax` is resumed at its epilogue: of its whole context (every byte) only
+    /// Rip changes, to the store + 11, and the resume is counted on this thread
+    /// (`WATCHDOG_RESUMED`). The watchdog's own store that epilogue returns to is resumed at that
+    /// loop's heartbeat check: in the first loop only Rip and Rsi change (rsi = r14, its countdown's
+    /// QPC pointer), in the second only Rip; counted too. (The lines the resumes write:
+    /// `title_watchdog_lines_wait_a_few_ms_for_a_busy_log` – their numbers are shared with the
+    /// other tests' threads.)
     #[test]
-    fn title_watchdog_resumes_fatal_crash_at_world_load() {
-        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE};
+    fn title_watchdog_resumes_each_report_hook_and_then_the_watchdog_on_the_binarys_shapes() {
         unsafe {
-            let code = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
-            assert!(code != 0);
-            // mov dword ptr [0], 0x4d8bd421; ret
-            let insn = [0xC7u8, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xD4, 0x8B, 0x4D, 0xC3];
-            std::ptr::copy_nonoverlapping(insn.as_ptr(), code as *mut u8, insn.len());
-            let mut ctx: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT = std::mem::zeroed();
-            ctx.Rip = code as u64;
-            assert!(title_watchdog_resume(&mut ctx));
-            assert_eq!(ctx.Rip as usize, code + 11);
-            // A trap after the store is not a proven leaf return. In particular, this
-            // context has no valid stack address that could be read to synthesize a RET.
-            (code as *mut u8).add(11).write(0xCC);
-            ctx.Rip = code as u64;
-            assert!(!title_watchdog_resume(&mut ctx));
-            assert_eq!((ctx.Rip, ctx.Rsp), (code as u64, 0));
-            VirtualFree(code as *mut _, 0, MEM_RELEASE);
+            let image = TestImage::new("watchdog_hooks.exe");
+            // the shapes: the stores at their places
+            assert_eq!(HOOK_4D8BD421[0x63..0x74], [0xC7, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xD4, 0x8B, 0x4D, 0x48, 0x83, 0xC4, 0x48, 0xC3, 0xCC]);
+            assert_eq!(WATCHDOG_1[0x40..0x4E], [0xFF, 0xD0, 0xC7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0xCC]);
+            assert_eq!(WATCHDOG_2[0x47..0x57], [0xFF, 0xD0, 0xC7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0x31, 0xC0, 0xCC]);
+            // (the loop's heartbeat check, its store's offset from there, the first loop)
+            let loops = [(image.put(0x100, &WATCHDOG_1), 0x42usize, true), (image.put(0x200, &WATCHDOG_2), 0x49usize, false)];
+            // (the hook's store, its frame, its imm32)
+            let mut hooks = vec![(image.put(0x400, &HOOK_4D8BD421) + 0x63, 0x48usize, 0x4d8b_d421u32)];
+            for (k, bytes) in LEAF_HOOKS.iter().enumerate() {
+                hooks.push((image.put(0x500 + 0x20 * k, bytes), 0, u32::from_le_bytes(bytes[7..11].try_into().unwrap())));
+            }
+            assert_eq!(hooks.iter().map(|h| h.2).collect::<Vec<_>>(), [0x4d8b_d421, 0x2ef1_e94b, 0x4d79_5ee1, 0xb90e_e778, 0x1828_3088]);
+            for &(store, frame, imm) in &hooks {
+                for &(check, store_at, first) in &loops {
+                    let ret = check + store_at;
+                    // the return address above the hook's frame; below it, a pointer into the hook
+                    // (a resume that read it would not find the watchdog's call there)
+                    let mut stack = Box::new([store - 0x20; 32]);
+                    stack[frame / 8] = ret;
+                    let rsp = stack.as_ptr() as usize;
+                    let mut ctx = watchdog_ctx(store, rsp);
+                    let mut want = ctx;
+                    want.Rip = (store + 11) as u64;
+                    let before = WATCHDOG_RESUMED.with(|r| r.get());
+                    let loop_k = if first { 1 } else { 2 };
+                    assert!(title_watchdog_resume(&mut ctx), "hook {imm:#x} called from loop {loop_k}");
+                    assert_eq!(ctx_differs(&ctx, &want), Vec::<usize>::new(), "hook {imm:#x}: at its epilogue, nothing else changed");
+                    assert_eq!(WATCHDOG_RESUMED.with(|r| r.get())[0], before[0] + 1, "hook {imm:#x}: counted");
+                    // its epilogue (`add rsp, frame` and `ret`): into the watchdog's store
+                    (ctx.Rip, ctx.Rsp) = (ret as u64, (rsp + frame + 8) as u64);
+                    let mut want = ctx;
+                    want.Rip = check as u64;
+                    if first {
+                        want.Rsi = want.R14;
+                    }
+                    assert!(title_watchdog_resume(&mut ctx), "loop {loop_k}'s store after hook {imm:#x}");
+                    assert_eq!(ctx_differs(&ctx, &want), Vec::<usize>::new(), "loop {loop_k}: at its heartbeat check{}, nothing else changed", if first { " with rsi = r14" } else { "" });
+                    let after = WATCHDOG_RESUMED.with(|r| r.get());
+                    assert_eq!((after[0], after[loop_k]), (before[0] + 1, before[loop_k] + 1), "loop {loop_k}'s store counted");
+                }
+            }
+        }
+    }
+
+    /// A store to address 0 the watchdog bypass does not know stays fatal: not resumed, its whole
+    /// context (every byte) as it was, not counted – an epilogue neither `ret` nor `add rsp, imm8;
+    /// ret`; a hook whose return address is not right after a `call rax`, not on the watchdog's own
+    /// store, in another image or none, not readable or null; a hook in no image (its return
+    /// address in none either); a stack slot not readable or past the address space; either loop's
+    /// store with another byte at one of the places the rule looks at, before or after it (the
+    /// first loop's on a stack that holds no watchdog return, so that its store followed by `ret`
+    /// is no hook either). Each differs from a copy that is resumed in that one point.
+    #[test]
+    fn title_watchdog_keeps_stores_to_address_0_it_does_not_know_fatal() {
+        use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        unsafe {
+            let image = TestImage::new("watchdog_unknown.exe");
+            let other = TestImage::new("watchdog_other.exe");
+            // not resumed, and nothing changed
+            let refused = |ctx: &mut CONTEXT| {
+                let was = *ctx;
+                let before = WATCHDOG_RESUMED.with(|r| r.get());
+                !title_watchdog_resume(ctx) && ctx_differs(ctx, &was).is_empty() && WATCHDOG_RESUMED.with(|r| r.get()) == before
+            };
+            let ret = image.put(0x100, &WATCHDOG_1) + 0x42;
+            // every slot the watchdog's return address: frames of 0, 0x48 and 0x80 alike
+            let stack = Box::new([ret; 32]);
+            let rsp = stack.as_ptr() as usize;
+            // the 0x4d8bd421 hook's store with another epilogue
+            let store = &HOOK_4D8BD421[0x63..0x6E];
+            let with_epilogue = |at: usize, epilogue: &[u8]| {
+                let s = image.put(at, store);
+                image.put(at + 11, epilogue);
+                s
+            };
+            let real = with_epilogue(0x180, &[0x48, 0x83, 0xC4, 0x48, 0xC3]);
+            assert!(title_watchdog_resume(&mut watchdog_ctx(real, rsp)), "its own epilogue");
+            let others: [[u8; 5]; 6] = [
+                [0x48, 0x83, 0xC4, 0x48, 0xCC], // add rsp, 0x48 – no ret
+                [0x48, 0x83, 0xC4, 0x80, 0xC3], // add rsp, -0x80
+                [0x48, 0x83, 0xC5, 0x48, 0xC3], // add rbp, 0x48
+                [0x48, 0x83, 0xEC, 0x48, 0xC3], // sub rsp, 0x48
+                [0xCC, 0xC3, 0x00, 0x00, 0x00], // int3
+                [0x5B, 0xC3, 0x00, 0x00, 0x00], // pop rbx; ret
+            ];
+            for (k, e) in others.iter().enumerate() {
+                let s = with_epilogue(0x200 + 0x20 * k, e);
+                assert!(refused(&mut watchdog_ctx(s, rsp)), "epilogue {e:02x?}");
+            }
+            // the 0x4d8bd421 hook with its frame past the address space
+            assert!(refused(&mut watchdog_ctx(real, usize::MAX - 0x20)), "its frame past the address space");
+            // a leaf hook whose return address is …
+            let leaf = image.put(0x300, &LEAF_HOOKS[2]);
+            let at_ret = |r: usize| {
+                let st = Box::new([r; 4]);
+                refused(&mut watchdog_ctx(leaf, st.as_ptr() as usize))
+            };
+            assert!(!at_ret(ret), "the watchdog's: resumed");
+            // … right after `call rcx`, not `call rax`
+            let mut call_rcx = WATCHDOG_1.to_vec();
+            call_rcx[0x41] = 0xD1;
+            assert!(at_ret(image.put(0x400, &call_rcx) + 0x42), "after call rcx");
+            // … right after `call rax`, not on the watchdog's store: `mov dword ptr [0], 1`, `ret`
+            let mut store_1 = WATCHDOG_1.to_vec();
+            store_1[0x42 + 7] = 1;
+            assert!(at_ret(image.put(0x480, &store_1) + 0x42), "on mov dword ptr [0], 1");
+            let mut ret_after = WATCHDOG_1.to_vec();
+            ret_after[0x42] = 0xC3;
+            assert!(at_ret(image.put(0x500, &ret_after) + 0x42), "on ret");
+            // … in another image, in none
+            assert!(at_ret(other.put(0x100, &WATCHDOG_1) + 0x42), "in another image");
+            let free = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            let reserved = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(free != 0 && reserved != 0);
+            std::ptr::copy_nonoverlapping(WATCHDOG_1.as_ptr(), free as *mut u8, WATCHDOG_1.len());
+            assert!(at_ret(free + 0x42), "in no image");
+            // … and a hook in no image either, its return address the watchdog's call there
+            std::ptr::copy_nonoverlapping(LEAF_HOOKS[2].as_ptr(), (free + 0x200) as *mut u8, 16);
+            let st = Box::new([free + 0x42; 4]);
+            assert!(refused(&mut watchdog_ctx(free + 0x200, st.as_ptr() as usize)), "a hook in no image");
+            // … not readable, null
+            assert!(at_ret(reserved + 0x42), "not readable");
+            assert!(at_ret(0) && at_ret(1), "null");
+            // the stack slot not readable
+            assert!(refused(&mut watchdog_ctx(leaf, reserved + 0x100)), "a stack not readable");
+            // the second loop's store with another byte before or after it (offsets from the copy's
+            // start; the store at +0x49)
+            let v2 = image.put(0x600, &WATCHDOG_2) + 0x49;
+            let mut ctx = watchdog_ctx(v2, rsp);
+            let mut want = ctx;
+            want.Rip = (v2 - 0x49) as u64;
+            assert!(title_watchdog_resume(&mut ctx) && ctx_differs(&ctx, &want).is_empty(), "the second loop's own bytes: resumed at its heartbeat check, nothing else changed");
+            for (k, (i, b)) in [(0x0C, 0xEB), (0x08, 0x1F), (0x00, 0x48), (0x48, 0xD1), (0x54, 0x33), (0x56, 0xC3)].into_iter().enumerate() {
+                let mut w = WATCHDOG_2.to_vec();
+                assert_ne!(w[i], b);
+                w[i] = b;
+                let s = image.put(0x680 + 0x60 * k, &w) + 0x49;
+                assert!(refused(&mut watchdog_ctx(s, rsp)), "the second loop with {b:#04x} at +{i:#x}");
+            }
+            // the first loop's store with another byte at each place its rule looks at (offsets from
+            // the copy's start = its heartbeat check; the store at +0x42): `mov r15, [rip+..]` (+0x00),
+            // `mov r14, rsi; mov ebp, 0x1e` (+0x07, 8 bytes), `mov r14, rsi; mov ebx, ebp` (+0x19, 5),
+            // the store's imm32 and the `int3` after it (+0x49, 5) – a `nop` there (+0x4d) refused by
+            // the loop rules themselves; a `ret` there makes the store a leaf hook's bytes, refused by
+            // the hook branch before the loop rules are reached: on a stack with no watchdog return
+            // in it
+            let plain = Box::new([0usize; 32]);
+            let prsp = plain.as_ptr() as usize;
+            let v1 = image.put(0x900, &WATCHDOG_1) + 0x42;
+            let mut ctx = watchdog_ctx(v1, prsp);
+            let mut want = ctx;
+            (want.Rip, want.Rsi) = ((v1 - 0x42) as u64, want.R14);
+            assert!(title_watchdog_resume(&mut ctx) && ctx_differs(&ctx, &want).is_empty(), "the first loop's own bytes: resumed at its heartbeat check with rsi = r14, nothing else changed");
+            for (k, (i, b)) in [(0x00, 0x48), (0x0A, 0xB8), (0x0B, 0x1F), (0x1C, 0x8B), (0x49, 0x01), (0x4D, 0x90), (0x4D, 0xC3)].into_iter().enumerate() {
+                let mut w = WATCHDOG_1.to_vec();
+                assert_ne!(w[i], b);
+                w[i] = b;
+                let s = image.put(0x980 + 0x60 * k, &w) + 0x42;
+                assert!(refused(&mut watchdog_ctx(s, prsp)), "the first loop with {b:#04x} at +{i:#x}");
+            }
+            VirtualFree(free as *mut _, 0, MEM_RELEASE);
+            VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// The line each of the three resumes writes (a report hook's, the first loop's, the second's)
+    /// waits for a log file another thread is writing, a few ms at most (`log::try_write_soon`):
+    /// with the file held until this thread tries again, the line is written once it is let go –
+    /// whole, with its number (`#n`, below 4 or a power of two: shared with the other tests'
+    /// threads, so resumes are made until one's line is due); held past those few ms, the line is
+    /// given up – within 100 ms – and the resume is the same. (The test process has no log file:
+    /// what is looked at is the line given to the write itself, `put`, its text, and how often it
+    /// tried.)
+    #[test]
+    fn title_watchdog_lines_wait_a_few_ms_for_a_busy_log() {
+        use std::time::{Duration, Instant};
+        unsafe {
+            let image = TestImage::new("watchdog_log.exe");
+            let first = image.put(0x100, &WATCHDOG_1);
+            let second = image.put(0x200, &WATCHDOG_2);
+            let leaf = image.put(0x400, &LEAF_HOOKS[0]);
+            // the leaf hook's return address: the first loop's call
+            let stack = Box::new([first + 0x42; 4]);
+            let rsp = stack.as_ptr() as usize;
+            let tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            // (the first `readable` of the process sets up the unified-memory windows and logs that,
+            // waiting for the file: done before it is held – in the title long before any fire)
+            let _ = crate::gpu::uma::get();
+            // (kind, where its store is, what it resumes at, its line before and after its number)
+            let cases = [
+                (0, leaf, leaf + 11, "the title's stall watchdog called its report hook (#", format!("): hook 0x2ef1e94b at {leaf:#x} (image+0x400); resuming at the hook's epilogue, which returns into the watchdog's own store")),
+                (1, first + 0x42, first, "the title's stall watchdog fired (#", "); resuming at the recognized heartbeat check".to_string()),
+                (2, second + 0x49, second, "the title's stall watchdog fired in its second loop (#", "); resuming at the recognized heartbeat check".to_string()),
+            ];
+            for (k, store, resumed, head, tail) in &cases {
+                for past in [false, true] {
+                    // (a moment: up to 5 tries – a thread put off by the system for 5 ms between
+                    // seeing this one try and letting go makes one fail)
+                    let mut tried = Vec::new();
+                    for _attempt in 0..5 {
+                        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+                        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+                        let holder = std::thread::spawn(move || {
+                            let file = crate::log::soon_test::hold_file();
+                            held_tx.send(()).unwrap();
+                            let t = Instant::now();
+                            let saw = if past {
+                                // held until the resume came back
+                                done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+                            } else {
+                                // let go as soon as this test's thread tries again
+                                loop {
+                                    if crate::log::soon_test::waiting(tid) {
+                                        break true;
+                                    }
+                                    if t.elapsed() > Duration::from_secs(5) {
+                                        break false;
+                                    }
+                                    std::hint::spin_loop();
+                                }
+                            };
+                            drop(file);
+                            saw
+                        });
+                        held_rx.recv().unwrap();
+                        let _ = crate::log::soon_test::take_seen();
+                        // resumes of this kind – each with its context as the rule leaves it – until
+                        // one's line is due: (not given up, how long that resume took)
+                        let mut due = None;
+                        for _ in 0..4096 {
+                            let mut ctx = watchdog_ctx(*store, rsp);
+                            let mut want = ctx;
+                            want.Rip = *resumed as u64;
+                            if *k == 1 {
+                                want.Rsi = want.R14;
+                            }
+                            let said = WATCHDOG_SAID.with(|s| s.get())[*k];
+                            let t = Instant::now();
+                            assert!(title_watchdog_resume(&mut ctx), "kind {k}");
+                            let took = t.elapsed();
+                            assert_eq!(ctx_differs(&ctx, &want), Vec::<usize>::new(), "kind {k}: resumed as ever");
+                            let now = WATCHDOG_SAID.with(|s| s.get())[*k];
+                            if now[0] > said[0] {
+                                due = Some((now[1] - said[1], took));
+                                break;
+                            }
+                        }
+                        let _ = done_tx.send(());
+                        let saw = holder.join().unwrap();
+                        let (said, took) = due.expect("a line due within 4096 resumes");
+                        let seen = crate::log::soon_test::take_seen();
+                        if past {
+                            assert!(saw, "kind {k}: the file held until the resume came back");
+                            assert_eq!((said, seen.as_ref().map(|s| &s.0)), (0, None), "kind {k}: held past the few ms, the line is given up");
+                            // (about 5 ms and a yield: 100 ms leaves room for a loaded machine)
+                            assert!(took >= Duration::from_millis(4) && took < Duration::from_millis(100), "kind {k}: given up after a few ms ({took:?})");
+                            tried.push(true);
+                            break;
+                        }
+                        let ok = saw && said == 1 && seen.as_ref().is_some_and(|(line, tries)| {
+                            let n = line.strip_prefix(head).and_then(|l| l.strip_suffix(tail.as_str())).and_then(|n| n.parse::<usize>().ok());
+                            assert!(n.is_some_and(|n| n < 4 || n.is_power_of_two()), "kind {k}: the line whole, a number due: {line}");
+                            *tries > 0
+                        });
+                        tried.push(ok);
+                        if ok {
+                            break;
+                        }
+                        eprintln!("kind {k}: the line not written after the file was let go (holder saw the try: {saw}, written: {said}, seen: {seen:?}, {took:?}) – again");
+                    }
+                    assert!(tried.last() == Some(&true), "kind {k} (held past the few ms: {past}): {tried:?}");
+                }
+            }
+        }
+    }
+
+    /// What `xcl_watchdog_e2e_run` is given and what the stubs record (its offsets: the assembly's).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Drive {
+        /// the copy's `call rax` the driver jumps to, and the hook (rax there)
+        call: u64,
+        hook: u64,
+        /// rbx, rbp, rsi, rdi, r12, r13, r14, r15 at that call (r14: the QPC pointer's stand-in)
+        set: [u64; 8],
+        /// xmm6 at that call
+        xmm6: [u64; 2],
+        /// the driver's rsp at its jump: the record's address at [rsp] and [rsp + 8] there
+        rsp: u64,
+        /// 1 or 2: the first or the second loop's stub ran; 0xdead: `e2e_safety_net` ended the run
+        reached: u64,
+        /// at the stub: rbx, rbp, rsi, rdi, r12, r13, r14, r15, rsp
+        got: [u64; 9],
+        got_xmm6: [u64; 2],
+        /// (`e2e_safety_net`) the exception's code, address, first two parameters, rip and rsp
+        fault: [u64; 6],
+    }
+    const _: () = assert!(
+        std::mem::offset_of!(Drive, set) == 0x10
+            && std::mem::offset_of!(Drive, xmm6) == 0x50
+            && std::mem::offset_of!(Drive, rsp) == 0x60
+            && std::mem::offset_of!(Drive, reached) == 0x68
+            && std::mem::offset_of!(Drive, got) == 0x70
+            && std::mem::offset_of!(Drive, got_xmm6) == 0xB8
+    );
+
+    // The driver: saves the registers the Windows x64 ABI has a callee keep (rbx, rbp, rsi, rdi,
+    // r12-r15, xmm6 – the resumed loops write rbp, rsi, r14 and r15), leaves the record's address
+    // twice on its stack with rsp 16-byte aligned as a `call` wants it, sets the registers from
+    // the record and jumps to the copy's `call rax`. The stubs the copies' loops jump to after the
+    // resumes record the registers (rax: the record, from the stack) and – also where
+    // `e2e_safety_net` ends a run – restore the saved ones and return to the test.
+    std::arch::global_asm!(
+        r#"
+        .globl xcl_watchdog_e2e_run
+    xcl_watchdog_e2e_run:
+        push rbx
+        push rbp
+        push rsi
+        push rdi
+        push r12
+        push r13
+        push r14
+        push r15
+        sub rsp, 0x18
+        movdqu xmmword ptr [rsp], xmm6
+        push rcx
+        push rcx
+        mov qword ptr [rcx + 0x60], rsp
+        movdqu xmm6, xmmword ptr [rcx + 0x50]
+        mov rbx, qword ptr [rcx + 0x10]
+        mov rbp, qword ptr [rcx + 0x18]
+        mov rsi, qword ptr [rcx + 0x20]
+        mov rdi, qword ptr [rcx + 0x28]
+        mov r12, qword ptr [rcx + 0x30]
+        mov r13, qword ptr [rcx + 0x38]
+        mov r14, qword ptr [rcx + 0x40]
+        mov r15, qword ptr [rcx + 0x48]
+        mov rax, qword ptr [rcx + 0x08]
+        jmp qword ptr [rcx]
+
+        .globl xcl_watchdog_e2e_stub1
+    xcl_watchdog_e2e_stub1:
+        xchg rax, qword ptr [rsp]
+        mov qword ptr [rax + 0x68], 1
+        jmp 2f
+
+        .globl xcl_watchdog_e2e_stub2
+    xcl_watchdog_e2e_stub2:
+        xchg rax, qword ptr [rsp]
+        mov qword ptr [rax + 0x68], 2
+    2:
+        mov qword ptr [rax + 0x70], rbx
+        mov qword ptr [rax + 0x78], rbp
+        mov qword ptr [rax + 0x80], rsi
+        mov qword ptr [rax + 0x88], rdi
+        mov qword ptr [rax + 0x90], r12
+        mov qword ptr [rax + 0x98], r13
+        mov qword ptr [rax + 0xA0], r14
+        mov qword ptr [rax + 0xA8], r15
+        mov qword ptr [rax + 0xB0], rsp
+        movdqu xmmword ptr [rax + 0xB8], xmm6
+
+        .globl xcl_watchdog_e2e_restore
+    xcl_watchdog_e2e_restore:
+        add rsp, 0x10
+        movdqu xmm6, xmmword ptr [rsp]
+        add rsp, 0x18
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbp
+        pop rbx
+        ret
+    "#
+    );
+
+    extern "win64" {
+        /// Runs `drive`: back here from one of the stubs (or `e2e_safety_net`).
+        fn xcl_watchdog_e2e_run(drive: *mut Drive);
+        fn xcl_watchdog_e2e_stub1();
+        fn xcl_watchdog_e2e_stub2();
+        fn xcl_watchdog_e2e_restore();
+    }
+
+    /// The run in progress (`title_watchdog_resumes_real_faults_through_the_exception_handler`): its
+    /// record (0: none), its thread, the image its code is in.
+    static DRIVE: AtomicUsize = AtomicUsize::new(0);
+    static DRIVE_TID: AtomicU32 = AtomicU32::new(0);
+    static DRIVE_IMAGE: AtomicUsize = AtomicUsize::new(0);
+
+    /// The last vectored handler while the real faults run: an exception of the run's thread in the
+    /// run's image that no handler before it resumed (`null_call_logger` should have) ends that run
+    /// – the exception noted in its record, the driver's caller returned to with its stack and
+    /// registers – instead of the whole test process.
+    unsafe extern "system" fn e2e_safety_net(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let d = DRIVE.load(Ordering::Acquire) as *mut Drive;
+        if d.is_null()
+            || info.is_null()
+            || (*info).ExceptionRecord.is_null()
+            || (*info).ContextRecord.is_null()
+            || windows_sys::Win32::System::Threading::GetCurrentThreadId() != DRIVE_TID.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let (rec, ctx) = (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord);
+        let base = DRIVE_IMAGE.load(Ordering::Acquire);
+        if !(base..base + 0x2000).contains(&(ctx.Rip as usize)) {
+            return 0;
+        }
+        (*d).fault = [rec.ExceptionCode as u32 as u64, rec.ExceptionAddress as u64, rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64, ctx.Rip, ctx.Rsp];
+        (*d).reached = 0xDEAD;
+        ctx.Rsp = (*d).rsp;
+        ctx.Rip = xcl_watchdog_e2e_restore as usize as u64;
+        -1 // EXCEPTION_CONTINUE_EXECUTION
+    }
+
+    /// A vectored handler, removed when the guard drops (also when an assertion unwinds).
+    struct Veh(*mut c_void);
+
+    impl Drop for Veh {
+        fn drop(&mut self) {
+            unsafe { windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler(self.0) };
+        }
+    }
+
+    /// The resumes on real access violations, through the handler the title's process has
+    /// (`null_call_logger`, registered first for the test's length as `install_crash_handler`
+    /// registers it): in one image, a leaf hook (`mov dword ptr [0], 0x2ef1e94b; ret`) and a hook
+    /// with a frame (`sub rsp, 0x48; mov dword ptr [0], 0x4d8bd421; add rsp, 0x48; ret`), each
+    /// entered through either loop's shape and its `call rax` – each with the disp32 of its `mov
+    /// r15, [rip+..]` (a qword in the image: the heartbeat's stand-in) and the rel32 of its `jmp`
+    /// (a stub's: the loop's top) filled in – with r14 the QPC pointer's
+    /// stand-in and rsi apart from it. The hook's store faults and is resumed at its epilogue,
+    /// which returns into the watchdog's store; that faults and is resumed at the loop's heartbeat
+    /// check, which runs on to the stub: the first loop with r14 = the QPC pointer (the rsi = r14 a
+    /// resume there gives it), rsi = rsp + 0x28 (its `lea`), the second with r14 and rsi as they
+    /// were; both with ebp = 30 and r15 = the heartbeat as their loops set them, rbx, rdi, r12,
+    /// r13, xmm6 and rsp as at the call, and both resumes counted on this thread (the handler runs
+    /// on the faulting one). Under Wine and Rosetta 2 as the title would. No fault is raised that
+    /// the rule would not resume (each context is put to it first), and one the handler does not
+    /// resume ends its run through `e2e_safety_net`, not the process.
+    #[test]
+    fn title_watchdog_resumes_real_faults_through_the_exception_handler() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, FlushInstructionCache};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
+        unsafe {
+            let image = TestImage::new("watchdog_faults.exe");
+            // (int3 where nothing is put: a wrong jump traps in the image, where the safety net is)
+            std::ptr::write_bytes(image.base as *mut u8, 0xCC, 0x2000);
+            let leaf = image.put(0x000, &LEAF_HOOKS[0]);
+            let mut framed = vec![0x48, 0x83, 0xEC, 0x48];
+            framed.extend_from_slice(&HOOK_4D8BD421[0x63..0x74]);
+            let framed = image.put(0x040, &framed);
+            const HEARTBEAT: u64 = 0x7A1E_E2E0_0000_00B7;
+            let heartbeat = image.put(0x400, &HEARTBEAT.to_le_bytes());
+            let trampoline = |at: usize, to: usize| {
+                let mut t = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip + 0]
+                t.extend_from_slice(&(to as u64).to_le_bytes());
+                image.put(at, &t)
+            };
+            let stubs = [trampoline(0x300, xcl_watchdog_e2e_stub1 as usize), trampoline(0x320, xcl_watchdog_e2e_stub2 as usize)];
+            let rel32 = |end: usize, to: usize| i32::try_from(to as i64 - end as i64).unwrap().to_le_bytes();
+            // the shapes with the two fields the rule does not look at filled in (it checks the
+            // opcodes before them: `4c 8b 3d`, the first loop nothing of its `jmp`, the second its
+            // `e9`)
+            let (one, two) = (image.base + 0x100, image.base + 0x200);
+            let mut w1 = WATCHDOG_1.to_vec();
+            assert_eq!((&w1[..3], w1[0x14]), (&[0x4C, 0x8B, 0x3D][..], 0xE9), "the first loop: mov r15, [rip+disp32] at +0, jmp rel32 at +0x14");
+            w1[3..7].copy_from_slice(&rel32(one + 7, heartbeat));
+            w1[0x15..0x19].copy_from_slice(&rel32(one + 0x19, stubs[0]));
+            image.put(0x100, &w1);
+            let mut w2 = WATCHDOG_2.to_vec();
+            assert_eq!((&w2[..3], w2[0x0C]), (&[0x4C, 0x8B, 0x3D][..], 0xE9), "the second loop: mov r15, [rip+disp32] at +0, jmp rel32 at +0xc");
+            w2[3..7].copy_from_slice(&rel32(two + 7, heartbeat));
+            w2[0x0D..0x11].copy_from_slice(&rel32(two + 0x11, stubs[1]));
+            image.put(0x200, &w2);
+            assert!(FlushInstructionCache(GetCurrentProcess(), image.base as *const c_void, 0x2000) != 0);
+            // (what, the hook's entry, its store, its frame)
+            let hooks = [("the leaf hook 0x2ef1e94b", leaf, leaf, 0usize), ("the hook 0x4d8bd421 with a frame of 0x48", framed, framed + 4, 0x48usize)];
+            // (the loop, its copy, its `call rax`, its store)
+            let loops = [(1usize, one, one + 0x40, one + 0x42), (2, two, two + 0x47, two + 0x49)];
+            // the rule on the contexts the faults will have first: no fault it would not resume
+            for &(k, copy, _, store) in &loops {
+                for &(what, _, hook_store, frame) in &hooks {
+                    let mut st = Box::new([0usize; 32]);
+                    st[frame / 8] = store;
+                    let mut ctx = watchdog_ctx(hook_store, st.as_ptr() as usize);
+                    assert!(title_watchdog_resume(&mut ctx) && ctx.Rip as usize == hook_store + 11, "{what} via loop {k}: the rule resumes its store");
+                    let mut ctx = watchdog_ctx(store, st.as_ptr() as usize);
+                    assert!(title_watchdog_resume(&mut ctx) && ctx.Rip as usize == copy, "{what} via loop {k}: the rule resumes the loop's store");
+                }
+            }
+            let resume = AddVectoredExceptionHandler(1, Some(null_call_logger));
+            if resume.is_null() {
+                eprintln!("SKIPPED: AddVectoredExceptionHandler(1, null_call_logger) failed (error {})", windows_sys::Win32::Foundation::GetLastError());
+                return;
+            }
+            let resume = Veh(resume);
+            let net = AddVectoredExceptionHandler(0, Some(e2e_safety_net));
+            if net.is_null() {
+                eprintln!("SKIPPED: AddVectoredExceptionHandler(0, the safety net) failed (error {})", windows_sys::Win32::Foundation::GetLastError());
+                return;
+            }
+            let net = Veh(net);
+            DRIVE_IMAGE.store(image.base, Ordering::Release);
+            DRIVE_TID.store(GetCurrentThreadId(), Ordering::Release);
+            let runs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                const QPC: u64 = 0x7A1E_E2E0_0000_0014;
+                // rbx, rbp, rsi, rdi, r12, r13, r14 (the QPC pointer), r15
+                let set = [0xB0B0_B0B0_B0B0_B0B0, 0xBBBB_0000_BBBB_0000, 0x5151_5151_5151_5151, 0xD1D1_D1D1_D1D1_D1D1, 0x1212_1212_1212_1212, 0x1313_1313_1313_1313, QPC, 0xF15F_15F1_5F15_F15F];
+                for &(k, _, call, _) in &loops {
+                    for &(what, entry, _, _) in &hooks {
+                        let mut d = Drive { call: call as u64, hook: entry as u64, set, xmm6: [0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210], ..Default::default() };
+                        let before = WATCHDOG_RESUMED.with(|r| r.get());
+                        eprintln!("E2E: {what} via loop {k}: its store and the loop's fault now");
+                        DRIVE.store(&mut d as *mut Drive as usize, Ordering::Release);
+                        xcl_watchdog_e2e_run(&mut d);
+                        DRIVE.store(0, Ordering::Release);
+                        let after = WATCHDOG_RESUMED.with(|r| r.get());
+                        let [rbx, rbp, rsi, rdi, r12, r13, r14, r15, rsp] = d.got;
+                        eprintln!(
+                            "E2E: {what} via loop {k}: back through stub {:#x} – rsp {rsp:#x} (at the call {:#x}), rbp {rbp}, r15 {r15:#x}, r14 {r14:#x}, rsi {rsi:#x}, rbx {rbx:#x}, rdi {rdi:#x}, r12 {r12:#x}, r13 {r13:#x}, xmm6 {:x?}; resumed here: hooks +{}, loop 1 +{}, loop 2 +{}; safety net: {:x?}",
+                            d.reached, d.rsp, d.got_xmm6, after[0] - before[0], after[1] - before[1], after[2] - before[2], d.fault
+                        );
+                        assert_eq!(d.reached, k as u64, "{what} via loop {k}: back through the loop's stub, not the safety net (exception code, address, parameters, rip, rsp: {:x?})", d.fault);
+                        assert_eq!(rsp, d.rsp, "{what} via loop {k}: the stack as at the call");
+                        assert_eq!((rbx, rdi, r12, r13), (set[0], set[3], set[4], set[5]), "{what} via loop {k}: rbx, rdi, r12, r13 as at the call");
+                        assert_eq!((rbp, r15), (30, HEARTBEAT), "{what} via loop {k}: ebp = 30 and r15 = the heartbeat, as the loop sets them");
+                        if k == 1 {
+                            assert_eq!((r14, rsi), (QPC, rsp + 0x28), "{what} via loop 1: r14 the QPC pointer (rsi = r14 at the resume), rsi its lea");
+                        } else {
+                            assert_eq!((r14, rsi), (QPC, set[2]), "{what} via loop 2: r14 and rsi as at the call");
+                        }
+                        assert_eq!(d.got_xmm6, d.xmm6, "{what} via loop {k}: xmm6 as at the call");
+                        assert_eq!((after[0], after[k], after[3 - k]), (before[0] + 1, before[k] + 1, before[3 - k]), "{what} via loop {k}: the two resumes, on this thread");
+                    }
+                }
+            }));
+            DRIVE.store(0, Ordering::Release);
+            drop(net);
+            drop(resume);
+            DRIVE_TID.store(0, Ordering::Release);
+            if let Err(e) = runs {
+                std::panic::resume_unwind(e);
+            }
         }
     }
 

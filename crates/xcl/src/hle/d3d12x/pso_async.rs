@@ -4,8 +4,10 @@
 //! pipeline (shaders that draw nothing) at once and the real one is built on a worker; binding
 //! (`SetPipelineState`, console list replay, the two-pass lookups) uses the real one as soon
 //! as it is there. A pipeline is waited for at its first use – a compute one at its first bind,
-//! a graphics one at its first draw (`bind::graphics_bound`) –: for `XCL_PSO_WAIT_MS` at most
-//! when that is set (built on the workers), else built on the binding thread. A compute
+//! a graphics one at its first draw (`bind::graphics_bound`) –: with `XCL_PSO_WAIT_MS` set, that
+//! long at most (built on the workers), and a thread's waits with a limit between two Presents
+//! `XCL_PSO_WAIT_FRAME_MS` at most in all (`frame`); with it unset or 0, until it is built (on
+//! the binding thread when no worker has it), as before 0023.1 – no frame's budget asked. A compute
 //! pipeline with 256 KB of DXIL or more that no run built yet (`built`) goes to a lane of its own
 //! (`XCL_PSO_BIG_THREADS`) and is waited for `XCL_PSO_WAIT_BIG_MS` at most (0: not at all): its
 //! work is skipped until it is built. GTA VI's first world frame (run 64) needed 415 compute
@@ -82,8 +84,9 @@ pub fn big_threads() -> usize {
     *N.get_or_init(|| std::env::var("XCL_PSO_BIG_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2).min(8))
 }
 
-/// `XCL_PSO_WAIT_BIG_MS` (default 0: not at all): how long a bind waits for a big pipeline no
-/// run built yet, whatever `XCL_PSO_WAIT_MS` is.
+/// `XCL_PSO_WAIT_BIG_MS` (default 0: not at all; at most 600000): how long a bind waits for a big
+/// pipeline no run built yet, whatever `XCL_PSO_WAIT_MS` is – a wait with a limit, so within the
+/// thread's frame budget too (`wait_frame`: 2000 ms by default), also with no `XCL_PSO_WAIT_MS`.
 fn wait_big() -> Duration {
     static B: OnceLock<Duration> = OnceLock::new();
     *B.get_or_init(|| Duration::from_millis(std::env::var("XCL_PSO_WAIT_BIG_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(600_000)))
@@ -1143,8 +1146,12 @@ pub fn resolve_wait(pso: usize) -> usize {
     resolve_wait_for(pso, wait_budget())
 }
 
-/// `resolve_wait`, waiting at most `budget` (None: until the pipeline is built) – but a big one
-/// no run built `XCL_PSO_WAIT_BIG_MS` at most, and a late one not at all.
+/// `resolve_wait`, waiting at most `budget` and no longer than what is left of this thread's
+/// frame (`resolve_within`, `frame`: `XCL_PSO_WAIT_FRAME_MS`) – or, with no budget (None:
+/// `XCL_PSO_WAIT_MS` unset or 0), until the pipeline is built, built here when no worker has it,
+/// as before 0023.1: the frame's budget neither cuts nor counts such a wait (a run without a limit
+/// chose never to skip a draw for a pipeline). But a big one no run built `XCL_PSO_WAIT_BIG_MS` at
+/// most (a wait with a limit: within the frame's budget too), and a late one not at all.
 fn resolve_wait_for(pso: usize, budget: Option<Duration>) -> usize {
     let Some(p) = entry(pso) else { return pso };
     p.note_use();
@@ -1166,7 +1173,8 @@ fn resolve_wait_for(pso: usize, budget: Option<Duration>) -> usize {
     if let Some(budget) = budget {
         return resolve_within(&p, pso, budget);
     }
-    // no budget: built here, unless a worker has it already (a later bind does not send it again)
+    // no budget: built here, unless a worker has it already (a later bind does not send it again);
+    // waited for until built, whatever this thread's frame waited (`wait_frame`)
     let job = {
         let mut j = p.job.lock().unwrap();
         let job = j.take();
@@ -1198,18 +1206,48 @@ fn resolve_wait_for(pso: usize, budget: Option<Duration>) -> usize {
     }
 }
 
-/// How long a bind waits for a pipeline still being built (`XCL_PSO_WAIT_MS`; unset or 0: until
-/// it is built). A retail game builds compute programs on its own threads: the driver takes up to
-/// 30 s for the biggest translated ones, and the title's watchdog ends it when its main thread
-/// has been held 30 s.
+/// How long a bind waits for a pipeline still being built (`XCL_PSO_WAIT_MS`; unset or 0: no limit
+/// a wait – the binding thread builds the pipeline itself, or waits until a worker has built it).
+/// A retail game builds compute programs on its own threads: the driver takes up to 30 s for the
+/// biggest translated ones. The title's watchdog (GTA VI's, `eh::title_watchdog_resume`) does not
+/// measure one wait but the render thread's frame: it ends the title when the heartbeat that
+/// thread writes as it goes through a frame has not moved for 30 one-second checks – and a frame
+/// binds many pipelines no run built one after another, each waited for up to this. All of a
+/// thread's waits with this limit in a frame: `XCL_PSO_WAIT_FRAME_MS` (`frame`). With no limit a
+/// bind waits until its pipeline is built, as before 0023.1: the frame's budget neither cuts nor
+/// counts that wait (`resolve_wait_for`).
 fn wait_budget() -> Option<Duration> {
     static B: OnceLock<Option<Duration>> = OnceLock::new();
     *B.get_or_init(|| std::env::var("XCL_PSO_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map(Duration::from_millis))
 }
 
-/// `resolve_wait` for at most `budget` (zero: not at all): the build goes to the workers or the
-/// big lane (not this thread), and a pipeline not built by then is `late` – it and later binds of
-/// it get the stand-in (their work is skipped) until it is built.
+/// `XCL_PSO_WAIT_FRAME_MS` (default 2000, at most 600000; 0: off): how long a thread's binds wait in
+/// all between two Presents (`frame`) for pipelines they wait for with a limit – `XCL_PSO_WAIT_MS`'s
+/// (`wait_budget`), a big one's (`wait_big`), a test's. Each such wait is bounded on its own, but a
+/// frame binds many pipelines no run built one after another: in run 65's first world frame thread
+/// 472 bound ~45 in a row, each waited for up to XCL_PSO_WAIT_MS=1500 – 27.5 s in all – and GTA VI's
+/// watchdog, which ends the title when its render thread has not gone through a frame for 30 s,
+/// fired. Once a thread's waits with a limit in a frame come to this, its binds that would wait
+/// with a limit go on without a pipeline not built – it is sent to be built and goes late at once,
+/// and stays skipped until it is built, in later frames too – and a wait that would pass it is cut
+/// short. A bind with no limit (`XCL_PSO_WAIT_MS` unset or 0) still waits until its pipeline is
+/// built: this budget neither cuts nor counts it, as before 0023.1. 2 s a recording thread stays
+/// well under the watchdog's 30 s with several of them in a row. A frame ends where `frame::now`
+/// moves: a title that never calls PresentX, run with XCL's window off (`present = "off"`), never
+/// ends one – each of its threads has these 2 s once for the whole run.
+fn wait_frame() -> Option<Duration> {
+    static F: OnceLock<Option<Duration>> = OnceLock::new();
+    *F.get_or_init(|| {
+        let ms = std::env::var("XCL_PSO_WAIT_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2000).min(600_000);
+        (ms > 0).then(|| Duration::from_millis(ms))
+    })
+}
+
+/// `resolve_wait` for at most `budget` (zero: not at all) – a wait with a limit: `XCL_PSO_WAIT_MS`'s,
+/// a big one's, a test's – and no longer than what is left of this thread's frame (`frame`), whose
+/// budget the wait counts toward: the build goes to the workers or the big lane (not this thread),
+/// and a pipeline not built by then is `late` – it and later binds of it get the stand-in (their
+/// work is skipped) until it is built.
 fn resolve_within(p: &Arc<Pending>, pso: usize, budget: Duration) -> usize {
     let built = |p: &Pending| match p.real.load(Ordering::Acquire) {
         0 => pso,
@@ -1221,24 +1259,308 @@ fn resolve_within(p: &Arc<Pending>, pso: usize, budget: Duration) -> usize {
     if !p.sent.swap(true, Ordering::AcqRel) {
         send(p);
     }
+    // (cut: the frame's budget left this wait shorter than `budget`, or none)
+    let (budget, cut) = frame::cap(budget);
     if !p.late.load(Ordering::Acquire) && !budget.is_zero() {
         let held = mark(crate::waitwatch::X_PIPELINE_WAIT, p);
-        let (done, _) = p.cv.wait_timeout_while(p.done.lock().unwrap(), budget, |d| !*d).unwrap();
+        let started = Instant::now();
+        let (guard, _) = p.cv.wait_timeout_while(p.done.lock().unwrap(), budget, |d| !*d).unwrap();
+        let done = *guard;
+        drop(guard);
         drop(held);
-        if *done {
+        frame::waited(started.elapsed());
+        if done {
             return built(p);
         }
     }
     if !p.late.swap(true, Ordering::AcqRel) {
-        note_late(p, budget);
+        note_late(p, budget, cut);
+        frame::went_without(p, cut);
     }
     LATE_BINDS.fetch_add(1, Ordering::Relaxed);
     pso
 }
 
+/// What each thread's binds waited for pipelines with a limit in the frame it is in – at most
+/// `XCL_PSO_WAIT_FRAME_MS` (`wait_frame`) – and, for the "no Present" line, the threads that
+/// waited lately (`waits_since_present`).
+mod frame {
+    use super::*;
+
+    /// A thread's waits in one frame.
+    struct Waits {
+        /// the frame (`now`) the rest are of
+        frame: u64,
+        tid: u32,
+        /// waited in it, for so many pipelines (a wait each)
+        waited: Duration,
+        pipelines: u32,
+        /// pipelines its binds went on without in it (each when it went late), the first 4 named
+        without: u32,
+        named: Vec<String>,
+        /// its budget spent: told (`went_without`)
+        told: bool,
+    }
+
+    thread_local! {
+        static WAITS: RefCell<Waits> = const {
+            RefCell::new(Waits { frame: 0, tid: 0, waited: Duration::ZERO, pipelines: 0, without: 0, named: Vec::new(), told: false })
+        };
+    }
+
+    /// (tests) the frame a thread is in: the title's (`now`), one a test set (no other test's
+    /// Present moves it), or one a test moves from another thread
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
+    enum TestFrame {
+        Title,
+        Fixed(u64),
+        Follow(&'static AtomicU64),
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_FRAME: std::cell::Cell<TestFrame> = const { std::cell::Cell::new(TestFrame::Title) };
+        /// (tests) the line this thread's last spent budget was told with (logged or not)
+        static TOLD: RefCell<Option<String>> = const { RefCell::new(None) };
+        /// (tests) each spent budget this thread told: its number (`SPENT`) and whether its line
+        /// was logged
+        static SPENT_TOLD: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The frame a bind is in: the frame boundaries so far (`present::counters`: the title's PresentX
+    /// calls – and, before its first, the console queue methods XCL presents at when its window is
+    /// on) – or, while there are none, the frames XCL showed; the two kept apart (the top bit), so
+    /// that the first boundary always ends a frame. With XCL's window off (`present = "off"`) only
+    /// PresentX moves it. (Tests: a test's frame when it set one – `set_for_test`, `follow_for_test`
+    /// –, else this.)
+    pub(super) fn now() -> u64 {
+        #[cfg(test)]
+        match TEST_FRAME.with(|f| f.get()) {
+            TestFrame::Fixed(n) => return n,
+            TestFrame::Follow(epoch) => return epoch.load(Ordering::Acquire),
+            TestFrame::Title => {}
+        }
+        let (shown, boundaries) = super::super::present::counters();
+        if boundaries > 0 {
+            boundaries | (1 << 63)
+        } else {
+            shown
+        }
+    }
+
+    /// `f` on this thread's waits, those of an earlier frame let go first (None: the thread ends).
+    fn with<R>(f: impl FnOnce(&mut Waits) -> R) -> Option<R> {
+        let frame = now();
+        WAITS
+            .try_with(|w| {
+                let mut w = w.try_borrow_mut().ok()?;
+                if w.frame != frame {
+                    let tid = w.tid;
+                    *w = Waits { frame, tid, waited: Duration::ZERO, pipelines: 0, without: 0, named: Vec::new(), told: false };
+                }
+                if w.tid == 0 {
+                    w.tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+                }
+                Some(f(&mut w))
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// `budget` for a wait now: what is left of this thread's frame when that is less – and whether
+    /// it is (the frame cut the wait short, or left none).
+    pub(super) fn cap(budget: Duration) -> (Duration, bool) {
+        let Some(all) = wait_frame() else { return (budget, false) };
+        with(|w| {
+            let left = all.saturating_sub(w.waited);
+            if budget > left {
+                (left, true)
+            } else {
+                (budget, false)
+            }
+        })
+        .unwrap_or((budget, false))
+    }
+
+    /// A bind of this thread waited `d` for a pipeline (with a limit: `resolve_within`) – counted
+    /// for the frame it is in now: a wait a Present ended counts for the new frame.
+    pub(super) fn waited(d: Duration) {
+        with(|w| {
+            w.waited += d;
+            w.pipelines += 1;
+            publish(w);
+        });
+    }
+
+    /// A bind of this thread went on without `p`, late from now on; `cut`: because the frame's
+    /// budget was spent or cut its wait short. A thread's frame whose budget is spent is told once –
+    /// the first of all threads' such frames, then at powers of two (`SPENT`) –, and only when the
+    /// budget spent is this frame's: a cut wait a Present ended went to the new frame (`waited`),
+    /// whose budget it has not spent.
+    pub(super) fn went_without(p: &Pending, cut: bool) {
+        let line = with(|w| {
+            w.without += 1;
+            if w.named.len() < 4 {
+                w.named.push(name(p));
+            }
+            publish(w);
+            if !cut || w.told || wait_frame().is_none_or(|all| w.waited < all) {
+                return None;
+            }
+            w.told = true;
+            static SPENT: AtomicUsize = AtomicUsize::new(0);
+            let n = SPENT.fetch_add(1, Ordering::Relaxed) + 1;
+            #[cfg(test)]
+            {
+                TOLD.with(|t| *t.borrow_mut() = Some(spent_line(w)));
+                SPENT_TOLD.with(|t| t.borrow_mut().push((n, false)));
+            }
+            spent_said(n).then(|| format!("{} (#{n})", spent_line(w)))
+        })
+        .flatten();
+        if let Some(l) = line {
+            crate::xlog_warn!("{l}");
+            #[cfg(test)]
+            SPENT_TOLD.with(|t| {
+                if let Some(last) = t.borrow_mut().last_mut() {
+                    last.1 = true;
+                }
+            });
+        }
+    }
+
+    /// The `n`th spent budget of all threads (from 1) is logged: the first, then at powers of two.
+    pub(super) fn spent_said(n: usize) -> bool {
+        n.is_power_of_two()
+    }
+
+    /// "[pso] thread 472 waited 2001 ms for 2 pipelines since the last Present,
+    /// XCL_PSO_WAIT_FRAME_MS=2000: until the next Present its binds go on without a pipeline not
+    /// built, which stays skipped until it is built; without 2 so far: 8cfa1517f0f10047 (CS, 227 KB
+    /// of DXIL), …" (the run scripts read it up to "since the last Present")
+    fn spent_line(w: &Waits) -> String {
+        format!(
+            "[pso] thread {} waited {} ms for {} pipelines since the last Present, XCL_PSO_WAIT_FRAME_MS={}: until the next Present its binds go on without a pipeline not built, which stays skipped until it is built; without {} so far: {}{}",
+            w.tid,
+            w.waited.as_millis(),
+            w.pipelines,
+            wait_frame().map_or(0, |d| d.as_millis()),
+            w.without,
+            w.named.join(", "),
+            if w.without as usize > w.named.len() { ", …" } else { "" }
+        )
+    }
+
+    /// (thread, frame, waited, pipelines waited for, went on without) of the threads whose binds
+    /// waited lately, the 64 last (`publish`)
+    static LATELY: Mutex<Vec<(u32, u64, Duration, u32, u32)>> = Mutex::new(Vec::new());
+
+    fn publish(w: &Waits) {
+        let e = (w.tid, w.frame, w.waited, w.pipelines, w.without);
+        keep(&mut LATELY.lock().unwrap_or_else(std::sync::PoisonError::into_inner), e);
+    }
+
+    /// `e` in `lately` (`LATELY`'s rule): its thread's entry replaced, else added – 64 at most, the
+    /// thread that waited in the oldest frame let go for it.
+    pub(super) fn keep(lately: &mut Vec<(u32, u64, Duration, u32, u32)>, e: (u32, u64, Duration, u32, u32)) {
+        if let Some(x) = lately.iter_mut().find(|x| x.0 == e.0) {
+            *x = e;
+            return;
+        }
+        if lately.len() >= 64 {
+            // (the thread that waited in the oldest frame)
+            if let Some(i) = lately.iter().enumerate().min_by_key(|(_, x)| x.1).map(|(i, _)| i) {
+                lately.swap_remove(i);
+            }
+        }
+        lately.push(e);
+    }
+
+    /// The threads whose binds waited for pipelines (or went on without one) in frame `frame`, the
+    /// `n` longest first: "thread 472 waited 27.5 s for 45 pipelines, thread 468 waited 2.0 s for
+    /// 3 pipelines and went on without 41" – "none" for none.
+    pub(super) fn waits_in(frame: u64, n: usize) -> String {
+        let mut v: Vec<(u32, Duration, u32, u32)> = LATELY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|x| x.1 == frame && (x.3 > 0 || x.4 > 0))
+            .map(|x| (x.0, x.2, x.3, x.4))
+            .collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        waits_text(&v[..v.len().min(n)])
+    }
+
+    /// (thread, waited, pipelines waited for, went on without) as `waits_in` says them
+    pub(super) fn waits_text(v: &[(u32, Duration, u32, u32)]) -> String {
+        if v.is_empty() {
+            return "none".into();
+        }
+        let one = |&(tid, waited, pipelines, without): &(u32, Duration, u32, u32)| {
+            let also = if without > 0 { format!(" and went on without {without}") } else { String::new() };
+            format!("thread {tid} waited {:.1} s for {pipelines} pipelines{also}", waited.as_secs_f64())
+        };
+        v.iter().map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// (tests) this thread's frame is `n` from now on
+    #[cfg(test)]
+    pub(crate) fn set_for_test(n: u64) {
+        TEST_FRAME.with(|f| f.set(TestFrame::Fixed(n)));
+    }
+
+    /// (tests) a Present: this thread's next frame
+    #[cfg(test)]
+    pub(crate) fn next_for_test() {
+        let n = now();
+        TEST_FRAME.with(|f| f.set(TestFrame::Fixed(n + 1)));
+    }
+
+    /// (tests) this thread's frame is `epoch`'s from now on: another thread moves it
+    #[cfg(test)]
+    pub(crate) fn follow_for_test(epoch: &'static AtomicU64) {
+        TEST_FRAME.with(|f| f.set(TestFrame::Follow(epoch)));
+    }
+
+    /// (tests) each spent budget this thread told so far: its number and whether its line was logged
+    #[cfg(test)]
+    pub(crate) fn spent_told_for_test() -> Vec<(usize, bool)> {
+        SPENT_TOLD.with(|t| t.borrow().clone())
+    }
+
+    /// (tests) this thread's waits in its frame: (waited, pipelines waited for, went on without, its
+    /// budget's end told)
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Duration, u32, u32, bool) {
+        with(|w| (w.waited, w.pipelines, w.without, w.told)).unwrap()
+    }
+
+    /// (tests) the thread id the waits are published under
+    #[cfg(test)]
+    pub(crate) fn tid_for_test() -> u32 {
+        with(|w| w.tid).unwrap()
+    }
+
+    /// (tests) the line this thread's last spent budget was told with
+    #[cfg(test)]
+    pub(crate) fn told_for_test() -> Option<String> {
+        TOLD.with(|t| t.borrow().clone())
+    }
+}
+
+/// (`host`'s "no Present" line) the threads whose binds waited for pipelines since the last
+/// Present, the 4 longest: "thread 472 waited 27.5 s for 45 pipelines, …" – "none" for none.
+pub fn waits_since_present() -> String {
+    frame::waits_in(frame::now(), 4)
+}
+
 /// `p` went late (once): counted and named – a big one no run built in its own line (the first
-/// 32, then every power of two), any other as before (the first 16, then powers of two).
-fn note_late(p: &Pending, budget: Duration) {
+/// 32, then every power of two), any other as before (the first 16, then powers of two), that
+/// line ending with why when its thread's frame budget cut its wait (`cut`: `budget` is what the
+/// frame left it). (The big one's line says nothing of the frame: with `XCL_PSO_WAIT_BIG_MS` 0,
+/// the default, no frame cuts its wait.)
+fn note_late(p: &Pending, budget: Duration, cut: bool) {
     if bind_as_big(p) {
         let n = WENT_LATE_BIG.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 32 || n.is_power_of_two() {
@@ -1246,10 +1568,34 @@ fn note_late(p: &Pending, budget: Duration) {
         }
     } else {
         let n = WENT_LATE.fetch_add(1, Ordering::Relaxed);
+        // (one name for the line and the tests' record of it)
+        let named = late_name(p, cut);
         if n < 16 || n.is_power_of_two() {
-            crate::xlog_warn!("D3D12.X: a pipeline still being built after {} ms: its binds go on without it until it is built ({} so far) – {}", budget.as_millis(), n + 1, name(p));
+            crate::xlog_warn!("D3D12.X: a pipeline still being built after {} ms: its binds go on without it until it is built ({} so far) – {}", budget.as_millis(), n + 1, named);
         }
+        #[cfg(test)]
+        LATE_NAMED.with(|l| *l.borrow_mut() = Some(named));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) what this thread's last `note_late` of a pipeline not big named (logged or not)
+    static LATE_NAMED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// (tests) what this thread's last `note_late` of a pipeline not big named, its why too – taken
+#[cfg(test)]
+pub(crate) fn late_named_for_test() -> Option<String> {
+    LATE_NAMED.with(|l| l.borrow_mut().take())
+}
+
+/// The pipeline `note_late` names, and – when its thread's frame budget cut its wait – why
+/// (after the name: what reads the line up to it reads it as before): "8cfa1517f0f10047 (CS, 227
+/// KB of DXIL) – its thread's frame budget (XCL_PSO_WAIT_FRAME_MS) cut the wait short".
+fn late_name(p: &Pending, cut: bool) -> String {
+    let why = if cut { " – its thread's frame budget (XCL_PSO_WAIT_FRAME_MS) cut the wait short" } else { "" };
+    format!("{}{why}", name(p))
 }
 
 fn where_built(p: &Pending) -> &'static str {
@@ -1532,6 +1878,15 @@ pub fn standin_state(pso: usize) -> Option<StandinState> {
 /// program) – a look only: unlike `resolve`, it neither notes a use nor sends a lazy build.
 pub fn program_hash(pso: usize) -> Option<u64> {
     entry(pso).map(|p| p.prog.hash).filter(|&h| h != 0)
+}
+
+/// (tests) Stand-in `standin`'s pipeline, sent to be built and never built while the test runs:
+/// a bind with a budget waits for it the whole budget, then goes on without it – no worker is held
+/// up for the other tests meanwhile. (A bind with no budget builds it here: no pipeline.)
+#[cfg(test)]
+pub(crate) fn submit_held_for_test(standin: usize, compute: bool, prog: Program) {
+    let p = Arc::new(Pending::new(standin, compute, Some(Box::new(|| 0)), true, 0, prog));
+    PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(standin, p);
 }
 
 /// (tests) `pso` is late, as after a wait past its budget.
@@ -2026,6 +2381,8 @@ pub(crate) mod lane_tests {
         let s0 = 0x7E57_A2F0usize;
         submit(s0, true, Box::new(|| 0x6262));
         let t = Instant::now();
+        // (a wait with a limit: the frame cap – XCL_PSO_WAIT_FRAME_MS, 2000 ms by default – cuts it
+        // to what this thread's frame has left)
         assert_eq!(resolve_wait_for(s0, Some(ms(3000))), 0x6262, "a small one is built by the workers meanwhile");
         assert!(t.elapsed() < ms(3000));
         gate.open();
@@ -2308,6 +2665,8 @@ pub(crate) mod lane_tests {
         submit_program(s5, true, job, false, k5, Program { hash: 0x7E57_A9A5, kind: b'C', dxil: 16 << 10, estimated: true, key: k5 });
         built::note(k5);
         go_tx.send(()).unwrap();
+        // (cut by the frame cap – XCL_PSO_WAIT_FRAME_MS, 2000 ms by default – to what this thread's
+        // frame has left after the three waits above)
         assert_eq!(resolve_wait_for(s5, Some(ms(5000))), 0x59a5);
         assert_eq!(built::misses(), 0, "sent as a small one: not judged");
         for s in done.into_iter().chain([s5]) {
@@ -2563,5 +2922,517 @@ pub(crate) mod lane_tests {
         for s in [worker, here, refused, by_build, built] {
             let _ = released(s);
         }
+    }
+}
+
+/// `XCL_PSO_WAIT_FRAME_MS` (`frame`): stand-ins 0x7A1E_0xxx, each test's own block of 0x100 (and
+/// 0x7A1E_1xxx), sent and never built while the test runs (`submit_held_for_test`: no worker held
+/// up) – but two: 0x7A1E_01B1, sent at its bind (`submit_lazy`), holds a worker on its gate (under
+/// 30 ms with the cap, about 300 ms without it), and 0x7A1E_0502 is built on the binding thread –,
+/// in a frame of the test's own (no other test's Present moves it) – but one test's, which is the
+/// title's, moved by the frame boundaries that test makes. Cap-off runs: XCL_PSO_WAIT_FRAME_MS=0,
+/// its own process.
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// a small compute program not built (`n`: its hash's last part)
+    fn small(n: u64) -> Program {
+        Program { hash: 0x7A1E_0000 + n, kind: b'C', dxil: 16 << 10, ..Default::default() }
+    }
+
+    fn late_not_built(pso: usize) -> bool {
+        standin_state(pso) == Some(StandinState { compute: true, built: false, done: false, late: true })
+    }
+
+    /// Ten pipelines whose builds do not end, bound one after another on one thread, each with a
+    /// budget of 300 ms: their waits come to XCL_PSO_WAIT_FRAME_MS (2000) at most and about that –
+    /// the wait that would pass it cut short, the binds after it going on at once (late) – where
+    /// without the cap (XCL_PSO_WAIT_FRAME_MS=0) each waits its 300 ms. The thread's waits are
+    /// published for the "no Present" line. After them a pipeline not sent yet (lazy: sent at its
+    /// first bind), its build held by a worker: its bind sends it to the workers and – the frame's
+    /// budget spent – goes on at once, late (without the cap: after its 300 ms). Stand-ins
+    /// 0x7A1E_01xx.
+    #[test]
+    fn a_threads_binds_wait_for_pipelines_no_longer_than_its_frames_budget() {
+        let each = ms(300);
+        let s: Vec<usize> = (0..10).map(|i| 0x7A1E_0101 + i).collect();
+        for (i, &x) in s.iter().enumerate() {
+            submit_held_for_test(x, true, small(0x01A1 + i as u64));
+        }
+        frame::set_for_test(0x7A1E_0100);
+        let mut took = Vec::new();
+        for &x in &s {
+            let t = Instant::now();
+            assert_eq!(resolve_wait_for(x, Some(each)), x, "not built: its stand-in");
+            took.push(t.elapsed());
+        }
+        let total: Duration = took.iter().sum();
+        let (waited, pipelines, without, told) = frame::for_test();
+        match wait_frame() {
+            Some(cap) => {
+                assert!(total <= cap + ms(50), "{total:?} in all: {took:?}");
+                assert!(total + ms(50) >= cap && waited >= cap, "waited about the budget: {total:?} ({waited:?}): {took:?}");
+                assert!(took[..5].iter().all(|&t| t + ms(5) >= each), "the first waited their budgets: {took:?}");
+                assert!(took[7..].iter().all(|&t| t < ms(30)), "the last went on at once: {took:?}");
+                assert!((6..=7).contains(&pipelines) && without == 10 && told, "({waited:?}, {pipelines}, {without}, {told})");
+            }
+            None => {
+                assert!(took.iter().all(|&t| t + ms(5) >= each), "each waited its budget: {took:?}");
+                assert!(pipelines == 10 && without == 10 && !told, "({waited:?}, {pipelines}, {without}, {told})");
+            }
+        }
+        for &x in &s {
+            assert!(late_not_built(x), "{x:#x}: late, not built");
+        }
+        // what the "no Present" line says of this thread
+        let said = frame::waits_in(0x7A1E_0100, 4);
+        let head = format!("thread {} waited {:.1} s for {pipelines} pipelines and went on without 10", frame::tid_for_test(), waited.as_secs_f64());
+        assert_eq!(said, head, "only this thread waited in its frame");
+        for &x in &s {
+            let _ = released(x);
+        }
+        // a pipeline not sent yet, its build held by the worker that takes it (until the gate opens)
+        let lazy = 0x7A1E_01B1usize;
+        let (open, gate) = mpsc::channel::<()>();
+        let job: Job = Box::new(move || {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            0
+        });
+        submit_lazy(lazy, true, job, 0);
+        assert_eq!(state_for_test(lazy).map(|st| st.1), Some(false), "not sent before its bind");
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(lazy, Some(each)), lazy, "its stand-in");
+        let after = t.elapsed();
+        assert_eq!(state_for_test(lazy).map(|st| (st.0, st.1)), Some((LANE_WORKERS, true)), "sent to the workers by its bind");
+        assert!(late_not_built(lazy), "late, not built");
+        match wait_frame() {
+            Some(_) => assert!(after < ms(30), "the frame's budget spent: at once ({after:?})"),
+            None => assert!(after + ms(5) >= each, "its budget waited ({after:?})"),
+        }
+        drop(open);
+        // (its build ends with no pipeline: no fake one to release)
+        let start = Instant::now();
+        while is_pending(lazy) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(ms(5));
+        }
+        let _ = released(lazy);
+    }
+
+    /// A thread's frame budget spent, its next bind of a pipeline not built goes on at once; after
+    /// a Present it waits again – the budget is the new frame's. Stand-ins 0x7A1E_02xx.
+    #[test]
+    fn a_threads_frame_budget_starts_again_after_a_present() {
+        let Some(cap) = wait_frame() else {
+            crate::gpu::recomp::runner::skip_config("XCL_PSO_WAIT_FRAME_MS=0: no budget a frame");
+            return;
+        };
+        let (a, b, c) = (0x7A1E_0201usize, 0x7A1E_0202usize, 0x7A1E_0203usize);
+        for (i, x) in [a, b, c].into_iter().enumerate() {
+            submit_held_for_test(x, true, small(0x02A1 + i as u64));
+        }
+        frame::set_for_test(0x7A1E_0200);
+        // the whole budget in one wait
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(a, Some(cap + ms(500))), a);
+        let first = t.elapsed();
+        assert!(first + ms(5) >= cap && first <= cap + ms(50), "cut to the frame's budget: {first:?}");
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(b, Some(ms(300))), b);
+        assert!(t.elapsed() < ms(30), "the budget spent: at once ({:?})", t.elapsed());
+        assert!(frame::for_test().3, "told");
+        frame::next_for_test();
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(c, Some(ms(300))), c);
+        let again = t.elapsed();
+        assert!(again + ms(5) >= ms(300), "a new frame: waited again ({again:?})");
+        let (waited, pipelines, without, told) = frame::for_test();
+        assert!(waited + ms(5) >= ms(300) && waited < cap && (pipelines, without, told) == (1, 1, false), "({waited:?}, {pipelines}, {without}, {told})");
+        assert!([a, b, c].into_iter().all(late_not_built));
+        for x in [a, b, c] {
+            let _ = released(x);
+        }
+    }
+
+    /// Two threads binding pipelines not built at the same time: each waits its own frame's budget –
+    /// one's waits do not use up the other's. Stand-ins 0x7A1E_03xx and 0x7A1E_04xx.
+    #[test]
+    fn two_threads_frame_budgets_are_their_own() {
+        let Some(cap) = wait_frame() else {
+            crate::gpu::recomp::runner::skip_config("XCL_PSO_WAIT_FRAME_MS=0: no budget a frame");
+            return;
+        };
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let binder = |base: usize| {
+            let both = both.clone();
+            std::thread::spawn(move || {
+                let s: Vec<usize> = (1..=10).map(|i| base + i).collect();
+                for &x in &s {
+                    submit_held_for_test(x, true, small((base & 0xFFFF) as u64 + 0xA0));
+                }
+                frame::set_for_test(base as u64);
+                both.wait();
+                let t = Instant::now();
+                for &x in &s {
+                    assert_eq!(resolve_wait_for(x, Some(ms(300))), x);
+                }
+                let took = t.elapsed();
+                let (waited, ..) = frame::for_test();
+                for &x in &s {
+                    let _ = released(x);
+                }
+                (took, waited)
+            })
+        };
+        let t = Instant::now();
+        let (one, two) = (binder(0x7A1E_0300), binder(0x7A1E_0400));
+        let (one, two) = (one.join().unwrap(), two.join().unwrap());
+        for (took, waited) in [one, two] {
+            assert!(took + ms(50) >= cap && took <= cap + ms(50) && waited >= cap, "each thread its own budget: {took:?} ({waited:?})");
+        }
+        assert!(t.elapsed() < cap + cap / 2, "at the same time: {:?}", t.elapsed());
+    }
+
+    /// With no limit a wait (XCL_PSO_WAIT_MS unset or 0) a bind waits until its pipeline is built,
+    /// as before 0023.1 – also once this thread's waits with a limit spent its frame's budget: the
+    /// pipeline built on the binding thread (however long that takes), not late, and neither the
+    /// build nor the wait counted for the frame (without the cap too). Stand-ins 0x7A1E_05xx.
+    #[test]
+    fn a_bind_with_no_limit_waits_until_built_also_once_its_frame_is_spent() {
+        let (held, slow) = (0x7A1E_0501usize, 0x7A1E_0502usize);
+        submit_held_for_test(held, true, small(0x05A1));
+        frame::set_for_test(0x7A1E_0500);
+        // a wait with a limit: the frame's whole budget (without the cap its own 300 ms)
+        let cap = wait_frame();
+        assert_eq!(resolve_wait_for(held, Some(cap.map_or(ms(300), |c| c + ms(500)))), held);
+        let spent = frame::for_test();
+        if let Some(cap) = cap {
+            assert!(spent.0 >= cap && spent.3, "the frame's budget spent and told: {spent:?}");
+        }
+        // a pipeline no worker has, bound with no limit: built here however long that takes
+        let long = ms(300);
+        submit_lazy(
+            slow,
+            true,
+            Box::new(move || {
+                std::thread::sleep(long);
+                0x7A1E_05F1
+            }),
+            0,
+        );
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(slow, None), 0x7A1E_05F1, "built here");
+        assert!(t.elapsed() >= long, "however long that took ({:?})", t.elapsed());
+        assert_eq!(state_for_test(slow).map(|st| st.0), Some(LANE_HERE));
+        assert_eq!(standin_state(slow).map(|st| (st.built, st.late)), Some((true, false)), "built, not late");
+        assert_eq!(frame::for_test(), spent, "the frame's waits as they were: the build and its wait not counted");
+        let _ = released(held);
+        // (built: no release of the test's fake pipeline)
+        let _ = released(slow);
+    }
+
+    /// What the "no Present" line says of the threads that waited in a frame: those of that frame
+    /// only, the longest first, at most `n` (4 in the line's clause, `waits_since_present`), "and went
+    /// on without" only when they did; "none" for none; the line a thread's spent budget is told with
+    /// names the pipelines it went on without; a pipeline's late line names it, with why when the
+    /// frame's budget cut its wait.
+    #[test]
+    fn the_waits_of_a_frame_are_said_the_longest_first() {
+        let v = [(472u32, ms(27_500), 45u32, 0u32), (468, ms(2_000), 3, 41)];
+        assert_eq!(frame::waits_text(&v), "thread 472 waited 27.5 s for 45 pipelines, thread 468 waited 2.0 s for 3 pipelines and went on without 41");
+        assert_eq!(frame::waits_text(&[]), "none");
+        assert_eq!(frame::waits_in(0x7A1E_0600, 4), "none", "nobody waited in this frame");
+        // the line of a spent budget, with five pipelines gone on without (four named)
+        frame::set_for_test(0x7A1E_0600);
+        let s: Vec<usize> = (1..=5).map(|i| 0x7A1E_0600 + i).collect();
+        for (i, &x) in s.iter().enumerate() {
+            submit_held_for_test(x, true, small(0x06A1 + i as u64));
+        }
+        if let Some(cap) = wait_frame() {
+            // the whole budget in the first wait; the next four at once – the second the first the
+            // frame's budget made go on without its pipeline (its late line says so, the first's not)
+            assert_eq!(resolve_wait_for(s[0], Some(cap)), s[0]);
+            assert_eq!(late_named_for_test().as_deref(), Some("000000007a1e06a1 (CS, 16 KB of DXIL)"), "its own budget waited: no why");
+            for (k, &x) in s[1..].iter().enumerate() {
+                assert_eq!(resolve_wait_for(x, Some(ms(300))), x);
+                assert_eq!(
+                    late_named_for_test(),
+                    Some(format!("000000007a1e06a{} (CS, 16 KB of DXIL) – its thread's frame budget (XCL_PSO_WAIT_FRAME_MS) cut the wait short", k + 2)),
+                    "the frame's budget left it no wait: why"
+                );
+            }
+            let (waited, pipelines, without, told) = frame::for_test();
+            assert!(waited >= cap && (pipelines, without, told) == (1, 5, true), "({waited:?}, {pipelines}, {without}, {told})");
+            let tid = frame::tid_for_test();
+            assert_eq!(
+                frame::told_for_test().as_deref(),
+                Some(format!(
+                    "[pso] thread {tid} waited {} ms for 1 pipelines since the last Present, XCL_PSO_WAIT_FRAME_MS={}: until the next Present its binds go on without a pipeline not built, which stays skipped until it is built; without 2 so far: 000000007a1e06a1 (CS, 16 KB of DXIL), 000000007a1e06a2 (CS, 16 KB of DXIL)",
+                    waited.as_millis(),
+                    cap.as_millis()
+                ))
+                .as_deref()
+            );
+            let said = frame::waits_in(0x7A1E_0600, 4);
+            assert_eq!(said, format!("thread {tid} waited {:.1} s for 1 pipelines and went on without 5", waited.as_secs_f64()));
+        }
+        // a late line itself – the log's text, kept on this thread (`log::kept`) – names what the
+        // record names, the why at its end when the frame's budget cut the wait. It is logged for
+        // the first 16 pipelines gone late of all threads, then at powers of two: made again until
+        // one of this thread's is.
+        let p = entry(s[1]).unwrap();
+        for (cut, why) in [(false, ""), (true, " – its thread's frame budget (XCL_PSO_WAIT_FRAME_MS) cut the wait short")] {
+            let kept = crate::log::kept::keep();
+            let line = (0..4096)
+                .find_map(|_| {
+                    note_late(&p, ms(300), cut);
+                    kept.take().into_iter().find(|l| l.starts_with("D3D12.X: a pipeline still being built after "))
+                })
+                .expect("a late line due within 4096");
+            let head = "D3D12.X: a pipeline still being built after 300 ms: its binds go on without it until it is built (";
+            let tail = format!(" so far) – 000000007a1e06a2 (CS, 16 KB of DXIL){why}");
+            let n = line.strip_prefix(head).and_then(|l| l.strip_suffix(tail.as_str())).and_then(|n| n.parse::<usize>().ok());
+            assert!(n.is_some_and(|n| n <= 16 || (n - 1).is_power_of_two()), "the late line, cut {cut}: {line}");
+            assert_eq!(late_named_for_test(), Some(format!("000000007a1e06a2 (CS, 16 KB of DXIL){why}")), "the record names what the line names");
+        }
+        drop(p);
+        for &x in &s {
+            let _ = released(x);
+        }
+        // only the threads of that frame, the longest first, at most n: six threads alive at once
+        // (their ids apart), five of them in frame 0x7A1E_0680 and the longest in the next
+        let all = Arc::new(std::sync::Barrier::new(7));
+        let (tx, rx) = mpsc::channel();
+        let threads: Vec<_> = [(0x7A1E_0680u64, 300u64), (0x7A1E_0680, 500), (0x7A1E_0680, 100), (0x7A1E_0680, 400), (0x7A1E_0680, 200), (0x7A1E_0681, 900)]
+            .into_iter()
+            .map(|(f, w)| {
+                let (all, tx) = (all.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    frame::set_for_test(f);
+                    frame::waited(ms(w));
+                    tx.send((w, frame::tid_for_test())).unwrap();
+                    // (published; then held until the look is done)
+                    all.wait();
+                    all.wait();
+                })
+            })
+            .collect();
+        all.wait();
+        let tids: HashMap<u64, u32> = rx.iter().take(6).collect();
+        let said = frame::waits_in(0x7A1E_0680, 4);
+        // (the "no Present" line's clause in that frame: its 4 longest too)
+        frame::set_for_test(0x7A1E_0680);
+        let since = waits_since_present();
+        all.wait();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let longest: Vec<String> = [500u64, 400, 300, 200].iter().map(|w| format!("thread {} waited {:.1} s for 1 pipelines", tids[w], *w as f64 / 1000.0)).collect();
+        assert_eq!(said, longest.join(", "), "that frame's threads only, the 4 longest, the longest first");
+        assert_eq!(since, said, "waits_since_present in that frame: its 4 longest");
+    }
+
+    /// With no frame of the test's own a thread's frame is the title's (`frame::now`: the frame
+    /// boundaries, `present::counters`): its budget spent, a frame boundary as the title's PresentX
+    /// makes one starts it again. (No other test makes one; another's would only start this
+    /// thread's budget again sooner.) Stand-ins 0x7A1E_07xx.
+    #[test]
+    fn a_threads_frame_budget_starts_again_at_the_titles_next_frame_boundary() {
+        let Some(cap) = wait_frame() else {
+            crate::gpu::recomp::runner::skip_config("XCL_PSO_WAIT_FRAME_MS=0: no budget a frame");
+            return;
+        };
+        let (a, b, c) = (0x7A1E_0701usize, 0x7A1E_0702usize, 0x7A1E_0703usize);
+        for (i, x) in [a, b, c].into_iter().enumerate() {
+            submit_held_for_test(x, true, small(0x07A1 + i as u64));
+        }
+        // (a boundary first: from then on the frame is the boundaries', not the frames shown)
+        super::super::present::boundary_for_test();
+        let first_frame = frame::now();
+        assert_eq!(first_frame >> 63, 1, "a frame of the boundaries: {first_frame:#x}");
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(a, Some(cap + ms(500))), a);
+        let first = t.elapsed();
+        assert!(first + ms(5) >= cap && first <= cap + ms(50), "cut to the frame's budget: {first:?}");
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(b, Some(ms(300))), b);
+        assert!(t.elapsed() < ms(30), "the budget spent: at once ({:?})", t.elapsed());
+        assert!(frame::for_test().3, "told");
+        super::super::present::boundary_for_test();
+        assert_ne!(frame::now(), first_frame, "the boundary ended the frame");
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(c, Some(ms(300))), c);
+        let again = t.elapsed();
+        assert!(again + ms(5) >= ms(300), "the next frame: waited again ({again:?})");
+        let (waited, pipelines, without, told) = frame::for_test();
+        assert!(waited + ms(5) >= ms(300) && waited < cap && (pipelines, without, told) == (1, 1, false), "({waited:?}, {pipelines}, {without}, {told})");
+        assert!([a, b, c].into_iter().all(late_not_built));
+        for x in [a, b, c] {
+            let _ = released(x);
+        }
+    }
+
+    /// A wait cut to what is left of the frame's budget, during which the frame ends (a Present, on
+    /// another thread), counts for the new frame: there the budget is not spent – no spent line,
+    /// not told, the frame's waits that one wait – and the new frame's own budget, once spent, is
+    /// told with its waits. Stand-ins 0x7A1E_08xx.
+    #[test]
+    fn a_cut_wait_a_present_ends_counts_for_the_new_frame_and_tells_nothing() {
+        let Some(cap) = wait_frame() else {
+            crate::gpu::recomp::runner::skip_config("XCL_PSO_WAIT_FRAME_MS=0: no budget a frame");
+            return;
+        };
+        static EPOCH: AtomicU64 = AtomicU64::new(0x7A1E_0800);
+        frame::follow_for_test(&EPOCH);
+        let (a, b, c) = (0x7A1E_0801usize, 0x7A1E_0802usize, 0x7A1E_0803usize);
+        for (i, x) in [a, b, c].into_iter().enumerate() {
+            submit_held_for_test(x, true, small(0x08A1 + i as u64));
+        }
+        // most of the budget in one wait; the next cut to the 600 ms left, 150 ms into which a
+        // Present ends the frame
+        let rest = ms(600);
+        assert_eq!(resolve_wait_for(a, Some(cap - rest)), a);
+        assert!(!frame::for_test().3, "not spent yet");
+        let (go, went) = mpsc::channel::<()>();
+        let presenter = std::thread::spawn(move || {
+            went.recv().unwrap();
+            std::thread::sleep(ms(150));
+            EPOCH.fetch_add(1, Ordering::AcqRel);
+            Instant::now()
+        });
+        go.send(()).unwrap();
+        let t = Instant::now();
+        assert_eq!(resolve_wait_for(b, Some(ms(1000))), b);
+        let end = Instant::now();
+        let took = end - t;
+        let presented = presenter.join().unwrap();
+        assert!(presented > t && presented < end, "the Present came during the cut wait ({:?} into it, which took {took:?})", presented.saturating_duration_since(t));
+        assert!(took + ms(50) >= rest && took <= rest + ms(50), "cut to what was left: {took:?}");
+        let (waited, pipelines, without, told) = frame::for_test();
+        assert!(waited + ms(50) >= rest && waited < cap && (pipelines, without, told) == (1, 1, false), "the new frame: that wait only, not told ({waited:?}, {pipelines}, {without}, {told})");
+        assert_eq!(frame::told_for_test(), None, "no spent line");
+        // the new frame's own budget, spent, is told
+        assert_eq!(resolve_wait_for(c, Some(cap + ms(500))), c);
+        let (waited, pipelines, without, told) = frame::for_test();
+        assert!(waited >= cap && (pipelines, without, told) == (2, 2, true), "({waited:?}, {pipelines}, {without}, {told})");
+        let line = frame::told_for_test().unwrap_or_default();
+        assert!(line.contains(&format!(" waited {} ms for 2 pipelines since the last Present", waited.as_millis())), "{line}");
+        for x in [a, b, c] {
+            let _ = released(x);
+        }
+    }
+
+    /// The line a spent budget is told with is logged the first time of all and from then on at
+    /// powers of two (`frame::spent_said`; the numbers are shared with the other tests' threads):
+    /// this thread's budgets spent frame after frame are each told once, and each told one is logged
+    /// exactly when its number is due – written, not only recorded: with the log file held, another
+    /// thread whose spent budget's line is due waits for the file. Stand-ins and frames 0x7A1E_1xxx.
+    #[test]
+    fn a_spent_budget_is_logged_the_first_time_then_at_powers_of_two() {
+        assert!(frame::spent_said(1) && frame::spent_said(2) && !frame::spent_said(3) && frame::spent_said(4), "the first, the second, the fourth");
+        assert!((5..8).chain(9..16).chain(17..32).all(|n| !frame::spent_said(n)) && [8, 16, 32, 1024].into_iter().all(frame::spent_said));
+        let Some(cap) = wait_frame() else {
+            crate::gpu::recomp::runner::skip_config("XCL_PSO_WAIT_FRAME_MS=0: no budget a frame");
+            return;
+        };
+        // each frame: its budget waited, then a bind that goes on at once – told – until one told
+        // line was logged and one not
+        let mut s = Vec::new();
+        for i in 0..0x400u64 {
+            let x = 0x7A1E_1000 + i as usize;
+            submit_held_for_test(x, true, small(0x1000 + i));
+            s.push(x);
+            frame::set_for_test(0x7A1E_1000 + i);
+            frame::waited(cap);
+            assert_eq!(resolve_wait_for(x, Some(ms(300))), x);
+            let told = frame::spent_told_for_test();
+            if told.iter().any(|t| t.1) && told.iter().any(|t| !t.1) {
+                break;
+            }
+        }
+        let told = frame::spent_told_for_test();
+        assert_eq!(told.len(), s.len(), "each frame's budget told once: {told:?}");
+        assert!(told.windows(2).all(|w| w[0].0 < w[1].0), "numbered one after another: {told:?}");
+        assert!(told.iter().any(|t| t.1) && told.iter().any(|t| !t.1), "logged and not logged both seen: {told:?}");
+        for &(n, logged) in &told {
+            assert_eq!(logged, frame::spent_said(n), "#{n}: logged when due, only then");
+        }
+        // a due line is written, not only recorded (`SPENT_TOLD` is set next to the write): with the
+        // log file held by this thread, another thread's spent budget whose line is due waits for the
+        // file in went_without until it is let go (~10 ms) – a budget not due goes on, and is not
+        // looked at (a thread put off by the system would look the same)
+        let p = entry(*s.last().unwrap()).unwrap();
+        let (ask, asked) = mpsc::channel::<u64>();
+        let (back, came) = mpsc::channel::<Option<(usize, bool)>>();
+        let teller = std::thread::spawn(move || {
+            while let Ok(i) = asked.recv() {
+                frame::set_for_test(0x7A1E_1800 + i);
+                frame::waited(cap);
+                frame::went_without(&p, true);
+                let _ = back.send(frame::spent_told_for_test().last().copied());
+            }
+        });
+        let mut due = None;
+        for i in 0..0x800u64 {
+            let file = crate::log::soon_test::hold_file();
+            ask.send(i).unwrap();
+            let at_once = came.recv_timeout(ms(10)).ok();
+            drop(file);
+            let waited = at_once.is_none();
+            if let Some((n, true)) = at_once.unwrap_or_else(|| came.recv().unwrap()) {
+                due = Some((n, waited));
+                break;
+            }
+        }
+        drop(ask);
+        teller.join().unwrap();
+        let (n, waited) = due.expect("a spent budget's line due within 0x800 frames");
+        assert!(waited, "#{n}: its line written – its went_without waited for the log file");
+        for x in s {
+            let _ = released(x);
+        }
+    }
+
+    /// The "no Present" line's clause (`waits_since_present`) names the threads that waited in
+    /// the frame its caller is in: none yet, then this thread after its wait – and nobody after a
+    /// Present. Frame 0x7A1E_0B00.
+    #[test]
+    fn waits_since_present_names_who_waited_in_the_frame_now() {
+        frame::set_for_test(0x7A1E_0B00);
+        assert_eq!(waits_since_present(), "none", "nobody waited in this frame yet");
+        frame::waited(ms(300));
+        assert_eq!(waits_since_present(), format!("thread {} waited 0.3 s for 1 pipelines", frame::tid_for_test()));
+        frame::next_for_test();
+        assert_eq!(waits_since_present(), "none", "a Present: nobody waited since");
+    }
+
+    /// The threads the "no Present" line can name are kept 64 at most (`frame::keep`, `LATELY`'s
+    /// rule), the oldest frame's let go: 65 threads waiting one after another, each in a frame after
+    /// the one before's – 64 kept, among them the newest frame's, not the oldest's; a thread kept that
+    /// waits again has its entry replaced. (On a table of the test's own: the 65 in `LATELY` itself
+    /// let go the other frame tests' threads while those looked – their frames are older.)
+    #[test]
+    fn the_threads_kept_for_the_no_present_line_are_64_the_oldest_frame_let_go() {
+        let mut lately = Vec::new();
+        let entry = |i: u64| (0x7A1E_0D00 + i as u32, 0x7A1E_0C00 + i, ms(i), 1u32, 0u32);
+        for i in 0..65 {
+            frame::keep(&mut lately, entry(i));
+        }
+        assert_eq!(lately.len(), 64, "64 kept");
+        assert!(lately.contains(&entry(64)), "the newest frame's thread kept");
+        assert!(!lately.iter().any(|e| e.0 == entry(0).0), "the oldest frame's thread let go");
+        assert!((1..65).all(|i| lately.contains(&entry(i))), "the others kept");
+        // a thread kept waits again: its entry replaced, none let go
+        let again = (entry(1).0, 0x7A1E_0C41, ms(7), 2, 1);
+        frame::keep(&mut lately, again);
+        assert_eq!(lately.len(), 64);
+        assert!(lately.contains(&again) && !lately.contains(&entry(1)) && lately.contains(&entry(2)), "replaced in place");
+        // a new one lets go the oldest frame's now (thread 2's)
+        frame::keep(&mut lately, entry(65));
+        assert!(lately.contains(&entry(65)) && !lately.iter().any(|e| e.0 == entry(2).0) && lately.contains(&again), "the oldest let go");
     }
 }
