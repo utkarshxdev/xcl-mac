@@ -1450,6 +1450,20 @@ unsafe fn place_console_texture(this: *mut c_void, desc: usize, state: usize, cl
     let align = (align as usize).max(0x1_0000);
     let bytes = (size as usize).div_ceil(align) * align;
     if u.size().saturating_sub(u.used()) < bytes + COHERENT_KEPT {
+        // (refused for the window's headroom: the caller makes a PC texture of its own, whose texels
+        // the title's CPU writes do not reach – with 0023.2's 256-MiB window a refusal from 128 MiB
+        // in use less the texture's size; the first 8 said, then at 16, 32, …)
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+        let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            crate::xlog_warn!(
+                "D3D12.X: a committed texture of {} KB not placed in the coherent window ({} of {} MB in use, {} MB kept for readback heaps): a PC texture of its own, which the title's CPU writes do not reach (#{n})",
+                bytes >> 10,
+                u.used() >> 20,
+                u.size() >> 20,
+                COHERENT_KEPT >> 20
+            );
+        }
         return None;
     }
     let p = u.alloc(bytes, align)? as usize;
@@ -2356,11 +2370,26 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     }
     let step = if d0.sampler { SAMPLER_SLOT } else { SLOT } as u64;
     for k in 0..n as u64 {
-        if let (Some(d), Some(s)) = (slot(dst + k * step), slot(src + k * step)) {
+        let (d, s) = (slot(dst + k * step), slot(src + k * step));
+        if let (Some(d), Some(s)) = (d, s) {
             copy_words(&s, &d);
+        }
+        // (the view census: both PC descriptors of the slot were copied above, in the title's heap
+        // and then in the shared heap)
+        if let Some(d) = d {
+            super::console_heap::note_copied_view(&d, s.as_ref());
         }
     }
     true
+}
+
+/// Descriptors of `n` ranges of `sizes` (null: one each) – the view census's count of copies
+/// outside the console heaps.
+unsafe fn descriptors_in(n: u32, sizes: *const u32) -> u64 {
+    if sizes.is_null() {
+        return u64::from(n);
+    }
+    (0..n as usize).map(|r| u64::from(*sizes.add(r))).sum()
 }
 
 /// `XCL_TRACE_FRAME`: the device's descriptor copies (first few, and a count)
@@ -2394,6 +2423,9 @@ unsafe extern "system" fn dev_copy_descriptors_simple_x(this: *mut c_void, n: u3
     }
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
     f(this, n, dst, src, ty);
+    if ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32 {
+        super::view_census::note_outside(u64::from(n));
+    }
 }
 
 /// #23 CopyDescriptors(dst ranges, src ranges, type): range by range over console slots.
@@ -2411,7 +2443,12 @@ unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, nd: u32, dst
         }
         type F = unsafe extern "system" fn(*mut c_void, u32, *const u64, *const u32, u32, *const u64, *const u32, u32);
         let f: F = std::mem::transmute(orig_fn(this, 23));
-        return f(this, nd, dsts, dsizes, ns, srcs, ssizes, ty);
+        f(this, nd, dsts, dsizes, ns, srcs, ssizes, ty);
+        // (a copy between PC heaps that are not console heaps: outside the view census's map)
+        if ty == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32 && super::view_census::names().is_some() {
+            super::view_census::note_outside(descriptors_in(nd, dsizes));
+        }
+        return;
     }
     // every descriptor as (dst, src) handle, ranges walked in step
     let step = if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32 { SAMPLER_SLOT } else { SLOT } as u64;
@@ -2570,7 +2607,11 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
         }
     }
     let desc = copy.as_ref().map_or(desc, |c| c as *const _);
-    let Some(slot) = super::console_heap::slot(cpu) else { return f(this, res, desc, cpu) };
+    let Some(slot) = super::console_heap::slot(cpu) else {
+        f(this, res, desc, cpu);
+        // (a PC heap that is not a console heap: outside the view census's map)
+        return super::view_census::note_outside(1);
+    };
     // Raytracing acceleration structure SRV (pResource == NULL, Location == console GPU VA):
     // translated shaders read BVH nodes from UMA (`bvh_intersect`), never from a PC DXR SRV,
     // so write the RDNA2 BVH descriptor directly and skip forwarding the console VA to PC.
@@ -2593,6 +2634,8 @@ unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, 
     {
         let _xcl_api = crate::waitwatch::api("real::dev_create_srv_x: the PC's CreateShaderResourceView");
         f(this, res, desc, slot.pc_srv);
+        // (the view census: what the SRV just made names – a buffer, or none for a null view)
+        super::console_heap::note_pc_view(&slot, false, res as usize);
     }
     {
         let _xcl_api = crate::waitwatch::api("real::dev_create_srv_x: console_heap::publish");
@@ -2668,22 +2711,43 @@ fn cube_as_cube_array(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<D3D12_SHADE
     })
 }
 
+/// A views-by-address texture (`resource_at`): the resource (0: it could not be made) and how
+/// `device_x::create_placed_resource_x` made it (None: not known – the view census is off, or the
+/// creation said nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ViewTexture {
+    pub res: usize,
+    pub made: Option<super::device_x::MadeAs>,
+}
+
+/// (address, the PC part of a resource desc) of a view by address
+type MadeKey = (u64, [u8; 0x38]);
+/// the textures views by address named (`resource_at`): MADE holds the only reference to each
+static MADE: Mutex<Option<HashMap<MadeKey, ViewTexture>>> = Mutex::new(None);
+/// inserts into MADE that replaced a texture another thread made for the same view at the same
+/// time (`resource_at`'s look-up and insert are two lock sections): that one lives on outside MADE
+static MADE_REPLACED: AtomicU64 = AtomicU64::new(0);
+
 /// The texture a view by address describes: `desc` (a resource desc) placed at `va`, made once
 /// per address and desc – titles make views of the same memory again and again.
 unsafe fn resource_at(this: *mut c_void, desc: *const u8, va: u64) -> *mut c_void {
-    type Key = (u64, [u8; 0x38]);
-    static MADE: Mutex<Option<HashMap<Key, usize>>> = Mutex::new(None);
     if desc.is_null() || va == 0 || !crate::gpu::shader::readable(desc as usize, 0x38) {
         return std::ptr::null_mut();
     }
     // the PC part of the desc; the flags (@0x30) are its last dword, padding follows
     let mut x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
     x[0x34..].fill(0);
-    if let Some(&r) = MADE.lock().unwrap().get_or_insert_with(HashMap::new).get(&(va, x)) {
-        return r as *mut c_void;
+    if let Some(v) = MADE.lock().unwrap().get_or_insert_with(HashMap::new).get(&(va, x)) {
+        return v.res as *mut c_void;
     }
     let mut r = std::ptr::null_mut();
+    // (the view census: how the creation made it – none left from an earlier one on this thread)
+    let census = super::view_census::on();
+    if census {
+        let _ = super::device_x::take_last_made();
+    }
     let hr = super::device_x::with_source(super::device_x::Source::ViewAt, || super::device_x::create_placed_resource_x(this, va, x.as_ptr(), 0, std::ptr::null(), &ID3D12Resource::IID as *const _ as *const GUID, &mut r));
+    let made = if census { super::device_x::take_last_made() } else { None };
     if hr < 0 || r.is_null() {
         static N: AtomicU64 = AtomicU64::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -2691,8 +2755,55 @@ unsafe fn resource_at(this: *mut c_void, desc: *const u8, va: u64) -> *mut c_voi
         }
         r = std::ptr::null_mut();
     }
-    MADE.lock().unwrap().get_or_insert_with(HashMap::new).insert((va, x), r as usize);
+    if insert_made(MADE.lock().unwrap().get_or_insert_with(HashMap::new), (va, x), ViewTexture { res: r as usize, made }) {
+        MADE_REPLACED.fetch_add(1, Ordering::Relaxed);
+    }
     r
+}
+
+/// A views-by-address texture `v` put in MADE (`m`) at `key` (`resource_at`): whether it replaced one
+/// that another thread made for the same view at the same time – one that could be made (`res` not
+/// 0), alive outside MADE from then on (`MADE_REPLACED`).
+fn insert_made(m: &mut HashMap<MadeKey, ViewTexture>, key: MadeKey, v: ViewTexture) -> bool {
+    m.insert(key, v).is_some_and(|w| w.res != 0)
+}
+
+/// (tests) `resource_at`: the texture a view by address of `desc` at `va` describes, made once
+#[cfg(test)]
+pub(super) unsafe fn resource_at_for_test(this: *mut c_void, desc: *const u8, va: u64) -> *mut c_void {
+    resource_at(this, desc, va)
+}
+
+/// (tests) MADE's entry for a view by address at `va` of `desc` (its PC part: bytes 0x34.. zero)
+#[cfg(test)]
+pub(super) fn made_for_test(va: u64, desc: &[u8; 0x38]) -> Option<ViewTexture> {
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&(va, *desc)).copied())
+}
+
+/// The views-by-address textures (MADE's values) into `out`, copied under MADE's lock (the view
+/// census, off the title's threads).
+pub(super) fn view_textures(out: &mut Vec<ViewTexture>) {
+    if let Some(m) = MADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        out.extend(m.values().copied());
+    }
+}
+
+/// Textures made for views by address that a second thread's insert for the same view replaced in
+/// MADE (alive, outside it) so far.
+pub(super) fn made_replaced() -> u64 {
+    MADE_REPLACED.load(Ordering::Relaxed)
+}
+
+/// (tests) MADE's entry for a view by address at `va` of `desc` (its PC part: bytes 0x34.. zero)
+/// set – None: taken out.
+#[cfg(test)]
+pub(super) fn set_made_for_test(va: u64, desc: &[u8; 0x38], v: Option<ViewTexture>) {
+    let mut g = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    match v {
+        Some(v) => m.insert((va, *desc), v),
+        None => m.remove(&(va, *desc)),
+    };
 }
 
 /// device #34 MakeResident(count, objects) as the PC's (counted; lazy title textures left out).
@@ -2833,8 +2944,14 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
             f(this, res, counter, desc, at)
         }
     };
-    let Some(slot) = super::console_heap::slot(cpu) else { return pc_uav(cpu) };
+    let Some(slot) = super::console_heap::slot(cpu) else {
+        pc_uav(cpu);
+        // (a PC heap that is not a console heap: outside the view census's map)
+        return super::view_census::note_outside(1);
+    };
     pc_uav(slot.pc_uav);
+    // (the view census: what the UAV just made names – none for the null view)
+    super::console_heap::note_pc_view(&slot, true, if no_uav { 0 } else { res as usize });
     super::console_heap::publish(&slot, true);
     super::console_heap::note_resource(&slot, res as usize);
     let Some(r) = ID3D12Resource::from_raw_borrowed(&res) else {
@@ -2879,6 +2996,7 @@ unsafe extern "system" fn dev_create_uav_x(this: *mut c_void, res: *mut c_void, 
         }
         let g: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
         g(this, res, &srv, slot.pc_srv);
+        super::console_heap::note_pc_view(&slot, false, res as usize);
         super::console_heap::publish(&slot, false);
     }
     let (w, h) = ((w >> mip).max(1), (h >> mip).max(1));
@@ -3757,6 +3875,10 @@ pub fn end_title(code: u32) -> ! {
             windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
         });
         let watchdog = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(0);
+        // what the pipelines came to, and the programs whose work was skipped most (the counts and
+        // a sorted copy of the skips' table, on the heap: said once the watchdog is armed, so a log
+        // write that blocks is covered too)
+        crate::xlog_info!("{}", super::pso_async::end_line());
         crate::log::flush();
         // the title's threads stop first: with its fences at the maximum a running title thinks
         // the GPU is done and resets command allocators the GPU still runs (Fortnite: a device
@@ -4360,17 +4482,52 @@ static BIG_COMPILES: Slots = Slots { n: Mutex::new(0), cv: std::sync::Condvar::n
 
 /// Before a big driver compile in the background: until 3 GB of commit are free (each takes
 /// ~1.5 GB; the title loading next to it must not run out – no minute's grace as for DXC).
-/// (Wine's commit figures on a Mac: 7.5 GB available at GTA VI's world load, run 64.)
+/// (Wine's commit figures on a Mac: 7.5 GB available at GTA VI's world load, run 64.) Its waits
+/// are counted by lane (`COMMIT_WAITS`): the big lane's threads or the other pipeline threads –
+/// workers and those building ahead, whose big compiles (ones the ledger knew) wait here too.
 fn wait_for_commit() {
+    let big_lane = std::thread::current().name().is_some_and(|n| n.starts_with("xcl-pso-big-"));
+    wait_for_commit_in(&COMMIT_WAITS[usize::from(!big_lane)], available_commit, std::time::Duration::from_millis(200));
+}
+
+/// Big compiles' waits for commit (`wait_for_commit`), [the big lane's, the other pipeline
+/// threads'] – each: waits begun, ms waited (nap by nap: a wait under way counts what it slept
+/// so far), waiting now. Run 66 had no line of them (PP3: the queue line, `commit_waits`).
+static COMMIT_WAITS: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// (`pso_async`'s queue line) `COMMIT_WAITS`: [big lane, other pipeline threads] × (waits begun,
+/// ms waited, waiting now)
+pub(super) fn commit_waits() -> [[u64; 3]; 2] {
+    COMMIT_WAITS.each_ref().map(|w| w.each_ref().map(|n| n.load(Ordering::Relaxed)))
+}
+
+/// Wine's commit available now (None: not told).
+fn available_commit() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    loop {
-        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 || m.ullAvailPageFile >= 3 << 30 {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
+}
+
+/// `wait_for_commit` with the commit available from `available` (None: not told – no wait) and
+/// naps of `nap`, counted in `counts` (`COMMIT_WAITS`' layout): back at once with 3 GiB or more,
+/// else a wait begun, nap after nap until there is.
+pub(super) fn wait_for_commit_in(counts: &[AtomicU64; 3], mut available: impl FnMut() -> Option<u64>, nap: std::time::Duration) {
+    let enough = |n: Option<u64>| n.is_none_or(|n| n >= 3 << 30);
+    if enough(available()) {
+        return;
     }
+    counts[0].fetch_add(1, Ordering::Relaxed);
+    counts[2].fetch_add(1, Ordering::Relaxed);
+    loop {
+        let t = std::time::Instant::now();
+        std::thread::sleep(nap);
+        counts[1].fetch_add(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if enough(available()) {
+            break;
+        }
+    }
+    counts[2].fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Whether a driver compile of a big program (`big`, no blob of an earlier build: `uncached`) on
@@ -4567,6 +4724,9 @@ unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_voi
     if commit {
         wait_for_commit();
     }
+    // (a worker's turn at a big compute pipeline of the queue's first tier ends past the wait: one
+    // worker at a time waits for commit, `pso_async::Workers`)
+    super::pso_async::commit_wait_over();
     let clock = super::pso_async::driver_clock();
     let mut hr = finish_pso(this, f, &copy as *const _ as *const c_void, riid, ppv);
     if hr < 0 && cached.is_some() {
@@ -5090,14 +5250,27 @@ enum OwnedDesc {
 
 unsafe impl Send for OwnedDesc {}
 
-/// A hash of a pipeline's shaders in their order (never 0): what `pso_async` knows a used
-/// pipeline by in the next run.
-fn shaders_key(blobs: &[Vec<u8>]) -> u64 {
+/// `fnv64` of each of a pipeline's shaders, in their order: the parts of its key (`key_of`), and
+/// what `program_of` names its VS and PS by (each shader hashed once: a title makes tens of
+/// thousands of pipelines while it loads, a pixel shader of 16 – 24 KB each).
+fn shader_hashes(blobs: &[Vec<u8>]) -> Vec<u64> {
+    blobs.iter().map(|b| crate::gpu::shader::fnv64(b)).collect()
+}
+
+/// A hash of a pipeline's shaders in their order (never 0), from their `shader_hashes`: what
+/// `pso_async` knows a used pipeline by in the next run.
+fn key_of(hashes: &[u64]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in blobs {
-        h = (h ^ crate::gpu::shader::fnv64(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    for &x in hashes {
+        h = (h ^ x).wrapping_mul(0x0000_0100_0000_01b3);
     }
     h | 1
+}
+
+/// (tests) `key_of` the shaders `blobs`
+#[cfg(test)]
+fn shaders_key(blobs: &[Vec<u8>]) -> u64 {
+    key_of(&shader_hashes(blobs))
 }
 
 #[cfg(test)]
@@ -5112,15 +5285,35 @@ mod shaders_key_tests {
         assert_ne!(key, super::shaders_key(&[a, vec![4u8, 6]]));
         assert_ne!(super::shaders_key(&[]), 0);
     }
+
+    /// The key of a pipeline's shaders is what it was before 0023.2 (the files `used-pipelines.txt`
+    /// and `built-pipelines-*.txt` of earlier runs hold such keys): the fold over the shaders'
+    /// `fnv64`s as it was written then.
+    #[test]
+    fn the_key_of_a_pipelines_shaders_is_the_one_earlier_runs_wrote() {
+        let before = |blobs: &[Vec<u8>]| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for b in blobs {
+                h = (h ^ crate::gpu::shader::fnv64(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h | 1
+        };
+        let sets: [Vec<Vec<u8>>; 4] = [vec![], vec![vec![7u8; 3020]], vec![vec![1u8, 2, 3], vec![9u8; 20_000]], vec![vec![0u8], vec![1u8], vec![2u8; 5]]];
+        for blobs in &sets {
+            assert_eq!(super::key_of(&super::shader_hashes(blobs)), before(blobs));
+            assert_eq!(super::shaders_key(blobs), before(blobs));
+        }
+    }
 }
 
 impl OwnedDesc {
-    fn shaders_key(&self) -> u64 {
-        shaders_key(match self {
+    /// its shaders' copies, in their order
+    fn blobs(&self) -> &[Vec<u8>] {
+        match self {
             OwnedDesc::Compute(_, b) => b,
             OwnedDesc::Graphics(_, b, ..) => b,
             OwnedDesc::Stream(_, _, b, _) => b,
-        })
+        }
     }
 
     fn ptr(&self) -> *const c_void {
@@ -5247,26 +5440,86 @@ unsafe fn standin_stream(this: *mut c_void, f: PsoFn, desc: *const c_void, riid:
     finish_pso(this, f, new_desc.as_ptr() as *const c_void, riid, ppv)
 }
 
+/// The split flags of the translations of `this`'s pipelines – (compute: `wave32_only`, graphics:
+/// `graphics_wave32`) – asked of the driver once a device: `program_of` names every pipeline's
+/// translations by them, and a title makes tens of thousands of pipelines on one device. Unknown
+/// device: assume so (both, as the two do).
+fn wave_splits(this: *mut c_void) -> (bool, bool) {
+    if this.is_null() {
+        return (true, true);
+    }
+    // the device's address with bit 0 (asked), bit 1 (compute) and bit 2 (graphics): a device is
+    // at least 8-byte aligned (one that were not would be asked every time)
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let v = LAST.load(Ordering::Acquire);
+    if v & !7 == this as u64 && v & 1 != 0 {
+        return (v & 2 != 0, v & 4 != 0);
+    }
+    let (compute, graphics) = (wave32_only(this), graphics_wave32(this));
+    LAST.store((this as u64 & !7) | 1 | (compute as u64) << 1 | (graphics as u64) << 2, Ordering::Release);
+    (compute, graphics)
+}
+
+/// The index of the blob of `blobs` that `b` points at (None: none, no shader).
+fn blob_at(blobs: &[Vec<u8>], b: &D3D12_SHADER_BYTECODE) -> Option<usize> {
+    blobs.iter().position(|x| !b.pShaderBytecode.is_null() && x.as_ptr() as *const c_void == b.pShaderBytecode && x.len() == b.BytecodeLength)
+}
+
 /// What `owned` is built from (`pso_async::Program`): its console program's hash; a compute one's
 /// DXIL from the translation cache's header – the file `translated_compute_pso` loads
 /// (`compute_translation`) – when the cap or the big lane needs it, else `DXIL_PER_CONSOLE_BYTE`
-/// times the program's bytes (names only).
-unsafe fn program_of(this: *mut c_void, owned: &OwnedDesc, key: u64) -> super::pso_async::Program {
+/// times the program's bytes (names only); and what the workers' queue looks its translations up
+/// by (`pso_async::tier_of`): its CS, or its VS and – a console one only – PS, by their hashes
+/// (`hashes`: `shader_hashes` of its blobs, in their order), the split flag they are translated
+/// with (`wave_splits`), and whether they are on disk (a CS: as its size was looked up – None when
+/// it was not, and one not found is looked up again when sent: a clone's build may store it
+/// meanwhile; a graphics one: not looked up here – a title makes tens of thousands while it loads –
+/// but with a console HS, DS or GS, or a mesh stream: never, their shaders are translated otherwise).
+unsafe fn program_of(this: *mut c_void, owned: &OwnedDesc, key: u64, hashes: &[u64]) -> super::pso_async::Program {
     use super::pso_async::{Program, DXIL_PER_CONSOLE_BYTE};
+    use crate::gpu::recomp::pso::is_console;
+    let hash_of = |blobs: &[Vec<u8>], i: usize| hashes.get(i).copied().filter(|_| hashes.len() == blobs.len()).unwrap_or_else(|| crate::gpu::shader::fnv64(&blobs[i]));
     match owned {
         OwnedDesc::Compute(_, blobs) => {
             let Some(cs) = blobs.first() else { return Program { kind: b'C', key, ..Default::default() } };
-            let hash = crate::gpu::shader::fnv64(cs);
-            let sized = (max_dxil_kb() != 0 || super::pso_async::big_threads() > 0).then(|| translated_size(this, cs)).flatten();
+            let hash = hash_of(blobs, 0);
+            let asked = max_dxil_kb() != 0 || super::pso_async::big_threads() > 0;
+            let sized = asked.then(|| translated_size(this, cs)).flatten();
             super::pso_async::note_sizing(sized.is_some());
             let (dxil, estimated) = match sized {
                 Some(n) => (n, false),
                 None => (cs.len().saturating_mul(DXIL_PER_CONSOLE_BYTE), true),
             };
-            Program { hash, kind: b'C', dxil: dxil.min(u32::MAX as usize) as u32, estimated, key }
+            Program {
+                hash,
+                kind: b'C',
+                dxil: dxil.min(u32::MAX as usize) as u32,
+                estimated,
+                key,
+                shaders: [hash, 0],
+                split: wave_splits(this).0,
+                translated: asked.then_some(sized.is_some()),
+            }
         }
-        OwnedDesc::Graphics(_, blobs, ..) => Program { hash: blobs.first().map_or(0, |b| crate::gpu::shader::fnv64(b)), kind: b'G', key, ..Default::default() },
-        OwnedDesc::Stream(_, _, blobs, ms) => Program { hash: (*ms).and_then(|i| blobs.get(i)).map_or(0, |b| crate::gpu::shader::fnv64(b)), kind: b'M', key, ..Default::default() },
+        OwnedDesc::Graphics(d, blobs, ..) => {
+            // (the copies `own_graphics` pointed the description at: no look at the title's memory)
+            let shader = |b: &D3D12_SHADER_BYTECODE| blob_at(blobs, b).map(|i| (i, &blobs[i][..]));
+            let vs = shader(&d.VS).map_or(0, |(i, _)| hash_of(blobs, i));
+            let ps = shader(&d.PS).filter(|(_, x)| is_console(x)).map_or(0, |(i, _)| hash_of(blobs, i));
+            let never = shader(&d.HS).is_some() || shader(&d.DS).is_some() || shader(&d.GS).is_some_and(|(_, x)| is_console(x));
+            Program {
+                hash: if blobs.is_empty() { 0 } else { hash_of(blobs, 0) },
+                kind: b'G',
+                key,
+                shaders: [vs, ps],
+                split: wave_splits(this).1,
+                translated: never.then_some(false),
+                ..Default::default()
+            }
+        }
+        OwnedDesc::Stream(_, _, blobs, ms) => {
+            Program { hash: (*ms).filter(|&i| i < blobs.len()).map_or(0, |i| hash_of(blobs, i)), kind: b'M', key, translated: Some(false), ..Default::default() }
+        }
     }
 }
 
@@ -5292,8 +5545,9 @@ unsafe fn go_background(
         return None;
     }
     let dev = Dev(this as usize, f as usize);
-    let key = owned.shaders_key();
-    let prog = program_of(this, &owned, key);
+    let hashes = shader_hashes(owned.blobs());
+    let key = key_of(&hashes);
+    let prog = program_of(this, &owned, key, &hashes);
     let lazy = super::pso_async::lazy();
     // `used` knows lazy pipelines only, as before
     let used_key = if lazy { key } else { 0 };
@@ -6927,6 +7181,50 @@ mod big_compile_tests {
         assert_eq!(big_compile_gate(true, false, true, false), (false, false));
         assert_eq!(big_compile_gate(false, true, true, false), (false, false));
     }
+
+    /// A big compile's wait for commit is counted (PP3's queue line): with 1 GiB, 1 GiB, then 4 GiB
+    /// available – three looks – one wait begun, two naps of 200 ms counted (400 ms or more), and
+    /// none waiting once it is over; one waiting while it naps; with 3 GiB or more, or nothing told,
+    /// no wait at all. (Counts of the test's own: other tests' big compiles move the process's.)
+    #[test]
+    fn a_commit_wait_is_counted_with_its_time() {
+        let ms = std::time::Duration::from_millis;
+        let counts: [AtomicU64; 3] = Default::default();
+        let now = |c: &[AtomicU64; 3]| c.each_ref().map(|n| n.load(Ordering::Acquire));
+        let mut looks = [1u64 << 30, 1 << 30, 4 << 30].into_iter();
+        let mut asked = 0;
+        let t = std::time::Instant::now();
+        wait_for_commit_in(
+            &counts,
+            || {
+                asked += 1;
+                looks.next()
+            },
+            ms(200),
+        );
+        let took = t.elapsed();
+        assert_eq!(asked, 3, "three looks");
+        assert!(took >= ms(400), "two naps: {took:?}");
+        let [begun, waited, waiting] = now(&counts);
+        assert_eq!((begun, waiting), (1, 0), "one wait begun, over");
+        assert!((400..took.as_millis() as u64 + 1).contains(&waited), "its naps counted: {waited} ms of {took:?}");
+        wait_for_commit_in(&counts, || Some(3 << 30), ms(200));
+        wait_for_commit_in(&counts, || None, ms(200));
+        assert_eq!(now(&counts), [1, waited, 0], "enough, or not told: no wait");
+        // one waiting while it naps
+        let (counts, go) = (std::sync::Arc::new(counts), std::sync::Arc::new(AtomicBool::new(false)));
+        let (c2, g2) = (counts.clone(), go.clone());
+        let waiter = std::thread::spawn(move || wait_for_commit_in(&c2, || Some(if g2.load(Ordering::Acquire) { 8 << 30 } else { 0 }), ms(10)));
+        let t = std::time::Instant::now();
+        while now(&counts)[2] == 0 && t.elapsed() < ms(5000) {
+            std::thread::sleep(ms(5));
+        }
+        assert_eq!(now(&counts)[0], 2, "a second wait begun");
+        assert_eq!(now(&counts)[2], 1, "waiting now");
+        go.store(true, Ordering::Release);
+        waiter.join().unwrap();
+        assert_eq!(now(&counts)[2], 0, "over");
+    }
 }
 
 #[cfg(test)]
@@ -7103,7 +7401,7 @@ mod refusal_tests {
             let dxil = console_to_dxil_for(&blob, Stage::Compute, 0, wave32_only(this)).expect("translated").dxil;
             assert!(dxil.len() > 1 << 10, "more DXIL than the cap of (1): {} B", dxil.len());
             let owned = own_compute(&desc as *const _ as *const c_void).unwrap();
-            let prog = program_of(this, &owned, 1);
+            let prog = program_of(this, &owned, 1, &shader_hashes(owned.blobs()));
             assert!(!prog.estimated && prog.dxil as usize == dxil.len(), "sized from the translation cache: {prog:?}, {} B", dxil.len());
             // (3) refused from the header when made
             let (hr, standin) = background(this, &blob, 0x7E57_A011);
@@ -7130,6 +7428,71 @@ mod refusal_tests {
         assert!(untranslated_to_driver(false, false));
         assert!(![S_OK, E_FAIL, E_INVALIDARG, E_NOINTERFACE].contains(&E_REFUSED));
         assert!(E_REFUSED < 0, "a failure code: no caller takes it for a pipeline");
+    }
+
+    /// What the workers' queue looks a pipeline's translations up by (`program_of`, PP2): a compute
+    /// one's CS by its hash, on disk as its size was found (not found: Some(false), asked again when
+    /// sent – A2); a graphics one's VS and console PS by their hashes – a PS that is not console
+    /// code by none – with nothing looked up when made, and never with a console HS, DS or GS; a mesh
+    /// stream never; the split flags as the device gives them (none: assumed, both); the key and the
+    /// program's hash as before.
+    #[test]
+    fn a_pipelines_program_names_its_shaders_for_the_workers_queue() {
+        use crate::gpu::xbox::tests::{fssm, sample, CODE};
+        let console = |kind: u32, n: u8| {
+            let mut code = CODE.to_vec();
+            code[0] = n;
+            sample(kind, &[fssm(&code, &[(0, 0)])])
+        };
+        let fnv = crate::gpu::shader::fnv64;
+        unsafe {
+            // compute
+            let cs = console(5, 1);
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { CS: bytecode(&cs), ..Default::default() };
+            let owned = own_compute(&desc as *const _ as *const c_void).unwrap();
+            let hashes = shader_hashes(owned.blobs());
+            assert_eq!(hashes, [fnv(&cs)]);
+            let sized = max_dxil_kb() != 0 || super::super::pso_async::big_threads() > 0;
+            for (found, translated) in [(Some(300 << 10), Some(true)), (None, Some(false))] {
+                let _s = Switches::set(4096, Vec::new(), Some(found));
+                let p = program_of(std::ptr::null_mut(), &owned, key_of(&hashes), &hashes);
+                assert_eq!((p.hash, p.kind, p.key, p.shaders, p.split), (fnv(&cs), b'C', key_of(&hashes), [fnv(&cs), 0], true));
+                assert_eq!(p.translated, sized.then_some(translated.unwrap()), "{found:?}");
+            }
+            // graphics: a console VS and PS
+            let (vs, ps) = (console(1, 2), console(0, 3));
+            let mut d = D3D12_GRAPHICS_PIPELINE_STATE_DESC { VS: bytecode(&vs), PS: bytecode(&ps), ..Default::default() };
+            let owned = own_graphics(&d as *const _ as *const c_void).unwrap();
+            let hashes = shader_hashes(owned.blobs());
+            let p = program_of(std::ptr::null_mut(), &owned, key_of(&hashes), &hashes);
+            assert_eq!((p.hash, p.kind, p.shaders, p.split, p.translated), (fnv(&vs), b'G', [fnv(&vs), fnv(&ps)], true, None), "nothing looked up when made");
+            assert_eq!(key_of(&hashes), shaders_key(&[vs.clone(), ps.clone()]), "its key as before");
+            // a PS that is not console code: not looked up
+            let pc_ps = vec![0x44u8; 64];
+            d.PS = bytecode(&pc_ps);
+            let owned = own_graphics(&d as *const _ as *const c_void).unwrap();
+            let p = program_of(std::ptr::null_mut(), &owned, 7, &shader_hashes(owned.blobs()));
+            assert_eq!((p.shaders, p.translated), ([fnv(&vs), 0], None));
+            // a console GS (or an HS, a DS): never
+            let gs = console(2, 4);
+            d.PS = bytecode(&ps);
+            d.GS = bytecode(&gs);
+            let owned = own_graphics(&d as *const _ as *const c_void).unwrap();
+            let p = program_of(std::ptr::null_mut(), &owned, 7, &shader_hashes(owned.blobs()));
+            assert_eq!((p.shaders, p.translated), ([fnv(&vs), fnv(&ps)], Some(false)), "the GS's");
+            d.GS = D3D12_SHADER_BYTECODE::default();
+            d.HS = bytecode(&gs);
+            let owned = own_graphics(&d as *const _ as *const c_void).unwrap();
+            assert_eq!(program_of(std::ptr::null_mut(), &owned, 7, &shader_hashes(owned.blobs())).translated, Some(false), "the HS's");
+            // a mesh stream: never
+            let ms = console(1, 5);
+            let owned = OwnedDesc::Stream(Box::new([0, 0]), Vec::new(), vec![ms.clone()], Some(0));
+            let p = program_of(std::ptr::null_mut(), &owned, 7, &shader_hashes(owned.blobs()));
+            assert_eq!((p.hash, p.kind, p.translated), (fnv(&ms), b'M', Some(false)));
+            // hashes not given (or not the blobs'): the program's hashed as before
+            let p = program_of(std::ptr::null_mut(), &owned, 7, &[]);
+            assert_eq!(p.hash, fnv(&ms));
+        }
     }
 }
 
@@ -8059,5 +8422,256 @@ mod outside_view_tests {
                 ]
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod view_census_tests {
+    use super::super::{console_heap, outside, view_census};
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    unsafe extern "system" fn no_srv(_this: *mut c_void, _res: *mut c_void, _desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, _cpu: u64) {}
+
+    unsafe extern "system" fn no_uav(_this: *mut c_void, _res: *mut c_void, _counter: *mut c_void, _desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC, _cpu: u64) {}
+
+    unsafe extern "system" fn no_copy(_this: *mut c_void, _n: u32, _dst: u64, _src: u64, _ty: u32) {}
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "system" fn no_copies(_this: *mut c_void, _nd: u32, _dsts: *const u64, _dsizes: *const u32, _ns: u32, _srcs: *const u64, _ssizes: *const u32, _ty: u32) {}
+
+    /// A view by address as devices #70 and #71 take it: the PC's view desc, the GPU address at 0x28.
+    fn view_at<T: Copy>(desc: &T, va: u64) -> [u8; 0x40] {
+        let mut b = [0u8; 0x40];
+        let n = std::mem::size_of::<T>().min(0x28);
+        unsafe { std::ptr::copy_nonoverlapping(desc as *const T as *const u8, b.as_mut_ptr(), n) };
+        b[0x28..0x30].copy_from_slice(&va.to_le_bytes());
+        b
+    }
+
+    /// Views made through the device's hooks name their texture in the view census's map: an SRV
+    /// and a UAV of views-by-address textures (MADE's) counted named; a CopyDescriptorsSimple of a
+    /// slot (the PC's copy, the shared heap's and the slot's words) names it in the copy; a slot
+    /// overwritten with another texture, a null view or a buffer's: the old texture named no more;
+    /// a 2D UAV of a texture that cannot have one: the null view, and the SRV beside it; views and
+    /// copies into a heap that is not a console heap: counted; the heap unregistered: its slots name
+    /// nothing in the title's heaps, the shared heap's only in a released range (M3, M13-M16). A
+    /// device whose PC view and copy calls do nothing; the shared heap's real copies from a CPU-only
+    /// heap of null SRVs; this thread's map (`names_for_test`).
+    #[test]
+    fn views_made_through_the_device_name_their_texture_in_the_map() {
+        let _one = console_heap::SHARED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        // (views by address and empty views: `outside`'s exact counts are its own tests')
+        let _views = outside::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::gpu::uma::get().is_none() {
+            return;
+        }
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            if !console_heap::shared_heap(dev.as_ref().expect("D3D12 device")) {
+                return crate::gpu::recomp::runner::skip_config("no shared shader-visible heap");
+            }
+            let dev = console_heap::shared_device_for_test().expect("the shared heap's device");
+            let sample = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let texture = |flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: sample,
+                Flags: flags,
+                ..Default::default()
+            };
+            let buffer = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 65536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: sample,
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let make = |d: &D3D12_RESOURCE_DESC| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, d, D3D12_RESOURCE_STATE_COMMON, None, &mut r).expect("a committed resource");
+                r.unwrap()
+            };
+            // V and U: views-by-address textures (U can have a UAV); W: one that cannot; a buffer
+            let (tv, tu, tw, tb) = (make(&texture(D3D12_RESOURCE_FLAG_NONE)), make(&texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)), make(&texture(D3D12_RESOURCE_FLAG_NONE)), make(&buffer));
+            let (v, u, w, b) = (tv.as_raw() as usize, tu.as_raw() as usize, tw.as_raw() as usize, tb.as_raw() as usize);
+            // the title's PC heap: CPU-only, 2 descriptors a slot, null SRVs in all (what the shared
+            // heap's copies read)
+            let pc: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 16, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }).expect("a CPU-only heap");
+            let cpu = pc.GetCPUDescriptorHandleForHeapStart().ptr as u64;
+            let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 0, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            };
+            for k in 0..16u64 {
+                dev.CreateShaderResourceView(None, Some(&null), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + k * inc as u64) as usize });
+            }
+            let obj = 0x7A1E_2900usize;
+            assert!(console_heap::register(obj, 8, cpu, 0, inc, false, true, false));
+            let start = console_heap::start(obj).unwrap();
+            let at = |k: u64| start + k * console_heap::SLOT as u64;
+            let s: Vec<console_heap::Slot> = (0..4).map(|k| console_heap::slot(at(k)).unwrap()).collect();
+            if s.iter().any(|x| x.shared_srv == 0) {
+                console_heap::unregister(obj);
+                return crate::gpu::recomp::runner::skip_config("the heap's slots have no place in the shared heap");
+            }
+            let first = s[0].index;
+            let (m, window) = view_census::names_for_test(first, 16);
+            // a device whose PC views and copies do nothing (the console heap's slots are what count)
+            let mut orig = vec![0usize; 32];
+            orig[18] = no_srv as usize;
+            orig[19] = no_uav as usize;
+            orig[23] = no_copies as usize;
+            orig[24] = no_copy as usize;
+            let (_table, vt) = test_ext_table(&orig);
+            let mut object = vt as usize;
+            let fake = &mut object as *mut usize as *mut c_void;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 } },
+            };
+            let uav_array = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { MipSlice: 0, FirstArraySlice: 0, ArraySize: 1, PlaneSlice: 0 } },
+            };
+            let uav_2d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D, ..Default::default() };
+            let buffer_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 16, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+            };
+            // MADE's textures for two views by address (an address and a resource desc each)
+            let rdesc = {
+                let mut x = [0u8; 0x38];
+                x[0] = 3;
+                x[0x10] = 4;
+                x
+            };
+            let (va_v, va_u) = (0x7A1E_2000_0000u64, 0x7A1E_2001_0000u64);
+            let made = |res: usize| ViewTexture { res, made: Some(super::super::device_x::MadeAs { how: super::super::device_x::Made::Committed, pc: 0x1_0000, kept: false }) };
+            set_made_for_test(va_v, &rdesc, Some(made(v)));
+            set_made_for_test(va_u, &rdesc, Some(made(u)));
+            let views = [made(v), made(u), made(w)];
+            let unnamed = |free: &[(u32, u32)]| view_census::unnamed_for_test(m, first + 16, free, &views);
+            let sorted = |mut x: Vec<usize>| {
+                x.sort_unstable();
+                x
+            };
+
+            // an SRV by address in slot 0, a UAV (2D array) by address in slot 1
+            let (view_v, view_u) = (view_at(&srv, va_v), view_at(&uav_array, va_u));
+            dev_create_srv_at_x(fake, rdesc.as_ptr(), view_v.as_ptr(), at(0));
+            dev_create_uav_at_x(fake, rdesc.as_ptr(), view_u.as_ptr(), at(1));
+            assert_eq!(m.at(s[0].index), (v, v), "the SRV by address names MADE's texture in both heaps");
+            assert_eq!((m.at(s[1].index), m.at(s[1].index + 1)), ((0, 0), (u, u)), "the UAV at the place after the slot's SRV");
+            assert_eq!(unnamed(&[]), (sorted(vec![w]), 0), "both views by address named: only W (not viewed yet) unnamed");
+
+            // slot 1 copied to slot 3 (CopyDescriptorsSimple: the PC's copy, the shared heap's, the words)
+            dev_copy_descriptors_simple_x(fake, 1, at(3), at(1), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32);
+            assert_eq!((m.at(s[3].index), m.at(s[3].index + 1)), ((0, 0), (u, u)), "the copy names U");
+            let words = std::ptr::read(s[3].at as *const [u32; 8]);
+            assert_eq!(words[0], s[3].index, "the slot's T# copied, renumbered for the copy");
+
+            // slot 0 overwritten with W, slot 1's UAV with a null view, slot 3's with a buffer's
+            dev_create_srv_x(fake, w as *mut c_void, &srv, at(0));
+            dev_create_uav_x(fake, std::ptr::null_mut(), std::ptr::null_mut(), &uav_array, at(1));
+            dev_create_uav_x(fake, b as *mut c_void, std::ptr::null_mut(), &buffer_uav, at(3));
+            assert_eq!((m.at(s[0].index), m.at(s[1].index + 1), m.at(s[3].index + 1)), ((w, w), (0, 0), (b, b)));
+            assert_eq!(unnamed(&[]), (sorted(vec![v, u]), 0), "V and U named no more, W named");
+
+            // a 2D UAV of W (no UAV flag): a null UAV, and the SRV beside it names W; slot 0's SRV null
+            dev_create_uav_x(fake, w as *mut c_void, std::ptr::null_mut(), &uav_2d, at(2));
+            assert_eq!((m.at(s[2].index), m.at(s[2].index + 1)), ((w, w), (0, 0)));
+            dev_create_srv_x(fake, std::ptr::null_mut(), std::ptr::null(), at(0));
+            assert_eq!(m.at(s[0].index), (0, 0), "a null SRV");
+
+            // views and a copy into a heap that is not a console heap: counted, not mapped
+            dev_create_srv_x(fake, v as *mut c_void, &srv, cpu);
+            dev_create_uav_x(fake, u as *mut c_void, std::ptr::null_mut(), &uav_array, cpu + inc as u64);
+            dev_copy_descriptors_simple_x(fake, 2, cpu + 2 * inc as u64, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32);
+            // CopyDescriptors (#23) there: a range of 2, then 3 ranges of one each (no sizes)
+            let (dsts, srcs, two) = ([cpu + 4 * inc as u64], [cpu], [2u32]);
+            dev_copy_descriptors_x(fake, 1, dsts.as_ptr(), two.as_ptr(), 1, srcs.as_ptr(), two.as_ptr(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32);
+            let (dsts, srcs) = ([cpu + 6 * inc as u64, cpu + 7 * inc as u64, cpu + 8 * inc as u64], [cpu; 3]);
+            dev_copy_descriptors_x(fake, 3, dsts.as_ptr(), std::ptr::null(), 3, srcs.as_ptr(), std::ptr::null(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32);
+            assert_eq!(m.counts(), (0, 9), "2 views and copies of 2, 2 and 3 outside the console heaps");
+            assert_eq!(unnamed(&[]), (sorted(vec![v, u]), 0));
+
+            // the heap unregistered: its title heap's descriptors go, the shared heap's stay in a
+            // released range
+            console_heap::unregister(obj);
+            assert!((first..first + 16).all(|i| m.at(i).0 == 0), "the heap's slots name nothing in the title's heaps");
+            assert_eq!(m.at(s[2].index).1, w);
+            assert_eq!(unnamed(&[(first, 16)]), (sorted(vec![v, u]), 1), "W only in a released range");
+            drop(window);
+            set_made_for_test(va_v, &rdesc, None);
+            set_made_for_test(va_u, &rdesc, None);
+        }
+    }
+
+    /// A view by address finds the texture MADE holds for its (address, desc) – its resource, as
+    /// before MADE kept how each was made –, the desc's bytes past its flags left out; no texture
+    /// for no desc or address 0.
+    #[test]
+    fn a_view_by_address_finds_made_s_texture() {
+        let mut x = [0u8; 0x38];
+        x[0] = 3;
+        x[0x10] = 8;
+        let va = 0x7A1E_2002_0000u64;
+        set_made_for_test(va, &x, Some(ViewTexture { res: 0x7A1E_2E01, made: None }));
+        let mut padded = x;
+        padded[0x34..].fill(0xAB);
+        // (an entry under the bytes as given: a key that kept them finds it instead of making a
+        // texture on no device)
+        set_made_for_test(va, &padded, Some(ViewTexture { res: 0x7A1E_2E02, made: None }));
+        unsafe {
+            let fake = std::ptr::null_mut();
+            assert_eq!(resource_at(fake, x.as_ptr(), va) as usize, 0x7A1E_2E01);
+            assert_eq!(resource_at(fake, padded.as_ptr(), va) as usize, 0x7A1E_2E01, "the bytes past the flags are not the key's");
+            assert!(resource_at(fake, std::ptr::null(), va).is_null());
+            assert!(resource_at(fake, x.as_ptr(), 0).is_null());
+        }
+        set_made_for_test(va, &padded, None);
+        set_made_for_test(va, &x, None);
+        let mut all = Vec::new();
+        view_textures(&mut all);
+        assert!(!all.iter().any(|t| t.res == 0x7A1E_2E01), "taken out");
+    }
+
+    /// E14 (A8's counting rule): `resource_at`'s insert into MADE says it replaced an entry only when
+    /// that one held a texture (another thread's of the same view) – not for a new key, nor over a
+    /// creation that failed (res 0); the record it is given is what MADE keeps. On a map of its own.
+    #[test]
+    fn made_s_insert_counts_only_a_texture_it_replaced() {
+        use super::super::device_x::{Made, MadeAs};
+        let mut m = HashMap::new();
+        let mut desc = [0u8; 0x38];
+        desc[0] = 3;
+        let (k1, k2) = ((0x7A1E_E101_0000u64, desc), (0x7A1E_E102_0000u64, desc));
+        let made = Some(MadeAs { how: Made::Committed, pc: 0x1_0000, kept: true });
+        assert!(!insert_made(&mut m, k1, ViewTexture { res: 0, made: None }), "a new key");
+        assert!(!insert_made(&mut m, k1, ViewTexture { res: 0x7A1E_E1A1, made }), "over a failed creation: nothing replaced");
+        assert_eq!(m.get(&k1), Some(&ViewTexture { res: 0x7A1E_E1A1, made }), "the creation's record kept");
+        assert!(insert_made(&mut m, k1, ViewTexture { res: 0x7A1E_E1A2, made: None }), "over a texture: replaced");
+        assert!(!insert_made(&mut m, k2, ViewTexture { res: 0x7A1E_E1A3, made }), "another key");
+        assert_eq!(m.len(), 2);
     }
 }

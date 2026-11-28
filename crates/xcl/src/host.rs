@@ -34,8 +34,34 @@ pub fn host_main(boot_path: &Path) -> i32 {
     // (and so are XCL_SKIP_CS and XCL_SKIP_CS_ROOTS: XCL's views are recorded from the first one
     // without the environment read inside the title's calls – `skip_roots`)
     let _ = crate::hle::d3d12x::skip_roots::on();
+    // (and so is XCL_VIEW_CENSUS: the view census's map is made with the shared heap, inside the
+    // title's device calls – `view_census`)
+    let _ = crate::hle::d3d12x::view_census::on();
+    // (and so is XCL_PSO_TIERS: a pipeline's tier in the workers' queue is set at its first bind,
+    // inside the title's calls – `pso_async::tier_of` –, and so are the translation cache's folder
+    // and debug switches that tier looks up – `pso::translation_lookup`)
+    let _ = crate::hle::d3d12x::pso_async::tiers_on();
+    let _ = crate::gpu::recomp::pso::translation_lookup();
+    // (and so are XCL_FRAME_DUMP_WORLD – the world's first frame is marked inside the title's
+    // dispatches, `present::note_world_mark` –, XCL_UPLOAD_STAGING_MB – the title textures' uploads
+    // run inside its submits – and XCL_COHERENT_OWN_MB – the coherent window is made inside its first
+    // call that asks for unified memory)
+    let _ = crate::hle::d3d12x::present::world_dumps();
+    let _ = crate::gpu::texture::staging_cap();
+    let _ = crate::gpu::uma::own_part();
     // `XCL_ACTIVITY=1`: every 2 s what the title did since (a timeline of where it stops)
     if std::env::var_os("XCL_ACTIVITY").is_some() {
+        // what the PC view descriptors name – the textures made for views by address that none
+        // names any more – and where the textures' memory is, every 10 s on a thread of its own: its
+        // pass (V1 says its ms) takes HEAPS, GLOBAL, MADE and ARENA_OF, which the title's threads
+        // hold, so the activity lines' 2-s spacing (tools/cadence.py's "late") and the no-Present
+        // line never wait for it
+        let _ = std::thread::Builder::new().name("xcl-view-census".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            for l in crate::hle::d3d12x::view_census_lines() {
+                crate::xlog_info!("{l}");
+            }
+        });
         let _ = std::thread::Builder::new().name("xcl-activity".into()).spawn(|| {
             let snap = || {
                 let (p, e) = crate::hle::d3d12x::present::activity();
@@ -50,11 +76,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
             // in blocks of 256 MiB; a world load moved it by 1.8 GiB in one 2 s look)
             let mut unwrap = VideoMemory::default();
             let mut quiet = NoPresent::default();
+            // what the coherent window's line said last (it is said when its numbers moved)
+            let mut coherent = crate::gpu::uma::CoherentWatch::default();
             // what the host's figures are, once (under Wine the process's commit is not reported)
             if let Some(n) = host_note(crate::util::mac_host(), crate::util::under_wine()) {
                 crate::xlog_info!("{n}");
             }
-            // activity lines so far: the census every 15th (30 s)
+            // activity lines so far: the outside census every 15th (30 s)
             let mut tick = 0u64;
             loop {
                 for _ in 0..8 {
@@ -68,6 +96,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10]
                 );
                 if let Some(l) = crate::hle::d3d12x::pso_async::activity_line() {
+                    crate::xlog_info!("{l}");
+                    // the workers' queue by tier and kind, DXC, commit waits, first uses, the
+                    // programs skipped most – with the pipelines line only
+                    crate::xlog_info!("{}", crate::hle::d3d12x::pso_async::queue_line());
+                }
+                // each pipeline built in this run, the first time a bind got it (1024 a process)
+                for l in crate::hle::d3d12x::pso_async::first_use_lines() {
                     crate::xlog_info!("{l}");
                 }
                 let ms = (crate::log::uptime() * 1000.0) as u64;
@@ -116,6 +151,11 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 }
                 if let Some(v) = unwrap.now() {
                     crate::xlog_info!("video memory: {} MB local{} (upload staging {} MB)", v >> 20, if unwrap.wraps { " – unwrapped" } else { "" }, crate::gpu::texture::staging_bytes() >> 20);
+                }
+                // the coherent window's use, high-water and refused per-draw blocks, when they moved
+                // (never makes the window: `uma::made`)
+                if let Some(l) = crate::gpu::uma::made().and_then(|u| coherent.look(u, crate::gpu::uma::own_part())) {
+                    crate::xlog_info!("{l}");
                 }
                 tick += 1;
                 // the buffers the title placed outside unified memory, every 30 s (when that changed)
@@ -193,6 +233,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::report::write_final(None);
     let code = crate::loader::run_main(&main);
     crate::xlog_info!("game entry point returned code {code}");
+    crate::xlog_info!("{}", crate::hle::d3d12x::pso_async::end_line());
     crate::report::write_final(None);
     crate::log::flush();
     code as i32

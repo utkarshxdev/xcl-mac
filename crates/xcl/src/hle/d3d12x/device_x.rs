@@ -1055,6 +1055,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                     }
                     real::note_title_address(*ppv as usize, va as usize);
                     note_made(Made::Arena, console_bytes.unwrap_or(0), 0);
+                    made_as(MadeAs { how: Made::Arena, pc: 0, kept: false });
                 }
                 return hr;
             }
@@ -1092,10 +1093,12 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
             Ok(()) => {
                 real::note_title_address(*ppv as usize, va as usize);
                 note_source(console_bytes.unwrap_or(0));
+                made_as(MadeAs { how: made, pc: pc_bytes, kept: true });
                 return hr;
             }
             Err(e) => {
                 note_made(Made::NotKept, console_bytes.unwrap_or(0), pc_bytes);
+                made_as(MadeAs { how: made, pc: pc_bytes, kept: false });
                 if once(&M, 4) {
                     let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
                     crate::xlog_warn!(
@@ -1136,9 +1139,9 @@ pub(super) unsafe extern "system" fn create_placed_resource_layout_x(this: *mut 
     with_source(Source::Layout, || create_placed_resource_x(this, va, desc, layout_state(layout), clear, riid, ppv))
 }
 
-/// How a title texture placed in its memory was made (`creation_stats`).
-#[derive(Clone, Copy)]
-enum Made {
+/// How a title texture placed in its memory was made (`creation_stats`; the view census).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Made {
     /// sampled: committed
     Committed,
     /// sampled: reserved with tiles where the title's memory is (`lazy_tex`)
@@ -1169,6 +1172,10 @@ pub(super) enum Source {
 
 thread_local! {
     static SOURCE: std::cell::Cell<Source> = const { std::cell::Cell::new(Source::Placed) };
+    /// how the last texture `create_placed_resource_x` made on this thread was made, while the view
+    /// census is on (`made_as`): `real::resource_at` takes it after its call (beside `SOURCE`, on
+    /// the same path)
+    static LAST_MADE: std::cell::Cell<Option<MadeAs>> = const { std::cell::Cell::new(None) };
 }
 
 /// `f` making resources for the title's method `s`.
@@ -1177,6 +1184,31 @@ pub(super) fn with_source<R>(s: Source, f: impl FnOnce() -> R) -> R {
     let r = f();
     SOURCE.with(|c| c.set(was));
     r
+}
+
+/// How `create_placed_resource_x` made a texture (the view census: what a views-by-address one
+/// is, `real::ViewTexture`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MadeAs {
+    pub how: Made,
+    /// the PC's committed size of it (0: not known – arenas, pages)
+    pub pc: u64,
+    /// kept in step with the memory (`title_textures::register` took it)
+    pub kept: bool,
+}
+
+/// The texture just made was made as `m`: kept for this thread's caller while the view census is
+/// on – nothing otherwise (no thread-local on the title's creation path then).
+fn made_as(m: MadeAs) {
+    if super::view_census::on() {
+        LAST_MADE.with(|c| c.set(Some(m)));
+    }
+}
+
+/// How the texture `create_placed_resource_x` last made on this thread was made – taken: the next
+/// take gives None until another is made (None: none since, or the view census is off).
+pub(super) fn take_last_made() -> Option<MadeAs> {
+    LAST_MADE.with(|c| c.take())
 }
 
 /// (count, console bytes, PC bytes) by `Made`
@@ -1329,6 +1361,26 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How a texture was made goes to this thread's caller once (`take_last_made`: a second take
+    /// gives none – a later creation that says nothing never hands over an older one), and only
+    /// while the view census is on (`made_as`; the census-on case in a process of its own with
+    /// `EXTRA_ENV=XCL_ACTIVITY=1`) (M17).
+    #[test]
+    fn a_creations_made_record_is_handed_to_its_caller_once() {
+        let m = MadeAs { how: Made::Lazy, pc: 0x7A1E_4000, kept: true };
+        let _ = take_last_made();
+        LAST_MADE.with(|c| c.set(Some(m)));
+        assert_eq!(take_last_made(), Some(m));
+        assert_eq!(take_last_made(), None, "taken: none left");
+        made_as(MadeAs { kept: false, ..m });
+        assert_eq!(take_last_made(), super::super::view_census::on().then_some(MadeAs { kept: false, ..m }), "kept only with the census on");
+        assert_eq!(take_last_made(), None);
+        // (another thread's is its own)
+        LAST_MADE.with(|c| c.set(Some(m)));
+        assert_eq!(std::thread::spawn(take_last_made).join().unwrap(), None);
+        assert_eq!(take_last_made(), Some(m));
+    }
 
     #[test]
     fn console_types_and_descs_become_pc_ones() {

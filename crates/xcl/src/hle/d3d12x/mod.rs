@@ -41,6 +41,12 @@ pub(crate) fn deferred_releases() -> (u64, u64, usize) {
 pub(crate) fn lazy_stats() -> Option<String> {
     lazy_tex::stats()
 }
+pub(crate) mod view_census;
+
+/// The views' census lines for the activity log (`view_census::lines`: every 10 s).
+pub(crate) fn view_census_lines() -> Vec<String> {
+    view_census::lines()
+}
 pub mod layout;
 pub mod list_x;
 pub mod null;

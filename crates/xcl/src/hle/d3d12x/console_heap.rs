@@ -161,6 +161,8 @@ pub unsafe fn shared_heap(dev: &ID3D12Device) -> bool {
             next: 0,
             free: Vec::new(),
         });
+        // (the view census's map of it, while the heap is still held: before any view goes there)
+        super::view_census::make(cap);
     }
     true
 }
@@ -210,6 +212,72 @@ pub fn global_heap() -> Option<ID3D12DescriptorHeap> {
 /// Whether `obj` (a title's view heap) has its descriptors in the shared heap.
 pub fn in_global(obj: usize) -> bool {
     HEAPS.lock().unwrap().iter().any(|h| h.obj == obj && !h.pages.is_empty())
+}
+
+/// The shared heap's extent for the view census: (descriptors given out – places `[0, next)` were
+/// all used once –, its size, its released ranges (first, count) sorted by first). None: no shared
+/// heap.
+pub(super) fn global_extent() -> Option<(u32, u32, Vec<(u32, u32)>)> {
+    let (next, cap, mut free) = {
+        let g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let s = g.as_ref()?;
+        (s.next, s.cap, s.free.clone())
+    };
+    free.sort_unstable();
+    Some((next, cap, free))
+}
+
+/// `f(place)` for the places in the shared heap of CPU-only heaps' view slots whose words no longer
+/// hold their own image T# – the title wrote them over as memory (a CBV, a buffer V#, zeros, a copy
+/// of another slot), or nothing was ever written: the resync walks shader-visible heaps only, so
+/// the shared heap's descriptors there (the slot's SRV and UAV places, both given) still name what
+/// XCL last put there, reachable through any T# that carries the place (the view census). The words
+/// are read a page at a time under the heaps' lock – a heap's memory goes only once it is out of
+/// `HEAPS` –, so a title's view call waits for one page's look at most.
+pub(super) fn cpu_only_stale(mut f: impl FnMut(u32)) {
+    let pages: Vec<(usize, usize)> = HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|h| !h.visible && !h.sampler && h.shadow != 0)
+        .flat_map(|h| h.pages.iter().enumerate().filter(|&(_, &first)| first != UNMAPPED).map(move |(p, _)| (h.obj, p)))
+        .collect();
+    let mut words = vec![[0u32; 8]; PAGE_SLOTS as usize];
+    for (obj, p) in pages {
+        let (first, n) = {
+            let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+            // (gone since, or its object's address another heap's now: that one's page, if placed)
+            let Some(h) = heaps.iter().find(|h| h.obj == obj && !h.visible && !h.sampler && h.shadow != 0) else { continue };
+            let Some(&first) = h.pages.get(p).filter(|&&first| first != UNMAPPED) else { continue };
+            let k0 = p as u32 * PAGE_SLOTS;
+            let n = (k0 + PAGE_SLOTS).min(h.n).saturating_sub(k0);
+            for (j, w) in words.iter_mut().enumerate().take(n as usize) {
+                unsafe { std::ptr::copy_nonoverlapping((h.shadow + ((k0 + j as u32) * SLOT) as usize) as *const u32, w.as_mut_ptr(), 8) };
+            }
+            (first, n)
+        };
+        for (j, w) in words.iter().enumerate().take(n as usize) {
+            let own = first + 2 * j as u32;
+            if !(w[3] >> 28 >= 8 && w[0] == own) {
+                f(own);
+                f(own + 1);
+            }
+        }
+    }
+}
+
+/// Tests that take places in the shared heap and give them back: one at a time (where the next
+/// place goes depends on what was given back before – `large_heaps_get_shared_pages_as_used`
+/// counts on two small heaps getting places side by side; the view census's tests read what their
+/// heap's places hold).
+#[cfg(test)]
+pub(super) static SHARED_RANGES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// (tests) the shared heap's device – what a test's own descriptor heaps and resources are made
+/// with, so `publish`'s copies stay on one device.
+#[cfg(test)]
+pub(super) fn shared_device_for_test() -> Option<ID3D12Device> {
+    GLOBAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|g| g.dev.clone())
 }
 
 /// Memory for a heap of `bytes` from the title's allocation hook – where the title expects the
@@ -280,8 +348,15 @@ pub fn unregister(obj: usize) {
         heaps.iter().position(|h| h.obj == obj).map(|i| heaps.swap_remove(i))
     };
     if let Some(h) = gone {
+        // (the view census: the title heap's descriptors go with it before its places go back;
+        // atomics only – this can run on the ledger's thread)
+        let names = super::view_census::names();
         for (p, &f) in h.pages.iter().enumerate().filter(|&(_, &f)| f != UNMAPPED) {
-            release_global(f, page_descriptors(h.n, p as u32));
+            let count = page_descriptors(h.n, p as u32);
+            if let Some(m) = names {
+                m.heap_gone(f, count);
+            }
+            release_global(f, count);
         }
         match h.memory {
             Memory::Sparse => {
@@ -354,6 +429,38 @@ pub fn slot(cpu: u64) -> Option<Slot> {
     Some(Slot { at: h.shadow + (k * SLOT) as usize, index, pc_srv: h.pc_cpu + (2 * k * h.inc) as u64, pc_uav: h.pc_cpu + uav, pc_gpu_uav, sampler: false, shared_srv, k })
 }
 
+/// The PC view just made in slot `s` – its SRV, or with `uav` its UAV, in the title's heap – names
+/// `res` (0: a null view): one store into the view census's map (`view_census`), after the driver's
+/// call. A slot with no place in the shared heap is counted, not mapped.
+#[inline]
+pub fn note_pc_view(s: &Slot, uav: bool, res: usize) {
+    if s.sampler {
+        return;
+    }
+    let Some(m) = super::view_census::names() else { return };
+    if s.shared_srv != 0 {
+        m.title_view(s.index, uav, res);
+    } else {
+        m.note_untracked();
+    }
+}
+
+/// A device copy (`real::copy_console_slots`) wrote both PC descriptors of view slot `d` – in the
+/// title's heap and then the shared heap's – from slot `s` (None: not a console slot): the view
+/// census's map follows (a source with no place in the shared heap: not known).
+#[inline]
+pub fn note_copied_view(d: &Slot, s: Option<&Slot>) {
+    if d.sampler {
+        return;
+    }
+    let Some(m) = super::view_census::names() else { return };
+    match s {
+        _ if d.shared_srv == 0 => m.note_untracked(),
+        Some(s) if s.shared_srv != 0 && !s.sampler => m.copied(d.index, s.index),
+        _ => m.copied_unknown(d.index),
+    }
+}
+
 /// The view just made in slot `s` (its SRV, or with `uav` its UAV) goes to the shared heap.
 pub unsafe fn publish(s: &Slot, uav: bool) {
     if s.shared_srv == 0 {
@@ -362,6 +469,9 @@ pub unsafe fn publish(s: &Slot, uav: bool) {
     if let Some(g) = GLOBAL.lock().unwrap().as_ref() {
         let (dst, src) = if uav { (s.shared_srv + g.inc as u64, s.pc_uav) } else { (s.shared_srv, s.pc_srv) };
         g.dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst as usize }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src as usize }, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if let Some(m) = super::view_census::names() {
+            m.published(s.index + uav as u32);
+        }
     }
 }
 
@@ -747,6 +857,41 @@ pub unsafe fn resync_title_writes(_queue: *mut std::ffi::c_void) {
     found.flush();
 }
 
+/// What the resync puts at a changed view slot's own place in the shared heap (`resync_slot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mirror {
+    /// a null raw-buffer SRV: the slot's words are a buffer V#, a CBV or zeros
+    Null,
+    /// a copy of the shared heap's descriptor at this place: an image T# the title copied from
+    /// another slot
+    From(u32),
+    /// nothing: the slot's own image T#, or one whose index is past the shared heap
+    Nothing,
+}
+
+/// The resync's step for a view slot whose words `w` changed since the last submit (its own place
+/// `own`, a shared heap of `cap` descriptors): what goes to the shared heap there – `put` writes
+/// it – and then the view census's map of the same (`names`), so the map never runs ahead of the
+/// heap.
+fn resync_slot(w: &[u32], own: u32, cap: u32, names: Option<&super::view_census::Names>, put: impl FnOnce(Mirror)) -> Mirror {
+    let m = if w.iter().all(|&x| x == 0) || w[3] >> 28 < 8 {
+        Mirror::Null
+    } else if w[0] != own && w[0] < cap {
+        Mirror::From(w[0])
+    } else {
+        Mirror::Nothing
+    };
+    put(m);
+    if let Some(n) = names {
+        match m {
+            Mirror::Null => n.shared_cleared(own),
+            Mirror::From(s) => n.shared_copied(own, s),
+            Mirror::Nothing => {}
+        }
+    }
+    m
+}
+
 /// `resync_title_writes` under the heaps' locks (HEAPS, GLOBAL, LAST_TAGS – as before).
 unsafe fn resync_slots(found: &mut super::outside::HeapVs) {
     let heaps = HEAPS.lock().unwrap();
@@ -755,6 +900,7 @@ unsafe fn resync_slots(found: &mut super::outside::HeapVs) {
 
     let mut tags_lock = LAST_TAGS.lock().unwrap();
     let tags = tags_lock.get_or_insert_with(HashMap::new);
+    let names = super::view_census::names();
 
     for h in heaps.iter().filter(|h| h.visible && !h.sampler) {
         if h.shadow == 0 {
@@ -793,27 +939,27 @@ unsafe fn resync_slots(found: &mut super::outside::HeapVs) {
                     }
                 }
                 let dst_cpu = g.cpu + (own_idx as u64) * (g.inc as u64);
-                if w.iter().all(|&x| x == 0) || (w[3] >> 28 < 8) {
-                    // Overwritten with buffer / CBV or cleared: install null raw buffer SRV
-                    // so mesh shader loads past bounds safely return 0 rather than fault at address 0.
-                    let null_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
-                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Buffer: D3D12_BUFFER_SRV {
-                                FirstElement: 0,
-                                NumElements: 0,
-                                StructureByteStride: 0,
-                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                resync_slot(w, own_idx, g.cap, names, |m| match m {
+                    Mirror::Null => {
+                        // Overwritten with buffer / CBV or cleared: install null raw buffer SRV
+                        // so mesh shader loads past bounds safely return 0 rather than fault at address 0.
+                        let null_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: 0,
+                                    NumElements: 0,
+                                    StructureByteStride: 0,
+                                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                },
                             },
-                        },
-                    };
-                    g.dev.CreateShaderResourceView(None, Some(&null_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst_cpu as usize });
-                } else if w[3] >> 28 >= 8 && w[0] != own_idx {
-                    // Copied whole slot from another slot index in GLOBAL: mirror source descriptor
-                    let src_idx = w[0];
-                    if src_idx < g.cap {
+                        };
+                        g.dev.CreateShaderResourceView(None, Some(&null_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst_cpu as usize });
+                    }
+                    Mirror::From(src_idx) => {
+                        // Copied whole slot from another slot index in GLOBAL: mirror source descriptor
                         let src_cpu = g.cpu + (src_idx as u64) * (g.inc as u64);
                         g.dev.CopyDescriptorsSimple(
                             1,
@@ -822,7 +968,8 @@ unsafe fn resync_slots(found: &mut super::outside::HeapVs) {
                             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                         );
                     }
-                }
+                    Mirror::Nothing => {}
+                });
                 tags.insert((h.obj, k), (tag, w[0]));
             }
         }
@@ -962,11 +1109,6 @@ mod tests {
         unregister(0xB101);
     }
 
-    /// Tests that take places in the shared heap and give them back: one at a time (where the next
-    /// place goes depends on what was given back before – `large_heaps_get_shared_pages_as_used`
-    /// counts on two small heaps getting places side by side).
-    static SHARED_RANGES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// A buffer V# outside unified memory found in a slot changed since the last submit is shown
     /// to `outside::HeapVs` once per change – whichever submit's resync finds it (each holds the
     /// heaps for its whole loop); an image T# and a buffer V# of unified memory are not.
@@ -1024,5 +1166,139 @@ mod tests {
         unsafe { VirtualFree(out as *mut std::ffi::c_void, 0, MEM_RELEASE) };
         assert_eq!(seen, (1, 0, 0), "the buffer V# outside unified memory once in two submits; not the image, not one of unified memory");
         assert_eq!(again, 1, "the slot written again: seen again");
+    }
+
+    /// The resync's step for a changed slot (`resync_slot`, the view census's binding amendment A5:
+    /// tested on a map of its own, not through the process's resync, which any test's submit runs):
+    /// a buffer V#, a CBV or zeros get a null SRV at the slot's place – the map's shared descriptor
+    /// there names nothing, the title heap's keeps its texture –; an image T# copied from another
+    /// slot gets that slot's shared descriptor, and the map with it; the slot's own T#, or one whose
+    /// index is past the shared heap, gets nothing. The map follows the heap, never before it.
+    #[test]
+    fn the_resync_s_step_updates_the_view_map_after_the_shared_heap() {
+        let m = super::super::view_census::window(0, 64);
+        let (a, b) = (0x7A1E_2B01usize, 0x7A1E_2B02usize);
+        for (i, r) in [(4, a), (8, b)] {
+            m.title_view(i, false, r);
+            m.published(i);
+        }
+        let buffer = [0x1000, 0, 64, 0x3101_6FAC, 0, 0, 0, 0];
+        let mut seen = None;
+        assert_eq!(resync_slot(&buffer, 4, 64, Some(m), |x| seen = Some((x, m.at(4)))), Mirror::Null);
+        assert_eq!(seen, Some((Mirror::Null, (a, a))), "the heap first, then the map");
+        assert_eq!(m.at(4), (a, 0), "the title heap's descriptor still names it");
+        let cbv = crate::gpu::desc::cbv_words(0x1000, 256);
+        assert_eq!(resync_slot(&[cbv[0], cbv[1], cbv[2], cbv[3], 0, 0, 0, 0], 8, 64, None, |_| {}), Mirror::Null, "a CBV");
+        assert_eq!(resync_slot(&[0; 8], 8, 64, None, |_| {}), Mirror::Null, "zeros");
+        // slot 8's T# copied (as memory) into the slot at place 10
+        let t8 = [8, 0x0470_0000, 0, 9 << 28, 0, 0, 0, 0];
+        assert_eq!(resync_slot(&t8, 10, 64, Some(m), |_| {}), Mirror::From(8));
+        assert_eq!(m.at(10), (0, b));
+        let own = [12, 0x0470_0000, 0, 9 << 28, 0, 0, 0, 0];
+        assert_eq!(resync_slot(&own, 12, 64, Some(m), |_| {}), Mirror::Nothing, "its own T#");
+        let past = [64, 0x0470_0000, 0, 9 << 28, 0, 0, 0, 0];
+        assert_eq!(resync_slot(&past, 12, 64, Some(m), |_| {}), Mirror::Nothing, "an index past the shared heap");
+        assert_eq!((m.at(8), m.at(12)), ((b, b), (0, 0)));
+    }
+
+    /// The view census's map follows the shared heap's places: a view made in a slot names its
+    /// texture in the title heap's descriptor, its publication in the shared heap's (a UAV at the
+    /// place after its slot's SRV); a CPU-only slot the title wrote over as memory is told (its
+    /// shared descriptors still name what XCL put there); the heap's release takes its title heap's
+    /// descriptors and leaves the shared ones; a view into a heap with no place in the shared heap
+    /// is counted, not mapped. (The heap is CPU-only, as the title's are with a shared heap: no
+    /// resync walks it; the map is this thread's – `names_for_test`.)
+    #[test]
+    fn publish_and_unregister_keep_the_view_map_in_step() {
+        use super::super::view_census::names_for_test;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let _one = SHARED_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::gpu::uma::get().is_none() {
+            return;
+        }
+        let dev = unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            dev.expect("D3D12 device")
+        };
+        if !unsafe { shared_heap(&dev) } {
+            return crate::gpu::recomp::runner::skip_config("no shared shader-visible heap");
+        }
+        let dev = shared_device_for_test().expect("the shared heap's device");
+        // the title's PC heap: CPU-only, 2 descriptors a slot, null SRVs in all (what `publish` copies)
+        let pc: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 16, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 }) }.expect("a CPU-only heap");
+        let cpu = unsafe { pc.GetCPUDescriptorHandleForHeapStart() }.ptr as u64;
+        let inc = unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 0, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        };
+        for k in 0..16u64 {
+            unsafe { dev.CreateShaderResourceView(None, Some(&null), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + k * inc as u64) as usize }) };
+        }
+        let obj = 0x7A1E_2001usize;
+        assert!(register(obj, 8, cpu, 0, inc, false, true, false));
+        let v = start(obj).unwrap();
+        let s: Vec<Slot> = (0..4u64).map(|k| slot(v + k * SLOT as u64).unwrap()).collect();
+        if s.iter().any(|x| x.shared_srv == 0) {
+            unregister(obj);
+            return crate::gpu::recomp::runner::skip_config("the heap's slots have no place in the shared heap");
+        }
+        let first = s[0].index;
+        assert!(s.iter().enumerate().all(|(k, x)| x.index == first + 2 * k as u32), "a page's places side by side");
+        let (m, window) = names_for_test(first, 16);
+        let (a, b) = (0x7A1E_2A11usize, 0x7A1E_2A12usize);
+        note_pc_view(&s[0], false, a);
+        assert_eq!(m.at(first), (a, 0), "the title heap's descriptor first");
+        unsafe { publish(&s[0], false) };
+        assert_eq!(m.at(first), (a, a), "then the shared heap's");
+        note_pc_view(&s[1], true, b);
+        unsafe { publish(&s[1], true) };
+        assert_eq!((m.at(s[1].index), m.at(s[1].index + 1)), ((0, 0), (b, b)), "a UAV at the place after its slot's SRV");
+        // the title writes a CBV over slot 0 (as memory); slot 1 holds its own image T#
+        let cbv = crate::gpu::desc::cbv_words(0x1000, 256);
+        unsafe {
+            std::ptr::copy_nonoverlapping([cbv[0], cbv[1], cbv[2], cbv[3], 0, 0, 0, 0].as_ptr(), s[0].at as *mut u32, 8);
+            std::ptr::copy_nonoverlapping([s[1].index, 0x0470_0000, 0, 9 << 28, 0, 0, 0, 0].as_ptr(), s[1].at as *mut u32, 8);
+        }
+        let mut stale = Vec::new();
+        cpu_only_stale(|i| {
+            if (first..first + 16).contains(&i) {
+                stale.push(i);
+            }
+        });
+        assert!(stale.contains(&first) && stale.contains(&(first + 1)), "slot 0's places: written over ({stale:?})");
+        assert!(!stale.contains(&s[1].index) && !stale.contains(&(s[1].index + 1)), "slot 1 holds its own T#");
+        assert_eq!(stale.len(), 14, "every other slot of the heap's page (never written)");
+        unregister(obj);
+        assert!((first..first + 16).all(|i| m.at(i).0 == 0), "the title heap's descriptors went with it");
+        assert_eq!((m.at(first).1, m.at(s[1].index + 1).1), (a, b), "the shared heap's stay, in a released range now");
+        drop(window);
+        // a heap without places in the shared heap: its views are counted
+        let other = 0x7A1E_2002usize;
+        assert!(register(other, 2, 0x10_0000, 0, 32, false, false, true));
+        let (m2, _w2) = names_for_test(0, 16);
+        let x = slot(start(other).unwrap()).unwrap();
+        note_pc_view(&x, false, a);
+        note_copied_view(&x, Some(&s[0]));
+        // a sampler slot's views and copies name no view: neither mapped nor counted
+        let sampler = Slot { at: 0, index: 3, pc_srv: 0, pc_uav: 0, pc_gpu_uav: 0, sampler: true, shared_srv: 0, k: 3 };
+        note_pc_view(&sampler, false, a);
+        note_copied_view(&sampler, Some(&sampler));
+        unregister(other);
+        assert_eq!(m2.counts(), (2, 0), "a view and a copy into it: untracked");
+        assert!((0..16).all(|i| m2.at(i) == (0, 0)));
+        // the census reads the released ranges sorted by first, whatever order they went back in
+        let (y, z) = (0x7A1E_2003usize, 0x7A1E_2004usize);
+        assert!(register(y, 2, cpu, 0, inc, false, true, false) && register(z, 2, cpu, 0, inc, false, true, false));
+        let _ = (slot(start(y).unwrap()), slot(start(z).unwrap()));
+        unregister(z);
+        unregister(y);
+        let (_, _, free) = global_extent().expect("the shared heap");
+        assert!(free.windows(2).all(|w| w[0].0 < w[1].0), "released ranges sorted ({free:?})");
     }
 }

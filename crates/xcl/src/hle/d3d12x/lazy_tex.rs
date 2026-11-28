@@ -592,9 +592,47 @@ static SHORT: AtomicU64 = AtomicU64::new(0);
 static RESIDENCY_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static RESIDENCY_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
-fn skip(s: Skip) -> Option<HRESULT> {
+/// the PC's committed size of the textures of each `SKIPS` reason (the view census, with
+/// `XCL_ACTIVITY`)
+static SKIP_BYTES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) this thread's `SKIP_BYTES`, whether the census is on or not (the suite's threads
+    /// share the process's)
+    static MY_SKIP_BYTES: std::cell::Cell<[u64; 7]> = const { std::cell::Cell::new([0; 7]) };
+}
+
+/// A texture of `pc_size` PC bytes not made lazy for `s`: counted – its bytes too while the census
+/// is kept (`title_textures::census_on`: nothing more on the title's thread otherwise).
+fn skip(s: Skip, pc_size: u64) -> Option<HRESULT> {
     SKIPS[s as usize].fetch_add(1, Ordering::Relaxed);
+    if super::title_textures::census_on() {
+        SKIP_BYTES[s as usize].fetch_add(pc_size, Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    MY_SKIP_BYTES.with(|c| {
+        let mut v = c.get();
+        v[s as usize] += pc_size;
+        c.set(v);
+    });
     None
+}
+
+/// The PC bytes of the textures committed instead of made lazy, by reason (format, small, kind,
+/// present, overhead, failed, host) – counted with the census only (`skip`).
+pub(super) fn skip_bytes() -> [u64; 7] {
+    std::array::from_fn(|k| SKIP_BYTES[k].load(Ordering::Relaxed))
+}
+
+/// (resource, tiles it has) of every lazy texture into `out`, copied under the table's lock (the
+/// view census, off the title's threads; `stats` makes the same walk).
+pub(super) fn tiles_by_texture(out: &mut Vec<(usize, u32)>) {
+    if !any() {
+        return;
+    }
+    let g = LAZY.lock().unwrap_or_else(|e| e.into_inner());
+    out.extend(g.as_ref().into_iter().flat_map(|m| m.iter()).map(|(&res, l)| (res, l.tiles.iter().map(|t| t.len() as u32).sum())));
 }
 
 /// Whether any lazy texture was made.
@@ -659,38 +697,38 @@ pub(super) unsafe fn create(
     }
     let c = config();
     if pc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || pc.SampleDesc.Count != 1 || pc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || pc.Flags != D3D12_RESOURCE_FLAG_NONE {
-        return skip(Skip::Kind);
+        return skip(Skip::Kind, pc_size);
     }
     if crate::hle::kernelx::mirrors::source(va).is_none() {
-        return skip(Skip::Kind);
+        return skip(Skip::Kind, pc_size);
     }
     // (the console's 32-bit 116 / 117 are half floats here: not uploaded as they are)
     let console_format = u32::from_le_bytes(console[0x20..0x24].try_into().unwrap());
-    let Ok(tex) = xg::Texture::new(console) else { return skip(Skip::Kind) };
+    let Ok(tex) = xg::Texture::new(console) else { return skip(Skip::Kind, pc_size) };
     if tex.planes.len() != 1 || tex.texels().is_none_or(|s| s.depth != 0) || matches!(console_format, 116 | 117) {
-        return skip(Skip::Kind);
+        return skip(Skip::Kind, pc_size);
     }
     if !c.formats.allows(pc.Format.0 as u32) {
-        return skip(Skip::Format);
+        return skip(Skip::Format, pc_size);
     }
     let size = tex.size();
     if size < c.min_bytes.max(1) {
-        return skip(Skip::Small);
+        return skip(Skip::Small, pc_size);
     }
     let dev = ID3D12Device::from_raw_borrowed(&this)?;
     if !device_ok(dev) {
-        return skip(Skip::Host);
+        return skip(Skip::Host, pc_size);
     }
     if mode == 1 {
         let (with, all) = pages(va, size as usize);
         if with == all {
-            return skip(Skip::Present);
+            return skip(Skip::Present, pc_size);
         }
     }
     let key: ShapeKey = (pc.Width, pc.Height, pc.DepthOrArraySize, pc.MipLevels, pc.Format.0, c.by_mip);
     let known = SHAPES.lock().unwrap().get_or_insert_with(HashMap::new).get(&key).cloned();
     if let Some(None) = known {
-        return skip(Skip::Overhead);
+        return skip(Skip::Overhead, pc_size);
     }
     // reserved textures have the PC's 64 KiB tiles
     let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*pc };
@@ -704,13 +742,13 @@ pub(super) unsafe fn create(
             drop(windows::core::IUnknown::from_raw(*ppv));
             *ppv = std::ptr::null_mut();
         }
-        return skip(Skip::Failed);
+        return skip(Skip::Failed, pc_size);
     }
     let raw = *ppv;
     let undo = |s: Skip| -> Option<HRESULT> {
         drop(windows::core::IUnknown::from_raw(raw));
         *ppv = std::ptr::null_mut();
-        skip(s)
+        skip(s, pc_size)
     };
     let Some(res) = ID3D12Resource::from_raw_borrowed(&raw) else { return undo(Skip::Failed) };
     let mips = res.GetDesc().MipLevels as u32;
@@ -1236,6 +1274,25 @@ mod tests {
 
     fn packed(std: u8, npacked: u8, tiles: u32, start: u32) -> D3D12_PACKED_MIP_INFO {
         D3D12_PACKED_MIP_INFO { NumStandardMips: std, NumPackedMips: npacked, NumTilesForPackedMips: tiles, StartTileIndexInOverallResource: start }
+    }
+
+    /// The bytes committed instead of made lazy go to their own reason, exactly (this thread's
+    /// mirror: the process's counts only with the census on – its case in a process of its own with
+    /// `EXTRA_ENV=XCL_ACTIVITY=1`, where they grow at least as much) (M18).
+    #[test]
+    fn committed_instead_bytes_follow_each_reason() {
+        let mine = || MY_SKIP_BYTES.with(|c| c.get());
+        let (before, all) = (mine(), skip_bytes());
+        assert_eq!(skip(Skip::Format, 0x7A1E_2000), None);
+        assert_eq!(skip(Skip::Small, 0x10), None);
+        let d: Vec<u64> = mine().iter().zip(before).map(|(a, b)| a - b).collect();
+        assert_eq!(d, [0x7A1E_2000, 0x10, 0, 0, 0, 0, 0]);
+        let now = skip_bytes();
+        if super::super::title_textures::census_on() {
+            assert!(now[0] - all[0] >= 0x7A1E_2000 && now[1] - all[1] >= 0x10, "counted with the census on");
+        } else {
+            assert_eq!(now, all, "nothing counted with the census off");
+        }
     }
 
     /// Groups follow the tiling as D3DMetal lays it out (slice after slice, each slice's packed

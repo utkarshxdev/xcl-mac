@@ -18,8 +18,12 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+use crate::gpu::recomp::pso::Stage;
 
 const STATE_IDLE: u8 = 0;
 const STATE_QUEUED: u8 = 1;
@@ -42,6 +46,12 @@ const LANE_BIG: u8 = 2; // the big lane (`BigLane`)
 const LANE_HERE: u8 = 3; // a binding thread
 const LANE_AHEAD: u8 = 4; // the threads that build ahead (`preload`)
 
+/// The tiers of the workers' queue (`Workers`, `tier_of`; `Pending::tier`): tier 1 – what needs no
+/// DXC: the ledger knows it, or its shaders' translations are on disk – before the cold ones.
+const TIER_KNOWN: u8 = 0;
+const TIER_TRANSLATED: u8 = 1;
+const TIER_COLD: u8 = 2;
+
 /// What a pipeline is built from, as the logs and the waits watch name it (`real::program_of`).
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -53,8 +63,19 @@ pub struct Program {
     pub dxil: u32,
     /// `dxil` is `DXIL_PER_CONSOLE_BYTE` times the console program's (not translated yet)
     pub estimated: bool,
-    /// the hash of its shaders (`real::shaders_key`) the built-pipelines ledger knows it by (0: none)
+    /// the hash of its shaders (`real::key_of`) the built-pipelines ledger knows it by (0: none)
     pub key: u64,
+    /// fnv64 of its CS (`[cs, 0]`), or of its VS and its console PS (`[vs, ps]`, 0: no console PS):
+    /// what `tier_of` looks their translations up by (0: none – not looked up)
+    pub shaders: [u64; 2],
+    /// the split flag its shaders are translated with (`real::wave_splits`): part of their
+    /// translations' names
+    pub split: bool,
+    /// its shaders' translations are on disk: Some(true) yes, found when it was made; Some(false)
+    /// a CS not found then (asked again when sent – a clone's build may have stored it since), a
+    /// graphics or mesh pipeline whose shaders are translated otherwise (never); None: not looked
+    /// up – `tier_of` asks the translation cache when it is sent
+    pub translated: Option<bool>,
 }
 
 fn what(kind: u8) -> &'static str {
@@ -150,6 +171,12 @@ struct Pending {
     routed_known: AtomicBool,
     /// ms its driver compile took (0: none yet)
     driver_ms: AtomicU32,
+    /// its tier in the workers' queue (`TIER_*`, set when it is sent there: `Workers::push`)
+    tier: AtomicU8,
+    /// a bind got its real pipeline (MP4: told once, `note_built_use`)
+    first_use: AtomicBool,
+    /// when it was built (ms of the log's clock, `complete`; 0: not built)
+    built_ms: AtomicU64,
 }
 
 impl Pending {
@@ -177,12 +204,24 @@ impl Pending {
             lane: AtomicU8::new(LANE_NONE),
             routed_known: Default::default(),
             driver_ms: Default::default(),
+            tier: AtomicU8::new(TIER_COLD),
+            first_use: Default::default(),
+            built_ms: Default::default(),
         }
     }
 
     fn note_use(&self) {
         if self.key != 0 && !self.used.swap(true, Ordering::Relaxed) {
             used::note(self.key);
+        }
+    }
+
+    /// (a resolve that gives a bind the real pipeline) The first time: MP4's record of it
+    /// (`note_first_use`) – one Relaxed load each later time, on the title's binds.
+    #[inline]
+    fn note_built_use(&self) {
+        if !self.first_use.load(Ordering::Relaxed) && !self.first_use.swap(true, Ordering::AcqRel) {
+            note_first_use(self);
         }
     }
 
@@ -201,10 +240,16 @@ impl Pending {
 
 /// "56c0cd3b82a00c6e (CS, 29059 KB of DXIL)" – or "stand-in 0x7fa717d4b010" without a program
 fn name(p: &Pending) -> String {
-    if p.prog.hash == 0 {
-        return format!("stand-in {:#x}", p.standin);
+    name_of(p.prog.hash, p.standin, p.prog.kind, p.dxil.load(Ordering::Relaxed), p.estimated.load(Ordering::Relaxed))
+}
+
+/// `name` of a pipeline by its parts: its program's hash (0: none), its stand-in, its program's
+/// kind and DXIL
+fn name_of(hash: u64, standin: usize, kind: u8, dxil: u32, estimated: bool) -> String {
+    if hash == 0 {
+        return format!("stand-in {standin:#x}");
     }
-    format!("{:016x} ({}, {})", p.prog.hash, what(p.prog.kind), size_text(p.dxil.load(Ordering::Relaxed), p.estimated.load(Ordering::Relaxed)))
+    format!("{hash:016x} ({}, {})", what(kind), size_text(dxil, estimated))
 }
 
 fn big_by_size(p: &Pending) -> bool {
@@ -223,6 +268,9 @@ fn complete(p: &Pending, real: usize) {
         BUILT.fetch_add(1, Ordering::Relaxed);
         // D3DMetal has it now – also when the title released it meanwhile
         built::note(p.prog.key);
+        // (before `real` is stored: a bind that gets it sees when it was built, `note_first_use`;
+        // 1 at least – 0 is "not built", and the log's clock reads 0 for its first millisecond)
+        p.built_ms.store(now_ms().max(1), Ordering::Relaxed);
     }
     let orphan = {
         let mut done = p.done.lock().unwrap();
@@ -250,8 +298,6 @@ static WENT_LATE_BIG: AtomicUsize = AtomicUsize::new(0);
 static LATE_BINDS: AtomicUsize = AtomicUsize::new(0);
 /// work skipped because its pipeline was not built (`note_skip`, from `bind`)
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
-/// pipelines sent to the workers and not taken yet
-static DEPTH_WORKERS: AtomicUsize = AtomicUsize::new(0);
 /// programs refused (each once)
 static REFUSED_PROGRAMS: AtomicUsize = AtomicUsize::new(0);
 /// compute pipelines sized from the translation cache, and estimated (`note_sizing`)
@@ -271,6 +317,11 @@ pub fn note_sizing(sized: bool) {
 /// ms the process stood still so far (0 in tests and before the first build)
 pub fn frozen_ms() -> u64 {
     FROZEN_MS.load(Ordering::Relaxed)
+}
+
+/// ms of the log's clock (`log::uptime`): what a line's time says
+fn now_ms() -> u64 {
+    (crate::log::uptime() * 1000.0) as u64
 }
 
 pub fn enabled() -> bool {
@@ -320,33 +371,271 @@ fn bind_as_big(p: &Pending) -> bool {
     }
 }
 
-fn queue() -> &'static Mutex<mpsc::Sender<Arc<Pending>>> {
-    static Q: OnceLock<Mutex<mpsc::Sender<Arc<Pending>>>> = OnceLock::new();
-    Q.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Arc<Pending>>();
-        let rx = Arc::new(Mutex::new(rx));
-        // translation recurses deeply on big programs; DXC itself runs on its own pool
-        let n = crate::gpu::recomp::dxc::compile_threads();
-        for k in 0..n {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new().name(format!("xcl-pso-{k}")).stack_size(64 << 20).spawn(move || loop {
-                let next = rx.lock().unwrap().recv();
-                let Ok(p) = next else { return };
-                DEPTH_WORKERS.fetch_sub(1, Ordering::Relaxed);
-                // a big one the ledger knew when it was sent, not trusted since: the big lane's
-                if rerouted(&p) {
-                    continue;
-                }
-                // (None: a bind took it and builds it itself)
-                let job = p.job.lock().unwrap().take();
-                if let Some(job) = job {
-                    let _held = mark(crate::waitwatch::X_BUILD_WORKER, &p);
-                    run(&p, job, Builder::Worker);
-                }
-            });
+/// The workers' queue (`send`): what needs no DXC first – pipelines the ledger knows
+/// (`TIER_KNOWN`: D3DMetal has them; their driver compiles took 1 ms – compute – and 3 ms –
+/// graphics – at the median in run 66) and those whose shaders' translations are on disk
+/// (`TIER_TRANSLATED`: the driver's compile only) –, the others (`TIER_COLD`: DXC compiles them, one
+/// at a time under its memory gate while commit is short) after them; each tier in the order sent,
+/// and all cold – one queue in that order, as before 0023.2 – with `XCL_PSO_TIERS=0`
+/// (`tiers_on`). Run 66's one queue held three compute programs the ledger knew (36353c66,
+/// bd968d88, 44ca55bf: milliseconds each) behind cold graphics builds of 3.5 – 10.2 s from 157 s to
+/// its end: never built. The tiers are strict: a cold pipeline waits while tier 1 is not empty –
+/// for good while tier 1's arrivals keep up with its builds; the queue line's cold count
+/// (`queue_line`) shows it. `TIER_TRANSLATED` means a translation-cache file (translated/v2) for the
+/// VS at sampler base 0 and for the PS at the VS's sampler count – a build's, or the compute
+/// precompile's: `xcl shaders --precompile`'s VS and PS phases fill only the flat DXIL cache, so a
+/// precompiled graphics pipeline whose translations are not on disk is cold though it needs no DXC
+/// (its build is the translation, a DXIL cache hit and the driver). The queue line's DXC fields (cache
+/// misses), not its cold count, say what DXC does. A big compute pipeline (`big_by_size`) is in tier 1 only when the
+/// ledger knew it (`route`: else the big lane's), and with no driver blob – none on a Mac – its
+/// build waits for 3 GiB of commit before the driver's compile, as long as that takes
+/// (`real::wait_for_commit`): three of them would hold every worker there while commit is short
+/// (run 66: 2.8 GB at 197.7 s). So one worker at a time builds such a one up to that wait and
+/// through it (`Tiers::big_out`, given back past it: `commit_wait_over`); the others stay where
+/// they are in tier 1, passed over, and the other workers build what comes after them.
+struct Workers {
+    q: Mutex<Tiers>,
+    cv: Condvar,
+    /// threads started (0: none could be – `push` gives the pipeline up, as before 0023.2)
+    threads: AtomicUsize,
+    /// sent and not taken by a worker yet (the pipelines lines' `queued`, as before 0023.2), and by
+    /// tier and kind (`[tier][compute]`: the queue line)
+    depth: AtomicUsize,
+    by_tier: [[AtomicUsize; 2]; 3],
+}
+
+#[derive(Default)]
+struct Tiers {
+    /// tier 1 (`TIER_KNOWN`, `TIER_TRANSLATED`), and the cold ones: each in the order sent
+    first: VecDeque<Arc<Pending>>,
+    rest: VecDeque<Arc<Pending>>,
+    /// a worker's build of a big compute pipeline of tier 1 has not passed its wait for commit yet
+    /// (`BigTurn`, `commit_wait_over`)
+    big_out: bool,
+}
+
+impl Tiers {
+    fn push(&mut self, p: Arc<Pending>, tier: u8) {
+        if tier == TIER_COLD {
+            self.rest.push_back(p)
+        } else {
+            self.first.push_back(p)
         }
-        Mutex::new(tx)
-    })
+    }
+
+    /// The next to build, and whether it is a big compute pipeline of tier 1 (its worker holds that
+    /// turn until its build is past its wait for commit, `BigTurn`): tier 1's first – a big compute
+    /// one only while no worker holds the turn (passed over meanwhile, where it is) –, else the
+    /// first cold one; None: nothing to take now.
+    fn take(&mut self) -> Option<(Arc<Pending>, bool)> {
+        let out = self.big_out;
+        if let Some(i) = self.first.iter().position(|p| !(out && big_by_size(p))) {
+            let p = self.first.remove(i)?;
+            let big = big_by_size(&p);
+            self.big_out |= big;
+            return Some((p, big));
+        }
+        self.rest.pop_front().map(|p| (p, false))
+    }
+}
+
+thread_local! {
+    /// (a worker) the queue whose turn at a big compute pipeline of tier 1 it holds now (`BigTurn`)
+    static TURN: std::cell::Cell<Option<&'static Workers>> = const { std::cell::Cell::new(None) };
+}
+
+/// A worker's turn at a big compute pipeline of tier 1 (`Tiers::take`), held from the take: given
+/// back by its build once past its wait for commit (`commit_wait_over`) – else when dropped, at the
+/// end of that pipeline's turn (refused, failed before, passed over, rerouted; also on unwind).
+struct BigTurn;
+
+impl BigTurn {
+    fn hold(w: &'static Workers) -> BigTurn {
+        TURN.with(|t| t.set(Some(w)));
+        BigTurn
+    }
+}
+
+impl Drop for BigTurn {
+    fn drop(&mut self) {
+        commit_wait_over();
+    }
+}
+
+/// (real: a compute pipeline's build past its wait for 3 GiB of commit, or where that wait would be)
+/// The worker that builds it gives back its turn at a big compute pipeline of tier 1 – another may
+/// wait for commit now – and the workers that wait look again. On any other thread, and once given
+/// back: nothing.
+pub fn commit_wait_over() {
+    // (`try_with`: it runs in the title's pipeline calls too – never a panic there)
+    if let Some(w) = TURN.try_with(|t| t.take()).ok().flatten() {
+        w.give_back();
+    }
+}
+
+impl Workers {
+    /// the turn at a big compute pipeline of tier 1 given back (`commit_wait_over`)
+    fn give_back(&self) {
+        self.lock().big_out = false;
+        self.cv.notify_all();
+    }
+
+    fn new() -> Workers {
+        Workers { q: Mutex::new(Tiers::default()), cv: Condvar::new(), threads: AtomicUsize::new(0), depth: AtomicUsize::new(0), by_tier: Default::default() }
+    }
+
+    /// The queue (a leaf: nothing else is taken under it; a thread that panicked under it left
+    /// whole deques)
+    fn lock(&self) -> MutexGuard<'_, Tiers> {
+        self.q.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `n` threads that build what is sent (`work`), named by `name`, with `stack` bytes each: the
+    /// threads there are now (`threads`).
+    fn start(&'static self, n: usize, name: impl Fn(usize) -> String, stack: usize) -> usize {
+        for k in 0..n {
+            if std::thread::Builder::new().name(name(k)).stack_size(stack).spawn(move || work(self)).is_ok() {
+                self.threads.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        self.threads.load(Ordering::Acquire)
+    }
+
+    /// `p` (in tier `tier`) counted into the queue's depths – or out of them (`!into`)
+    fn count(&self, p: &Pending, tier: u8, into: bool) {
+        let by = &self.by_tier[(tier as usize).min(2)][p.compute as usize];
+        if into {
+            self.depth.fetch_add(1, Ordering::Relaxed);
+            by.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+            by.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `p` to a worker, in tier `tier` (`tier_of`): counted, queued, a worker woken – or, with no
+    /// worker thread, given up as before 0023.2 (false): counted out again and its queued state
+    /// ended – a bind builds it, or goes on without it.
+    fn push(&self, p: &Arc<Pending>, tier: u8) -> bool {
+        p.tier.store(tier, Ordering::Relaxed);
+        self.count(p, tier, true);
+        if self.threads.load(Ordering::Acquire) == 0 {
+            self.count(p, tier, false);
+            p.finish_queued();
+            return false;
+        }
+        self.lock().push(p.clone(), tier);
+        // (after the push, outside the lock: a worker that found nothing waits by now – it looked
+        // and waited under the lock –, and one that has not looked yet will find it)
+        self.cv.notify_one();
+        true
+    }
+
+    /// The next pipeline to build (`Tiers::take`), waiting for one; counted out of the queue.
+    fn next(&self) -> (Arc<Pending>, bool) {
+        let mut g = self.lock();
+        let taken = loop {
+            if let Some(t) = g.take() {
+                break t;
+            }
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        };
+        drop(g);
+        self.count(&taken.0, taken.0.tier.load(Ordering::Relaxed), false);
+        taken
+    }
+
+    /// (tests) `next` without waiting: None when nothing can be taken now
+    #[cfg(test)]
+    fn try_next(&self) -> Option<(Arc<Pending>, bool)> {
+        let taken = self.lock().take()?;
+        self.count(&taken.0, taken.0.tier.load(Ordering::Relaxed), false);
+        Some(taken)
+    }
+
+    /// (the queue line) waiting: `[tier][compute]`
+    fn depths(&self) -> [[usize; 2]; 3] {
+        self.by_tier.each_ref().map(|t| t.each_ref().map(|n| n.load(Ordering::Relaxed)))
+    }
+}
+
+/// A worker: builds what the queue gives it, for good – as before 0023.2 once it has one: a big
+/// one the ledger no longer trusts goes to the big lane (`rerouted`), one a bind took is passed over.
+fn work(w: &'static Workers) {
+    loop {
+        let (p, big) = w.next();
+        let _turn = big.then(|| BigTurn::hold(w));
+        // a big one the ledger knew when it was sent, not trusted since: the big lane's
+        if rerouted(&p) {
+            continue;
+        }
+        // (None: a bind took it and builds it itself)
+        let job = p.job.lock().unwrap().take();
+        if let Some(job) = job {
+            let _held = mark(crate::waitwatch::X_BUILD_WORKER, &p);
+            run(&p, job, Builder::Worker);
+        }
+    }
+}
+
+static WORKERS: OnceLock<Workers> = OnceLock::new();
+
+/// The workers' queue, its threads started at the first call: `compile_threads()` of them,
+/// `xcl-pso-k` (translation recurses deeply on big programs: 64 MiB stacks; DXC itself runs on its
+/// own pool).
+fn workers() -> &'static Workers {
+    let w = WORKERS.get_or_init(Workers::new);
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        w.start(crate::gpu::recomp::dxc::compile_threads(), |k| format!("xcl-pso-{k}"), 64 << 20);
+    });
+    w
+}
+
+/// `XCL_PSO_TIERS` (on unless `0`): the workers' queue in tiers (`Workers`); `0`: one queue in the
+/// order sent, as before 0023.2 – and with it A3's one-at-a-time turn for big tier-1 pipelines goes
+/// too (`Tiers::big_out`): every worker may again sit in `real::wait_for_commit`, as before. Read once,
+/// by `host_main` before the title runs (no title call reads the environment for it).
+pub fn tiers_on() -> bool {
+    static T: OnceLock<bool> = OnceLock::new();
+    *T.get_or_init(|| std::env::var("XCL_PSO_TIERS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `p`'s tier in the workers' queue, when it is sent (`send`, outside every lock: a translation's
+/// header may be read): `tier_with` this run's switch, ledger and translation cache. A tier set at
+/// send only orders builds – it never decides whether, by whom or how long a bind waits.
+fn tier_of(p: &Pending) -> u8 {
+    tier_with(&p.prog, tiers_on(), built::known, crate::gpu::recomp::pso::translated_by_hash)
+}
+
+/// (pure) The tier of a pipeline of `prog`, with `on` (`tiers_on`), the ledger's `known` and the
+/// translation cache's static samplers by program hash (`by_hash`, `pso::translated_by_hash`):
+/// `TIER_KNOWN` when the ledger knows it (D3DMetal has it – a graphics one's key is its shaders
+/// only, so one with other fixed-function state may still be a full driver compile); else
+/// `TIER_TRANSLATED` when its translations are on disk – said so when it was made, or found now: a
+/// CS (also one not found when made), or a VS and its console PS, the PS by the sampler base its
+/// VS's static samplers give it (as `real::translated_graphics_pso` translates it) –; else
+/// `TIER_COLD`, as everything with `on` false and a pipeline with no program (`submit`: no disk
+/// read).
+fn tier_with(prog: &Program, on: bool, known: impl Fn(u64) -> bool, by_hash: impl Fn(u64, Stage, u32, bool) -> Option<u32>) -> u8 {
+    if !on {
+        return TIER_COLD;
+    }
+    if known(prog.key) {
+        return TIER_KNOWN;
+    }
+    let [a, b] = prog.shaders;
+    let on_disk = match (prog.kind, prog.translated) {
+        (_, Some(true)) => true,
+        (b'C', _) => a != 0 && by_hash(a, Stage::Compute, 0, prog.split).is_some(),
+        (b'G', None) => a != 0 && by_hash(a, Stage::Vertex, 0, prog.split).is_some_and(|n| b == 0 || by_hash(b, Stage::Pixel, n, prog.split).is_some()),
+        _ => false,
+    };
+    if on_disk {
+        TIER_TRANSLATED
+    } else {
+        TIER_COLD
+    }
 }
 
 /// (a worker, at `p`'s turn) `p` is big and went where small ones go because the ledger knew it
@@ -384,7 +673,7 @@ fn rerouted(p: &Arc<Pending>) -> bool {
 
 /// `p` to be built (its `sent` just set): the big lane for a big compute pipeline no run built
 /// (`big`, one an earlier run used first), the workers for any other – or for a big one when the
-/// big lane has no thread.
+/// big lane has no thread –, in its tier there (`tier_of`).
 fn send(p: &Arc<Pending>) {
     // (None: a bind took it and builds it itself)
     if p.job.lock().unwrap().is_none() {
@@ -397,11 +686,9 @@ fn send(p: &Arc<Pending>) {
         }
         p.lane.store(LANE_WORKERS, Ordering::Release);
     }
-    DEPTH_WORKERS.fetch_add(1, Ordering::Relaxed);
-    if queue().lock().unwrap().send(p.clone()).is_err() {
-        DEPTH_WORKERS.fetch_sub(1, Ordering::Relaxed);
-        p.finish_queued();
-    }
+    // (outside every lock: its tier may read a translation's header)
+    let tier = tier_of(p);
+    workers().push(p, tier);
 }
 
 /// The big lane: compute pipelines of `BIG_DXIL` or more that no run built (`big`), on
@@ -771,13 +1058,16 @@ mod built {
             key != 0 && (self.keys.read().unwrap().contains(&key) || (self.seed_on.load(Ordering::Relaxed) && self.seed.contains(&key)))
         }
 
+        /// `key` built in this run: in this run's set always (a rewrite when the ledger is not
+        /// trusted lists them all, `distrust`), and a line of the file only when the file's keys
+        /// do not hold it already – run 66 wrote 1,284 lines for 692 keys, every rebuild of a key
+        /// an earlier run built once more. (A seed key built now is written: the seed is apart.)
         pub(super) fn note(&self, key: u64) {
             if key == 0 {
                 return;
             }
             let mut now = self.now.lock().unwrap();
-            if now.keys.insert(key) {
-                self.keys.write().unwrap().insert(key);
+            if now.keys.insert(key) && self.keys.write().unwrap().insert(key) {
                 if let Some(f) = now.file.as_mut() {
                     append(f, key);
                 }
@@ -1136,7 +1426,10 @@ pub fn resolve(pso: usize) -> usize {
             }
             pso
         }
-        r => r,
+        r => {
+            p.note_built_use();
+            r
+        }
     }
 }
 
@@ -1158,6 +1451,7 @@ fn resolve_wait_for(pso: usize, budget: Option<Duration>) -> usize {
     // built: no lock, no marker (every bind of a built pipeline comes here)
     let real = p.real.load(Ordering::Acquire);
     if real != 0 {
+        p.note_built_use();
         return real;
     }
     // big and no run built it: neither built here nor waited for longer than
@@ -1202,7 +1496,10 @@ fn resolve_wait_for(pso: usize, budget: Option<Duration>) -> usize {
     }
     match p.real.load(Ordering::Acquire) {
         0 => pso,
-        r => r,
+        r => {
+            p.note_built_use();
+            r
+        }
     }
 }
 
@@ -1251,7 +1548,10 @@ fn wait_frame() -> Option<Duration> {
 fn resolve_within(p: &Arc<Pending>, pso: usize, budget: Duration) -> usize {
     let built = |p: &Pending| match p.real.load(Ordering::Acquire) {
         0 => pso,
-        r => r,
+        r => {
+            p.note_built_use();
+            r
+        }
     };
     if *p.done.lock().unwrap() {
         return built(p);
@@ -1599,7 +1899,12 @@ fn late_name(p: &Pending, cut: bool) -> String {
 }
 
 fn where_built(p: &Pending) -> &'static str {
-    match p.lane.load(Ordering::Acquire) {
+    where_of(p.lane.load(Ordering::Acquire))
+}
+
+/// `where_built` of a pipeline sent to `lane`
+fn where_of(lane: u8) -> &'static str {
+    match lane {
         LANE_BIG => "on the big lane",
         LANE_HERE => "on a binding thread",
         LANE_WORKERS => "on a worker",
@@ -1918,6 +2223,75 @@ impl Named {
 
 static SKIP_NAMES: Mutex<Named> = Mutex::new(Named { seen: Vec::new() });
 
+/// Skips of every program (`note_skip`, PP3), by its hash – not only those of the first 32 named
+/// (`Named`: all named by 150.7 s in run 66): `N` places, lock-free and allocation-free (the binds
+/// that skip are the title's), a program in the place its hash gives or one of the next 64; one
+/// that finds none free is counted apart (`others`).
+struct SkipTable<const N: usize> {
+    /// (hash, skips); hash 0: free
+    slots: [(AtomicU64, AtomicU64); N],
+    others: AtomicU64,
+}
+
+impl<const N: usize> SkipTable<N> {
+    const fn new() -> Self {
+        SkipTable { slots: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; N], others: AtomicU64::new(0) }
+    }
+
+    /// `hash` skipped once more (0: no program – not counted).
+    fn note(&self, hash: u64) {
+        if hash == 0 {
+            return;
+        }
+        let at = (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize;
+        for k in 0..N.min(64) {
+            let (h, n) = &self.slots[(at + k) % N];
+            let was = match h.load(Ordering::Acquire) {
+                0 => h.compare_exchange(0, hash, Ordering::AcqRel, Ordering::Acquire).map_or_else(|other| other, |_| hash),
+                was => was,
+            };
+            if was == hash {
+                n.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.others.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The programs counted, and the `n` skipped most: (hash, skips), the most first (the same
+    /// number: the smaller hash first).
+    fn most(&self, n: usize) -> (usize, Vec<(u64, u64)>) {
+        let mut v: Vec<(u64, u64)> = self.slots.iter().map(|(h, k)| (h.load(Ordering::Acquire), k.load(Ordering::Relaxed))).filter(|&(h, k)| h != 0 && k > 0).collect();
+        let programs = v.len();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(n);
+        (programs, v)
+    }
+
+    /// "8cfa1517f0f10047 ×812, 0a1b… ×20 (2 programs)" – the `n` skipped most, of how many
+    /// programs (and the skips of those past the table's places when there are) – or "none".
+    fn text(&self, n: usize) -> String {
+        let (programs, v) = self.most(n);
+        let others = self.others.load(Ordering::Relaxed);
+        if v.is_empty() && others == 0 {
+            return "none".into();
+        }
+        let list: Vec<String> = v.iter().map(|(h, k)| format!("{h:016x} ×{k}")).collect();
+        let past = if others > 0 { format!(", {others} skips of programs past its {N} places") } else { String::new() };
+        format!("{} ({programs} programs{past})", list.join(", "))
+    }
+}
+
+/// Every program's skips (`SkipTable`): 4096 places (run 66 skipped the work of a few hundred
+/// programs), 64 KiB.
+static SKIPS: SkipTable<4096> = SkipTable::new();
+
+/// The 8 programs skipped most of every program whose work was skipped (`SkipTable::text`) – the
+/// `[waits]` pipelines line, the queue line and the end line say them.
+fn skipped_most() -> String {
+    SKIPS.text(8)
+}
+
 #[cfg(test)]
 thread_local! {
     /// (tests) the stand-in of this thread's last `note_skip`
@@ -1937,6 +2311,8 @@ pub fn note_skip(pso: usize) {
     if p.prog.hash == 0 {
         return;
     }
+    // (every program's, lock-free: PP3)
+    SKIPS.note(p.prog.hash);
     let first = SKIP_NAMES.lock().unwrap().first_time(p.prog.hash);
     if let Some(k) = first {
         crate::xlog_info!("[pso] work of {} skipped: its pipeline {} (#{k} of the first 32 programs named)", name(&p), why_unbuilt(&p));
@@ -2147,7 +2523,8 @@ pub fn stats() -> Stats {
         went_late_big: WENT_LATE_BIG.load(Ordering::Relaxed),
         late_binds: LATE_BINDS.load(Ordering::Relaxed),
         skipped: SKIPPED.load(Ordering::Relaxed),
-        queued: [DEPTH_WORKERS.load(Ordering::Relaxed), BIG.get().map_or(0, BigLane::depth), preload_depth()],
+        // (the workers' queue as it is: the activity thread never starts it)
+        queued: [WORKERS.get().map_or(0, |w| w.depth.load(Ordering::Relaxed)), BIG.get().map_or(0, BigLane::depth), preload_depth()],
         building,
         in_driver: IN_DRIVER.load(Ordering::Relaxed),
         in_driver_most: IN_DRIVER_MOST.load(Ordering::Relaxed),
@@ -2179,12 +2556,19 @@ fn activity_text(last: &Stats, now: &Stats) -> Option<String> {
 }
 
 /// (diagnostic `XCL_WATCH_WAITS`, the 30-s snapshot) – the prefix "pipelines: N built, N failed"
-/// as before.
+/// as before, every field as before; then the 8 programs skipped most of every one (PP3: `(most:
+/// …)` names the first 32 programs only).
 pub fn probe_line() -> String {
-    let s = stats();
-    let (keys, trusted) = built::state();
+    let sized = [SIZED.load(Ordering::Relaxed), ESTIMATED.load(Ordering::Relaxed)];
+    probe_text(&stats(), built::state(), sized, frozen_ms() / 1000, &most_skipped(4), &skipped_most())
+}
+
+/// The `[waits]` pipelines line (`probe_line`) of `s`, the ledger's (keys, trusted), the pipelines
+/// sized from the translation cache and estimated, the seconds the process stood still, the first 32
+/// named programs skipped most (`most4`) and the 8 programs skipped most of every one (`most`).
+fn probe_text(s: &Stats, (keys, trusted): (usize, bool), [sized, estimated]: [usize; 2], frozen_s: u64, most4: &str, most: &str) -> String {
     format!(
-        "pipelines: {} built, {} failed; {} programs refused, {} + {} big late ({} late binds), {} skipped (most: {}); queued {} + {} big + {} ahead, building {} + {} big + {} binding + {} ahead, {} in the driver (at most {} at once); sized from the translation cache {}, estimated {}; ledger {keys} keys{}; the process stood still {} s so far",
+        "pipelines: {} built, {} failed; {} programs refused, {} + {} big late ({} late binds), {} skipped (most: {}); queued {} + {} big + {} ahead, building {} + {} big + {} binding + {} ahead, {} in the driver (at most {} at once); sized from the translation cache {}, estimated {}; ledger {keys} keys{}; the process stood still {} s so far; skipped most of every program: {}",
         s.built,
         s.failed,
         s.refused,
@@ -2192,7 +2576,7 @@ pub fn probe_line() -> String {
         s.went_late_big,
         s.late_binds,
         s.skipped,
-        most_skipped(4),
+        most4,
         s.queued[0],
         s.queued[1],
         s.queued[2],
@@ -2202,11 +2586,261 @@ pub fn probe_line() -> String {
         s.building[3],
         s.in_driver,
         s.in_driver_most,
-        SIZED.load(Ordering::Relaxed),
-        ESTIMATED.load(Ordering::Relaxed),
+        sized,
+        estimated,
         if trusted { "" } else { " (not trusted)" },
-        frozen_ms() / 1000
+        frozen_s,
+        most
     )
+}
+
+/// What the queue line (`queue_line`) counts, at one look.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct QueueStats {
+    /// the workers' queue: `[tier][compute]` (`Workers::depths`)
+    tiers: [[usize; 2]; 3],
+    /// DXC's compiles running now, and done so far (`dxc::compile_counts`: cache misses)
+    dxc: (usize, usize),
+    /// big compiles' waits for commit: [big lane, other pipeline threads] × (begun, ms, waiting
+    /// now) (`real::commit_waits`)
+    commit: [[u64; 3]; 2],
+    /// first uses of pipelines built in this run so far (MP4, `FIRST`)
+    first_uses: usize,
+}
+
+fn queue_stats() -> QueueStats {
+    QueueStats {
+        tiers: WORKERS.get().map_or([[0; 2]; 3], Workers::depths),
+        dxc: crate::gpu::recomp::dxc::compile_counts(),
+        commit: super::real::commit_waits(),
+        first_uses: FIRST.n.load(Ordering::Relaxed),
+    }
+}
+
+/// (`host`'s activity thread, right after the 2-s pipelines line and only when that is said – so
+/// its deltas are since the last line said) the workers' queue by tier and kind, DXC's compiles,
+/// big compiles' waits for commit, first uses, the programs skipped most (`queue_text`).
+pub fn queue_line() -> String {
+    static LAST: Mutex<Option<QueueStats>> = Mutex::new(None);
+    let now = queue_stats();
+    let last = LAST.lock().unwrap_or_else(PoisonError::into_inner).replace(now).unwrap_or_default();
+    queue_text(&last, &now, &skipped_most())
+}
+
+/// "pipeline queue (2 s): workers' queue 3 known + 12 translated + 240 cold (230 graphics, 25
+/// compute); DXC compiles 1 running, 2 done (310 so far); big compiles waited for commit 0 ms on
+/// the big lane (0 begun, 0 waiting now) and 1800 ms on the workers (1 begun, 1 waiting now), 31
+/// s so far; 4 first used with their built pipeline (688 so far); skipped most of every program:
+/// …" – the queue as it is now, the rest since `last` (and so far), `most` the programs skipped
+/// most.
+fn queue_text(last: &QueueStats, now: &QueueStats, most: &str) -> String {
+    let d = |a: u64, b: u64| a.saturating_sub(b);
+    let [k, t, c] = now.tiers.map(|n| n[0] + n[1]);
+    let (g, u) = (now.tiers.iter().map(|n| n[0]).sum::<usize>(), now.tiers.iter().map(|n| n[1]).sum::<usize>());
+    let [big, other] = now.commit;
+    let [lb, lo] = last.commit;
+    let all_ms = big[1] + other[1];
+    format!(
+        "pipeline queue (2 s): workers' queue {k} known + {t} translated + {c} cold ({g} graphics, {u} compute); DXC compiles {} running, {} done ({} so far); big compiles waited for commit {} ms on the big lane ({} begun, {} waiting now) and {} ms on the workers ({} begun, {} waiting now), {} s so far; {} first used with their built pipeline ({} so far); skipped most of every program: {most}",
+        now.dxc.0,
+        now.dxc.1.saturating_sub(last.dxc.1),
+        now.dxc.1,
+        d(big[1], lb[1]),
+        d(big[0], lb[0]),
+        big[2],
+        d(other[1], lo[1]),
+        d(other[0], lo[0]),
+        other[2],
+        all_ms / 1000,
+        now.first_uses.saturating_sub(last.first_uses),
+        now.first_uses
+    )
+}
+
+/// (`real::end_title`, and when the title's entry point returns) "pipelines at the end: 689 built,
+/// 12 failed, 20307 skipped (pipeline not built); skipped most of every program: …" – the counts
+/// (atomics) and the skips' table (`SkipTable::text`: a copy, sorted and formatted on the heap).
+pub fn end_line() -> String {
+    end_text(report_counts(), &skipped_most())
+}
+
+/// The end line (`end_line`) of `report_counts`' counts and the programs skipped most (`most`).
+fn end_text(counts: [usize; 6], most: &str) -> String {
+    let [built, failed, _, _, _, skipped] = counts;
+    format!("pipelines at the end: {built} built, {failed} failed, {skipped} skipped (pipeline not built); skipped most of every program: {most}")
+}
+
+/// A first use of a pipeline built in this run, as `note_first_use` records it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FirstUse {
+    hash: u64,
+    standin: usize,
+    kind: u8,
+    dxil: u32,
+    estimated: bool,
+    /// where it was built (`LANE_*`)
+    lane: u8,
+    driver_ms: u32,
+    /// ms of the log's clock: when it was built, when used
+    built_ms: u64,
+    at_ms: u64,
+    /// the presents so far then (`present::counters`: the frames shown)
+    presents: u64,
+}
+
+/// A place of `FirstUses`: written with atomics by the binding thread that claimed it, then `ready`.
+struct Slot {
+    ready: AtomicBool,
+    hash: AtomicU64,
+    standin: AtomicUsize,
+    /// kind | lane << 8 | estimated << 16 | dxil << 32
+    what: AtomicU64,
+    driver_ms: AtomicU32,
+    built_ms: AtomicU64,
+    at_ms: AtomicU64,
+    presents: AtomicU64,
+}
+
+impl Slot {
+    const fn new() -> Slot {
+        Slot {
+            ready: AtomicBool::new(false),
+            hash: AtomicU64::new(0),
+            standin: AtomicUsize::new(0),
+            what: AtomicU64::new(0),
+            driver_ms: AtomicU32::new(0),
+            built_ms: AtomicU64::new(0),
+            at_ms: AtomicU64::new(0),
+            presents: AtomicU64::new(0),
+        }
+    }
+
+    fn get(&self) -> FirstUse {
+        let w = self.what.load(Ordering::Relaxed);
+        FirstUse {
+            hash: self.hash.load(Ordering::Relaxed),
+            standin: self.standin.load(Ordering::Relaxed),
+            kind: w as u8,
+            lane: (w >> 8) as u8,
+            estimated: (w >> 16) & 1 != 0,
+            dxil: (w >> 32) as u32,
+            driver_ms: self.driver_ms.load(Ordering::Relaxed),
+            built_ms: self.built_ms.load(Ordering::Relaxed),
+            at_ms: self.at_ms.load(Ordering::Relaxed),
+            presents: self.presents.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The first uses of pipelines built in this run (MP4): the first `N` each in a place of its own,
+/// the others counted only – what a memory sampler's look is set against (does a pipeline's
+/// memory come with its build, or with its first run?). A use is told when a bind is first given
+/// the real pipeline (`note_built_use`): in the frame whose submit runs it – a frame of run 66's
+/// world took ~2.9 s, so the use may come that much before the GPU's – with no lock on the binding
+/// thread (a submit-time record would need one on every list, and every resolve to know its list).
+struct FirstUses<const N: usize> {
+    /// first uses so far (those past `N` counted only)
+    n: AtomicUsize,
+    slots: [Slot; N],
+    /// (`lines`) places read so far, and whether the line of those past `N` was said
+    read: Mutex<(usize, bool)>,
+}
+
+impl<const N: usize> FirstUses<N> {
+    const fn new() -> Self {
+        FirstUses { n: AtomicUsize::new(0), slots: [const { Slot::new() }; N], read: Mutex::new((0, false)) }
+    }
+
+    /// `u` in the next place (past `N`: counted only) – written, then made ready.
+    fn note(&self, u: &FirstUse) {
+        let i = self.n.fetch_add(1, Ordering::AcqRel);
+        let Some(s) = self.slots.get(i) else { return };
+        s.hash.store(u.hash, Ordering::Relaxed);
+        s.standin.store(u.standin, Ordering::Relaxed);
+        s.what.store(u.kind as u64 | (u.lane as u64) << 8 | (u.estimated as u64) << 16 | (u.dxil as u64) << 32, Ordering::Relaxed);
+        s.driver_ms.store(u.driver_ms, Ordering::Relaxed);
+        s.built_ms.store(u.built_ms, Ordering::Relaxed);
+        s.at_ms.store(u.at_ms, Ordering::Relaxed);
+        s.presents.store(u.presents, Ordering::Relaxed);
+        s.ready.store(true, Ordering::Release);
+    }
+
+    /// The lines of the first uses not read yet, in their order – up to the first place claimed
+    /// and not ready yet (the next call goes on from there) – and, once all `N` are read, the one
+    /// that says those past them are counted only (when there are such).
+    fn lines(&self) -> Vec<String> {
+        let mut r = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = self.n.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        while r.0 < n.min(N) {
+            let s = &self.slots[r.0];
+            if !s.ready.load(Ordering::Acquire) {
+                break;
+            }
+            r.0 += 1;
+            out.push(first_use_line(&s.get(), r.0));
+        }
+        if n > N && r.0 == N && !r.1 {
+            r.1 = true;
+            out.push(format!("[pso] first uses of built pipelines past the first {N} are counted only (the pipeline queue line)"));
+        }
+        out
+    }
+
+    /// (tests) the uses in the places so far, ready or not
+    #[cfg(test)]
+    fn recorded(&self) -> Vec<FirstUse> {
+        self.slots[..self.n.load(Ordering::Acquire).min(N)].iter().map(Slot::get).collect()
+    }
+}
+
+/// "[pso] first use of 8cfa1517f0f10047 (CS, 227 KB of DXIL) with its built pipeline at 152.371 s
+/// (2321 presents so far): 2004 ms after its build (on a worker, 12 ms in the driver; #602)"
+fn first_use_line(u: &FirstUse, n: usize) -> String {
+    format!(
+        "[pso] first use of {} with its built pipeline at {:.3} s ({} presents so far): {} ms after its build ({}, {} ms in the driver; #{n})",
+        name_of(u.hash, u.standin, u.kind, u.dxil, u.estimated),
+        u.at_ms as f64 / 1000.0,
+        u.presents,
+        u.at_ms.saturating_sub(u.built_ms),
+        where_of(u.lane),
+        u.driver_ms
+    )
+}
+
+/// This process's first uses (`FirstUses`): 1024 places – run 66 built 689 pipelines –, 64 KiB.
+static FIRST: FirstUses<1024> = FirstUses::new();
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) the stand-ins whose first use this thread told (`note_first_use`)
+    static FIRST_MINE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `p` was given to a bind built, the first time (`Pending::note_built_use`): recorded in `FIRST`
+/// with atomics (a binding thread of the title's).
+fn note_first_use(p: &Pending) {
+    FIRST.note(&FirstUse {
+        hash: p.prog.hash,
+        standin: p.standin,
+        kind: p.prog.kind,
+        dxil: p.dxil.load(Ordering::Relaxed),
+        estimated: p.estimated.load(Ordering::Relaxed),
+        lane: p.lane.load(Ordering::Acquire),
+        driver_ms: p.driver_ms.load(Ordering::Relaxed),
+        built_ms: p.built_ms.load(Ordering::Relaxed),
+        at_ms: now_ms(),
+        presents: super::present::counters().0,
+    });
+    #[cfg(test)]
+    FIRST_MINE.with(|m| m.borrow_mut().push(p.standin));
+}
+
+/// (`host`'s activity thread, every 2 s, after the pipelines lines) the first uses of built
+/// pipelines since the last call, a line each (1024 at most a process, then one that says the rest
+/// are counted only).
+pub fn first_use_lines() -> Vec<String> {
+    FIRST.lines()
 }
 
 /// (report.json, D's call: atomics only – the report is also written in the crash filter)
@@ -2301,7 +2935,7 @@ pub(crate) mod lane_tests {
 
     /// a big compute program of 1 MiB of DXIL
     fn big_prog(hash: u64, key: u64) -> Program {
-        Program { hash, kind: b'C', dxil: 1 << 20, estimated: false, key }
+        Program { hash, kind: b'C', dxil: 1 << 20, estimated: false, key, ..Default::default() }
     }
 
     /// the name of the thread a job runs on
@@ -2446,7 +3080,7 @@ pub(crate) mod lane_tests {
         assert_eq!(standin_state(idle), state(true, false, false, false));
         // failed: built here, with no pipeline
         let (failed, kf) = (0x7E57_A402usize, 0x5EED_A402u64);
-        submit_program(failed, true, Box::new(|| 0), true, kf, Program { hash: 0x7E57_A4A2, kind: b'C', dxil: 4 << 10, estimated: false, key: kf });
+        submit_program(failed, true, Box::new(|| 0), true, kf, Program { hash: 0x7E57_A4A2, kind: b'C', dxil: 4 << 10, estimated: false, key: kf, ..Default::default() });
         assert_eq!(resolve_wait_for(failed, None), failed);
         assert_eq!(standin_state(failed), state(true, false, true, false), "failed: over, not built");
         assert!(!is_pending(failed) && !built::known(kf));
@@ -2457,7 +3091,7 @@ pub(crate) mod lane_tests {
         assert_eq!(standin_state(built_s), state(true, true, true, false));
         // refused
         let refused = 0x7E57_A404usize;
-        submit_refused(refused, true, 0, Program { hash: 0x7E57_A4A4, kind: b'C', dxil: 30 << 20, estimated: false, key: 0x5EED_A404 });
+        submit_refused(refused, true, 0, Program { hash: 0x7E57_A4A4, kind: b'C', dxil: 30 << 20, estimated: false, key: 0x5EED_A404, ..Default::default() });
         assert_eq!(standin_state(refused), state(true, false, true, false), "refused: over, not built");
         assert!(!is_pending(refused) && state_for_test(refused).is_some_and(|st| st.3));
         // no stand-in
@@ -2489,7 +3123,7 @@ pub(crate) mod lane_tests {
     fn a_refused_stand_in_is_never_queued_nor_waited_for() {
         let s = 0x7E57_A501usize;
         let before = counts().1;
-        submit_refused(s, true, 0, Program { hash: 0x7E57_A5A1, kind: b'C', dxil: 30 << 20, estimated: false, key: 0x5EED_A501 });
+        submit_refused(s, true, 0, Program { hash: 0x7E57_A5A1, kind: b'C', dxil: 30 << 20, estimated: false, key: 0x5EED_A501, ..Default::default() });
         assert!(!is_pending(s), "done at once");
         let t = Instant::now();
         assert_eq!(resolve_wait_for(s, Some(ms(200))), s);
@@ -2518,7 +3152,7 @@ pub(crate) mod lane_tests {
             a2.store(true, Ordering::Release);
             0x5656
         });
-        submit_program(sa, true, job_a, true, ka, Program { hash: 0x7E57_A6A1, kind: b'C', dxil: 16 << 10, estimated: false, key: ka });
+        submit_program(sa, true, job_a, true, ka, Program { hash: 0x7E57_A6A1, kind: b'C', dxil: 16 << 10, estimated: false, key: ka, ..Default::default() });
         let job_b: Job = Box::new(move || {
             b2.store(true, Ordering::Release);
             0
@@ -2662,7 +3296,7 @@ pub(crate) mod lane_tests {
             note_driver_time(&DriverClock::ago(ms(5000)));
             0x59a5
         });
-        submit_program(s5, true, job, false, k5, Program { hash: 0x7E57_A9A5, kind: b'C', dxil: 16 << 10, estimated: true, key: k5 });
+        submit_program(s5, true, job, false, k5, Program { hash: 0x7E57_A9A5, kind: b'C', dxil: 16 << 10, estimated: true, key: k5, ..Default::default() });
         built::note(k5);
         go_tx.send(()).unwrap();
         // (cut by the frame cap – XCL_PSO_WAIT_FRAME_MS, 2000 ms by default – to what this thread's
@@ -2719,6 +3353,106 @@ pub(crate) mod lane_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The ledger's file gets a key once (PP6): one the file holds already, built again, is not
+    /// written again; a new one is written once; this run's set still gets every key – a rewrite
+    /// when the ledger is not trusted lists the one the file had too –; a seed key built now is
+    /// written (the seed is apart from the file). Keys 0x7A1E_40xx.
+    #[test]
+    fn the_ledger_file_gets_a_key_once_also_when_an_earlier_run_built_it() {
+        let dir = std::env::temp_dir().join(format!("xcl-built-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("built-pipelines-test.txt");
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+        std::fs::write(&p, "000000007a1e4001\n000000007a1e4002\n").unwrap();
+        let l = built::Ledger::open_in(Some(&p), HashSet::new());
+        l.note(0x7A1E_4001);
+        assert_eq!(read(&p), "000000007a1e4001\n000000007a1e4002\n", "a key the file holds: not written again");
+        l.note(0x7A1E_4003);
+        l.note(0x7A1E_4003);
+        assert_eq!(read(&p), "000000007a1e4001\n000000007a1e4002\n000000007a1e4003\n", "a new key: written once");
+        for _ in 0..built::MISS_LIMIT {
+            l.missed("a test's big pipeline (CS, 1024 KB of DXIL)", ms(3000));
+        }
+        assert_eq!(built::parse(&read(&p)), HashSet::from([0x7A1E_4001, 0x7A1E_4003]), "the rewrite lists this run's builds, the one the file had too");
+        assert!(l.known(0x7A1E_4001) && l.known(0x7A1E_4003) && !l.known(0x7A1E_4002));
+        l.note(0x7A1E_4004);
+        l.note(0x7A1E_4001);
+        assert_eq!(built::parse(&read(&p)), HashSet::from([0x7A1E_4001, 0x7A1E_4003, 0x7A1E_4004]));
+        assert_eq!(read(&p).lines().count(), 3, "each once after the rewrite too");
+        drop(l);
+        let q = dir.join("built-pipelines-seeded.txt");
+        let s = built::Ledger::open_in(Some(&q), HashSet::from([0x7A1E_4005]));
+        assert!(s.known(0x7A1E_4005));
+        s.note(0x7A1E_4005);
+        s.note(0x7A1E_4005);
+        assert_eq!(read(&q), "000000007a1e4005\n", "a seed key built in this run is written, once");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PP2 (P3): with every worker held, two cold pipelines are sent and then two the ledger
+    /// knows; the one worker let go builds the known ones first, then the cold ones – each tier in
+    /// the order sent – and the pipelines lines count all four as queued until a worker takes them
+    /// (XCL_PSO_TIERS=0, its own process: the four in the order sent). Stand-ins 0x7A1E_3Axx and
+    /// 0x7A1E_3Bxx, keys 0x7A1E_4Axx and 0x7A1E_4Bxx.
+    #[test]
+    fn a_pipeline_the_ledger_knows_is_built_before_cold_ones_sent_earlier() {
+        let Some(_lanes) = lanes() else { return };
+        let _fresh = Fresh;
+        let n = crate::gpu::recomp::dxc::compile_threads();
+        let gates: Vec<Gate> = (0..n).map(|_| Gate::new()).collect();
+        let held: Vec<usize> = (0..n).map(|i| 0x7A1E_3A80 + i).collect();
+        let started = Arc::new(AtomicUsize::new(0));
+        for (g, &s) in gates.iter().zip(&held) {
+            let (wait, started) = (g.waiter(ms(10_000)), started.clone());
+            submit(
+                s,
+                true,
+                Box::new(move || {
+                    started.fetch_add(1, Ordering::AcqRel);
+                    wait();
+                    0
+                }),
+            );
+        }
+        assert!(poll(ms(8000), || started.load(Ordering::Acquire) == n), "every worker holds one: {} of {n}", started.load(Ordering::Acquire));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let job = |name: &'static str| -> Job {
+            let order = order.clone();
+            Box::new(move || {
+                order.lock().unwrap().push(name);
+                0
+            })
+        };
+        let prog = |hash: u64, key: u64| Program { hash, kind: b'C', dxil: 16 << 10, key, ..Default::default() };
+        let (a1, a2, b1, b2) = (0x7A1E_3A01usize, 0x7A1E_3A02usize, 0x7A1E_3B01usize, 0x7A1E_3B02usize);
+        built::earlier_run_built(0x7A1E_4B01);
+        built::earlier_run_built(0x7A1E_4B02);
+        // (A1 not translated when made, and its CS on no disk: cold)
+        submit_program(a1, true, job("A1"), false, 0, Program { translated: Some(false), ..prog(0x7A1E_3AA1, 0x7A1E_4A01) });
+        submit_program(a2, true, job("A2"), false, 0, prog(0x7A1E_3AA2, 0x7A1E_4A02));
+        submit_program(b1, true, job("B1"), false, 0, prog(0x7A1E_3BA1, 0x7A1E_4B01));
+        submit_program(b2, true, job("B2"), false, 0, prog(0x7A1E_3BA2, 0x7A1E_4B02));
+        assert!(stats().queued[0] >= 4, "queued until a worker takes them: {:?}", stats());
+        let depths = queue_stats().tiers;
+        if tiers_on() {
+            assert!(depths[TIER_KNOWN as usize][1] >= 2 && depths[TIER_COLD as usize][1] >= 2, "by tier and kind: {depths:?}");
+        } else {
+            assert!(depths[TIER_COLD as usize][1] >= 4 && depths[TIER_KNOWN as usize][1] == 0, "all cold: {depths:?}");
+        }
+        gates[0].open();
+        assert!(poll(ms(5000), || order.lock().unwrap().len() == 4), "built by the one worker let go: {:?}", order.lock().unwrap());
+        let want = if tiers_on() { ["B1", "B2", "A1", "A2"] } else { ["A1", "A2", "B1", "B2"] };
+        assert_eq!(*order.lock().unwrap(), want, "XCL_PSO_TIERS on: {}", tiers_on());
+        drop(gates);
+        let all: Vec<usize> = held.iter().copied().chain([a1, a2, b1, b2]).collect();
+        assert!(poll(ms(10_000), || all.iter().all(|&s| !is_pending(s))));
+        for s in all {
+            let _ = released(s);
+        }
+    }
+
     /// A build running is said every XCL_PSO_STILL_BUILDING_S by its program.
     #[test]
     fn a_build_is_said_still_building_every_30_s_by_its_program() {
@@ -2727,7 +3461,7 @@ pub(crate) mod lane_tests {
         assert_eq!(due(s(30), s(30), 0), Some(1));
         assert_eq!(due(s(59), s(30), 1), None);
         assert_eq!(due(s(95), s(30), 1), Some(3));
-        let p = Pending::new(0x7E57_AB01, true, None, false, 0, Program { hash: 0x56c0cd3b82a00c6e, kind: b'C', dxil: 29_756_576, estimated: false, key: 0 });
+        let p = Pending::new(0x7E57_AB01, true, None, false, 0, Program { hash: 0x56c0cd3b82a00c6e, kind: b'C', dxil: 29_756_576, estimated: false, key: 0, ..Default::default() });
         assert_eq!(still_building_line(&p, 460, 30, Builder::Here), "[pso] still building 56c0cd3b82a00c6e (CS, 29059 KB of DXIL) on thread 460 for 30 s (the binding thread)");
         let q = Pending::new(0x7E57_AB02, true, None, false, 0, Program::default());
         assert_eq!(still_building_line(&q, 7, 60, Builder::Big), "[pso] still building stand-in 0x7e57ab02 on thread 7 for 60 s (the big lane)");
@@ -2808,7 +3542,7 @@ pub(crate) mod lane_tests {
             wait();
             0x6666
         });
-        submit_program(s, true, job, true, k, Program { hash: 0x7E57_ADA1, kind: b'C', dxil: 16 << 10, estimated: true, key: k });
+        submit_program(s, true, job, true, k, Program { hash: 0x7E57_ADA1, kind: b'C', dxil: 16 << 10, estimated: true, key: k, ..Default::default() });
         let binder = std::thread::spawn(move || resolve_wait_for(s, None));
         rx.recv_timeout(ms(2000)).expect("built on the binding thread");
         let t = Instant::now();
@@ -2893,7 +3627,7 @@ pub(crate) mod lane_tests {
     /// (M2); a build that gives a pipeline is not. Stand-ins 0x7A0C_20xx.
     #[test]
     fn a_failed_build_is_named_and_a_refused_one_is_not() {
-        let prog = |h: u64| Program { hash: h, kind: b'C', dxil: 16 << 10, estimated: false, key: 0 };
+        let prog = |h: u64| Program { hash: h, kind: b'C', dxil: 16 << 10, estimated: false, key: 0, ..Default::default() };
         let (worker, here, refused, by_build) = (0x7A0C_2001usize, 0x7A0C_2002usize, 0x7A0C_2003usize, 0x7A0C_2004usize);
         // on a worker: sent when made
         submit_program(worker, true, Box::new(|| 0), false, 0, prog(0x7A0C_20A1));
@@ -3434,5 +4168,587 @@ mod frame_tests {
         // a new one lets go the oldest frame's now (thread 2's)
         frame::keep(&mut lately, entry(65));
         assert!(lately.contains(&entry(65)) && !lately.iter().any(|e| e.0 == entry(2).0) && lately.contains(&again), "the oldest let go");
+    }
+}
+
+/// PP2's tiers (`Workers`): what needs no DXC first. Stand-ins 0x7A1E_3xxx (a block of 0x100 a
+/// test; the one with the process's workers is in `lane_tests`), programs 0x7A1E_3xAx. A test's
+/// own workers (`own_workers`: a queue no other test sends to) count exactly what it did; their
+/// pipelines are in no table – nobody binds or releases them, so a job may give a fake pipeline.
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// `cond` within `limit`, looked at every 5 ms
+    fn poll(limit: Duration, cond: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while !cond() {
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(ms(5));
+        }
+        true
+    }
+
+    /// a pipeline of the test's own, built by `job` (None: never)
+    fn pending(standin: usize, compute: bool, job: Option<Job>, prog: Program) -> Arc<Pending> {
+        Arc::new(Pending::new(standin, compute, job, true, 0, prog))
+    }
+
+    fn small(hash: u64) -> Program {
+        Program { hash, kind: b'C', dxil: 16 << 10, ..Default::default() }
+    }
+
+    fn big(hash: u64) -> Program {
+        Program { hash, kind: b'C', dxil: 1 << 20, ..Default::default() }
+    }
+
+    fn graphics(hash: u64) -> Program {
+        Program { hash, kind: b'G', ..Default::default() }
+    }
+
+    /// a workers' queue of the test's own with `n` threads of its own (0: none – `threads` is set
+    /// by the test then)
+    fn own_workers(n: usize) -> &'static Workers {
+        let w: &'static Workers = Box::leak(Box::new(Workers::new()));
+        if n > 0 {
+            assert_eq!(w.start(n, |k| format!("xcl-tier-test-{k}"), 2 << 20), n, "its threads started");
+        }
+        w
+    }
+
+    /// Pipelines sent in four tiers' mix come out tier 1 first – the known and the translated
+    /// ones in one queue, in the order sent – then the cold ones in the order sent; the depths
+    /// count each from its push to its take, by tier and kind (P1; M-P1, M-P6).
+    #[test]
+    fn tiers_give_tier_one_first_and_each_tier_in_order() {
+        let w = own_workers(0);
+        // (no thread: as if one were there, so that `push` queues; the takes are the test's)
+        w.threads.store(1, Ordering::Release);
+        let a = pending(0x7A1E_3001, true, None, small(0x7A1E_30A1));
+        let b = pending(0x7A1E_3002, true, None, small(0x7A1E_30A2));
+        let c = pending(0x7A1E_3003, false, None, graphics(0x7A1E_30A3));
+        let d = pending(0x7A1E_3004, false, None, graphics(0x7A1E_30A4));
+        let e = pending(0x7A1E_3005, true, None, small(0x7A1E_30A5));
+        for (p, t) in [(&a, TIER_COLD), (&b, TIER_KNOWN), (&c, TIER_COLD), (&d, TIER_TRANSLATED), (&e, TIER_KNOWN)] {
+            assert!(w.push(p, t));
+            assert_eq!(p.tier.load(Ordering::Relaxed), t);
+        }
+        assert_eq!(w.depth.load(Ordering::Relaxed), 5);
+        assert_eq!(w.depths(), [[0, 2], [1, 0], [1, 1]], "[tier][graphics, compute]");
+        let mut order = Vec::new();
+        while let Some((p, big)) = w.try_next() {
+            assert!(!big);
+            order.push(p.standin);
+        }
+        assert_eq!(order, [0x7A1E_3002, 0x7A1E_3004, 0x7A1E_3005, 0x7A1E_3001, 0x7A1E_3003], "tier 1 first, each tier in the order sent");
+        assert_eq!((w.depth.load(Ordering::Relaxed), w.depths()), (0, [[0; 2]; 3]), "counted out when taken");
+    }
+
+    /// A big compute pipeline of tier 1 is taken only while no worker holds the turn of such a one:
+    /// the next such one is passed over where it is – the tier's others and the cold ones are taken
+    /// – until the turn is given back (`commit_wait_over`, its holder's thread: also when its turn
+    /// ends – `BigTurn`); a big one of the cold tier is not held (A3).
+    #[test]
+    fn a_big_pipeline_of_tier_one_waits_for_the_turn_of_the_one_before() {
+        let w = own_workers(0);
+        w.threads.store(1, Ordering::Release);
+        let x1 = pending(0x7A1E_3101, true, None, big(0x7A1E_31A1));
+        let x2 = pending(0x7A1E_3102, true, None, big(0x7A1E_31A2));
+        let s = pending(0x7A1E_3103, true, None, small(0x7A1E_31A3));
+        let cb = pending(0x7A1E_3104, true, None, big(0x7A1E_31A4));
+        for (p, t) in [(&x1, TIER_KNOWN), (&x2, TIER_TRANSLATED), (&s, TIER_KNOWN), (&cb, TIER_COLD)] {
+            assert!(w.push(p, t));
+        }
+        let take = || w.try_next().map(|(p, big)| (p.standin, big));
+        assert_eq!(take(), Some((0x7A1E_3101, true)), "the first big one: its turn");
+        let turn = BigTurn::hold(w);
+        assert_eq!(take(), Some((0x7A1E_3103, false)), "the second passed over: the next of tier 1");
+        assert_eq!(take(), Some((0x7A1E_3104, false)), "a cold big one is not held");
+        assert_eq!(take(), None, "only the held one left");
+        assert_eq!(w.depth.load(Ordering::Relaxed), 1);
+        // (past its wait for commit; another thread's give-back gives nothing back)
+        std::thread::spawn(commit_wait_over).join().unwrap();
+        assert_eq!(take(), None, "the turn is its holder's");
+        commit_wait_over();
+        assert_eq!(take(), Some((0x7A1E_3102, true)), "the turn given back: the second big one");
+        assert_eq!((take(), w.depth.load(Ordering::Relaxed)), (None, 0));
+        // the end of the first's turn, given back already: nothing; the end of the second's
+        // (never past a wait for commit – refused, say): given back
+        drop(turn);
+        assert!(w.lock().big_out, "the second's turn is held");
+        let second = BigTurn::hold(w);
+        drop(second);
+        assert!(!w.lock().big_out, "the end of the second's turn gave it back");
+    }
+
+    /// A worker waiting for work wakes for a push (P2; M-P2).
+    #[test]
+    fn a_waiting_worker_wakes_for_a_push() {
+        let w = own_workers(0);
+        w.threads.store(1, Ordering::Release);
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let (p, _) = w.next();
+            tx.send(p.standin).unwrap();
+        });
+        // (waiting by now)
+        std::thread::sleep(ms(100));
+        assert!(rx.try_recv().is_err(), "nothing to take yet");
+        assert!(w.push(&pending(0x7A1E_3201, false, None, graphics(0x7A1E_32A1)), TIER_COLD));
+        assert_eq!(rx.recv_timeout(ms(5000)), Ok(0x7A1E_3201), "woken by the push");
+        waiter.join().unwrap();
+    }
+
+    /// Four workers, four threads sending 100 pipelines each of every tier – some big compute ones
+    /// of tier 1 –: every one built within 10 s (no lost wakeup), the depths back to zero, and no
+    /// two big ones of tier 1 in their waits for commit at once (A3). Stand-ins 0x7A1E_33xx –
+    /// 0x7A1E_34xx.
+    #[test]
+    fn workers_build_everything_sent_from_many_threads() {
+        let w = own_workers(4);
+        let (built, big_now, big_most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let senders: Vec<_> = (0..4usize)
+            .map(|s| {
+                let (built, big_now, big_most) = (built.clone(), big_now.clone(), big_most.clone());
+                std::thread::spawn(move || {
+                    for i in 0..100usize {
+                        let tier = [TIER_KNOWN, TIER_TRANSLATED, TIER_COLD][i % 3];
+                        let is_big = i % 10 == 0 && tier != TIER_COLD;
+                        let (built, big_now, big_most) = (built.clone(), big_now.clone(), big_most.clone());
+                        let job: Job = Box::new(move || {
+                            if is_big {
+                                // its wait for commit (one at a time), then its driver compile
+                                big_most.fetch_max(big_now.fetch_add(1, Ordering::AcqRel) + 1, Ordering::AcqRel);
+                                std::thread::sleep(ms(2));
+                                big_now.fetch_sub(1, Ordering::AcqRel);
+                                commit_wait_over();
+                                std::thread::sleep(ms(1));
+                            }
+                            built.fetch_add(1, Ordering::AcqRel);
+                            0x7A1E_3FF1
+                        });
+                        let k = 0x7A1E_3300 + s * 100 + i;
+                        let prog = if is_big { big(k as u64) } else { small(k as u64) };
+                        assert!(w.push(&pending(k, true, Some(job), prog), tier));
+                    }
+                })
+            })
+            .collect();
+        for s in senders {
+            s.join().unwrap();
+        }
+        assert!(poll(ms(10_000), || built.load(Ordering::Acquire) == 400), "built {} of 400", built.load(Ordering::Acquire));
+        assert!(poll(ms(1000), || w.depth.load(Ordering::Relaxed) == 0), "depth {}", w.depth.load(Ordering::Relaxed));
+        assert_eq!(w.depths(), [[0; 2]; 3]);
+        assert_eq!(big_most.load(Ordering::Acquire), 1, "one big pipeline of tier 1 in its wait at a time");
+        assert!(!w.lock().big_out, "every turn given back");
+    }
+
+    /// With no worker thread a pipeline sent is given up as before 0023.2: counted out again, its
+    /// queued state over, its job left for a bind, nothing queued (P6; M-P5).
+    #[test]
+    fn with_no_worker_a_sent_pipeline_is_given_up_as_before() {
+        let w = own_workers(0);
+        let p = pending(0x7A1E_3601, true, Some(Box::new(|| 0)), small(0x7A1E_36A1));
+        // (as `send` does before)
+        p.note_queued();
+        assert!(!w.push(&p, TIER_KNOWN), "no thread: given up");
+        assert_eq!((w.depth.load(Ordering::Relaxed), w.depths()), (0, [[0; 2]; 3]));
+        assert_eq!(p.queued.load(Ordering::Acquire), STATE_DONE, "not counted as building");
+        assert!(p.job.lock().unwrap().is_some(), "its job left for a bind");
+        assert!(w.try_next().is_none(), "nothing queued");
+    }
+
+    /// A pipeline whose job a bind took while it waited in the queue is passed over by the worker
+    /// that takes it – counted out of the queue then, as before 0023.2 – and the worker goes on.
+    #[test]
+    fn a_pipeline_whose_job_a_bind_took_is_passed_over_and_counted_out() {
+        let w = own_workers(1);
+        let (started_tx, started) = mpsc::channel();
+        let (open, gate) = mpsc::channel::<()>();
+        let held: Job = Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            0x7A1E_3FF2
+        });
+        assert!(w.push(&pending(0x7A1E_3701, true, Some(held), small(0x7A1E_37A1)), TIER_COLD));
+        started.recv_timeout(ms(5000)).expect("its one thread holds a build");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let r2 = ran.clone();
+        let x = pending(
+            0x7A1E_3702,
+            true,
+            Some(Box::new(move || {
+                r2.fetch_add(1, Ordering::AcqRel);
+                0x7A1E_3FF3
+            })),
+            small(0x7A1E_37A2),
+        );
+        assert!(w.push(&x, TIER_KNOWN));
+        assert_eq!(w.depth.load(Ordering::Relaxed), 1, "queued");
+        // a bind takes its job and builds it on its own thread (`resolve_wait_for` with no limit)
+        let job = x.job.lock().unwrap().take().unwrap();
+        run(&x, job, Builder::Here);
+        assert_eq!((ran.load(Ordering::Acquire), x.real.load(Ordering::Acquire)), (1, 0x7A1E_3FF3));
+        assert_eq!(w.depth.load(Ordering::Relaxed), 1, "still counted: no worker took it yet");
+        drop(open);
+        assert!(poll(ms(5000), || w.depth.load(Ordering::Relaxed) == 0), "taken by the worker");
+        let (tx, rx) = mpsc::channel();
+        let next: Job = Box::new(move || {
+            let _ = tx.send(());
+            0x7A1E_3FF4
+        });
+        assert!(w.push(&pending(0x7A1E_3703, true, Some(next), small(0x7A1E_37A3)), TIER_COLD));
+        rx.recv_timeout(ms(5000)).expect("the worker went on");
+        assert_eq!(ran.load(Ordering::Acquire), 1, "passed over: not built again");
+    }
+
+    /// One worker at a time waits for commit for a big compute pipeline of tier 1 (A3: three such
+    /// builds would hold every worker in the wait): while the first's build waits (an injected look:
+    /// 2 GiB available, then 4) the second is not taken – the tier's small one and a cold one are, by
+    /// the other two workers –; once the first is past its wait, as `real::translated_compute_pso`
+    /// is (`commit_wait_over`), the second is taken while the first still builds. Stand-ins
+    /// 0x7A1E_38xx.
+    #[test]
+    fn one_worker_at_a_time_waits_for_commit_for_a_big_pipeline_of_tier_one() {
+        let w = own_workers(3);
+        static AVAILABLE: AtomicU64 = AtomicU64::new(2 << 30);
+        let counts: &'static [AtomicU64; 3] = Box::leak(Box::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (open, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        // a big one's build: its wait for commit, the turn given back past it, then the driver's
+        // compile – the first's held at a gate until the test opens it
+        let big_job = |name: [&'static str; 3], held: bool| -> Job {
+            let (seen, gate) = (seen.clone(), gate.clone());
+            Box::new(move || {
+                seen.lock().unwrap().push(name[0]);
+                super::super::real::wait_for_commit_in(counts, || Some(AVAILABLE.load(Ordering::Acquire)), ms(20));
+                commit_wait_over();
+                seen.lock().unwrap().push(name[1]);
+                if held {
+                    let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                }
+                seen.lock().unwrap().push(name[2]);
+                0x7A1E_3FF5
+            })
+        };
+        let small_job = |name: &'static str| -> Job {
+            let seen = seen.clone();
+            Box::new(move || {
+                seen.lock().unwrap().push(name);
+                0x7A1E_3FF6
+            })
+        };
+        let has = |what: &str| seen.lock().unwrap().contains(&what);
+        assert!(w.push(&pending(0x7A1E_3801, true, Some(big_job(["X1", "X1 past", "X1 done"], true)), big(0x7A1E_38A1)), TIER_KNOWN));
+        assert!(w.push(&pending(0x7A1E_3802, true, Some(big_job(["X2", "X2 past", "X2 done"], false)), big(0x7A1E_38A2)), TIER_KNOWN));
+        assert!(w.push(&pending(0x7A1E_3803, true, Some(small_job("S")), small(0x7A1E_38A3)), TIER_KNOWN));
+        assert!(w.push(&pending(0x7A1E_3804, false, Some(small_job("C")), graphics(0x7A1E_38A4)), TIER_COLD));
+        assert!(poll(ms(5000), || has("X1") && has("S") && has("C")), "the first big one waits for commit, the others are built: {:?}", seen.lock().unwrap());
+        std::thread::sleep(ms(200));
+        assert!(!has("X2"), "the second big one waits for the first's wait: {:?}", seen.lock().unwrap());
+        assert_eq!(counts[2].load(Ordering::Acquire), 1, "one build waits for commit");
+        assert_eq!(w.depth.load(Ordering::Relaxed), 1, "the second still queued");
+        AVAILABLE.store(4 << 30, Ordering::Release);
+        assert!(poll(ms(5000), || has("X2 done")), "commit there: the second built: {:?}", seen.lock().unwrap());
+        assert!(has("X1 past") && !has("X1 done"), "while the first still builds: {:?}", seen.lock().unwrap());
+        drop(open);
+        assert!(poll(ms(5000), || has("X1 done")), "{:?}", seen.lock().unwrap());
+        let seen = seen.lock().unwrap().clone();
+        let at = |what: &str| seen.iter().position(|&s| s == what).unwrap();
+        assert!(at("X1 past") < at("X2"), "the second taken once the first was past its wait: {seen:?}");
+        assert_eq!(counts[2].load(Ordering::Acquire), 0);
+        assert_eq!(w.depth.load(Ordering::Relaxed), 0);
+        assert!(poll(ms(1000), || !w.lock().big_out), "every turn given back");
+    }
+
+    /// A translation lookup by its programs' hashes and translation parameters.
+    struct Disk {
+        /// (hash, stage, sampler base) → static samplers
+        on: Vec<(u64, Stage, u32, u32)>,
+        asked: RefCell<Vec<(u64, Stage, u32, bool)>>,
+    }
+
+    impl Disk {
+        fn by(&self, h: u64, stage: Stage, base: u32, split: bool) -> Option<u32> {
+            self.asked.borrow_mut().push((h, stage, base, split));
+            self.on.iter().find(|f| (f.0, f.1, f.2) == (h, stage, base)).map(|f| f.3)
+        }
+
+        fn asked(&self) -> Vec<(u64, Stage, u32, bool)> {
+            self.asked.take()
+        }
+    }
+
+    /// A pipeline's tier (`tier_with`, P4): known to the ledger – first; its shaders' translations
+    /// on disk – said so when made, or found by their hashes now: a CS (also one not found when
+    /// made, A2), a VS and its console PS, the PS at the sampler base the VS's static samplers give
+    /// it, with the program's split flag –; else, and with the switch off, cold; a pipeline with no
+    /// program, or whose shaders are translated otherwise, is cold with no look at the disk.
+    #[test]
+    fn the_tier_comes_from_the_ledger_and_the_shaders_translations() {
+        let disk = Disk { on: vec![(0xC5, Stage::Compute, 0, 0), (0x55, Stage::Vertex, 0, 3), (0xB5, Stage::Pixel, 3, 1), (0xB6, Stage::Pixel, 0, 1)], asked: RefCell::default() };
+        let by = |h, st, base, split| disk.by(h, st, base, split);
+        let known = |k: u64| k == 0x7A1E_4C01;
+        let tier = |p: &Program| tier_with(p, true, known, by);
+        let cs = |h: u64, translated: Option<bool>| Program { kind: b'C', shaders: [h, 0], split: true, translated, ..small(0x7A1E_39A1) };
+        let gs = |vs: u64, ps: u64, translated: Option<bool>| Program { shaders: [vs, ps], split: true, translated, ..graphics(0x7A1E_39A2) };
+        // the ledger first, whatever the disk
+        assert_eq!(tier(&Program { key: 0x7A1E_4C01, ..cs(0xC6, None) }), TIER_KNOWN);
+        assert!(disk.asked().is_empty());
+        // compute
+        assert_eq!(tier(&cs(0xC6, Some(true))), TIER_TRANSLATED, "found when made");
+        assert!(disk.asked().is_empty());
+        assert_eq!(tier(&cs(0xC5, None)), TIER_TRANSLATED);
+        assert_eq!(disk.asked(), [(0xC5, Stage::Compute, 0, true)]);
+        assert_eq!(tier(&cs(0xC5, Some(false))), TIER_TRANSLATED, "not found when made, found now (A2)");
+        assert_eq!(tier(&cs(0xC6, Some(false))), TIER_COLD);
+        assert_eq!(tier(&cs(0xC6, None)), TIER_COLD);
+        assert_eq!(tier(&cs(0, None)), TIER_COLD, "no CS");
+        disk.asked();
+        // graphics
+        assert_eq!(tier(&gs(0x55, 0xB5, None)), TIER_TRANSLATED);
+        assert_eq!(disk.asked(), [(0x55, Stage::Vertex, 0, true), (0xB5, Stage::Pixel, 3, true)], "the PS at the VS's sampler count");
+        assert_eq!(tier(&gs(0x55, 0xB6, None)), TIER_COLD, "the PS on disk at another sampler base only");
+        assert_eq!(tier(&gs(0x55, 0, None)), TIER_TRANSLATED, "no console PS");
+        disk.asked();
+        assert_eq!(tier(&gs(0x56, 0xB5, None)), TIER_COLD);
+        assert_eq!(disk.asked(), [(0x56, Stage::Vertex, 0, true)], "the PS not asked without its VS");
+        assert_eq!(tier(&gs(0x55, 0xB5, Some(false))), TIER_COLD, "a console HS, DS or GS");
+        assert_eq!(tier(&Program { kind: b'M', translated: Some(false), shaders: [0x55, 0], ..Default::default() }), TIER_COLD, "a mesh stream");
+        assert_eq!(tier(&Program::default()), TIER_COLD, "no program (`submit`)");
+        assert!(disk.asked().is_empty(), "none of those looked up");
+        // the switch off: all cold
+        for p in [Program { key: 0x7A1E_4C01, ..cs(0xC5, None) }, cs(0xC5, Some(true)), gs(0x55, 0xB5, None)] {
+            assert_eq!(tier_with(&p, false, known, by), TIER_COLD);
+        }
+        // this run's switch (XCL_PSO_TIERS=0: its own process)
+        let p = pending(0x7A1E_3901, true, None, cs(0xC5, Some(true)));
+        assert_eq!(tier_of(&p), if tiers_on() { TIER_TRANSLATED } else { TIER_COLD }, "XCL_PSO_TIERS on: {}", tiers_on());
+        let env = std::env::var("XCL_PSO_TIERS").ok();
+        assert_eq!(tiers_on(), env.as_deref().map(str::trim) != Some("0"), "XCL_PSO_TIERS={env:?}: on unless 0");
+    }
+
+    /// A pipeline whose shader another pipeline's build translated after it was made is tier 1 when
+    /// sent (A2): a compute one not translated when made, and a graphics one whose PS was not on disk
+    /// when the first pipeline of that PS was sent – through the translation cache as a build stores
+    /// it (a folder of the test's own: the user's cache is never written).
+    #[test]
+    fn a_pipeline_whose_shader_a_build_stored_since_is_tier_one_when_sent() {
+        use crate::gpu::recomp::pso::{translate_for_test, translated_by_hash_in, Compiled};
+        let dir = std::env::temp_dir().join(format!("xcl-tier-a2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let by = |h, st, base, split| translated_by_hash_in(&dir, 42, h, st, base, 4, split);
+        let (cs, vs, ps) = (b"a console CS (A2)".as_slice(), b"a console VS (A2)".as_slice(), b"a console PS (A2)".as_slice());
+        let fnv = crate::gpu::shader::fnv64;
+        let compiled = |samplers: usize| Compiled { dxil: vec![1; 8], samplers: vec![([0; 4], false); samplers] };
+        // compute: not on disk when made
+        let c = Program { kind: b'C', shaders: [fnv(cs), 0], split: true, translated: Some(false), ..small(fnv(cs)) };
+        assert_eq!(tier_with(&c, true, |_| false, by), TIER_COLD, "not translated yet");
+        translate_for_test(&dir, 42, cs, Stage::Compute, 0, 4, true, compiled(0));
+        assert_eq!(tier_with(&c, true, |_| false, by), TIER_TRANSLATED, "a clone's build stored it since");
+        // graphics: G1 and G2 share their PS; its translation comes with G1's build
+        translate_for_test(&dir, 42, vs, Stage::Vertex, 0, 4, true, compiled(2));
+        let g = Program { shaders: [fnv(vs), fnv(ps)], split: true, ..graphics(fnv(vs)) };
+        assert_eq!(tier_with(&g, true, |_| false, by), TIER_COLD, "G1: its PS not translated yet");
+        translate_for_test(&dir, 42, ps, Stage::Pixel, 2, 4, true, compiled(1));
+        assert_eq!(tier_with(&g, true, |_| false, by), TIER_TRANSLATED, "G2, after G1's build");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// PP3's lines: the queue line, every program's skips, the `[waits]` and end lines. Programs
+/// 0x7A1E_3Cxx – 0x7A1E_3Dxx.
+#[cfg(test)]
+mod queue_line_tests {
+    use super::*;
+
+    /// The queue line: its prefix (no tool's: not "pipelines (2 s)"), the queue now by tier and
+    /// kind, the rest since the last line said and so far, in this order (Q1).
+    #[test]
+    fn the_queue_line_says_its_fields_in_order() {
+        let last = QueueStats { tiers: [[0; 2]; 3], dxc: (0, 300), commit: [[2, 4000, 0], [1, 1000, 1]], first_uses: 684 };
+        let now = QueueStats { tiers: [[1, 2], [10, 2], [230, 10]], dxc: (1, 302), commit: [[5, 4500, 2], [3, 2800, 1]], first_uses: 688 };
+        let l = queue_text(&last, &now, "8cfa1517f0f10047 ×812 (1 programs)");
+        assert_eq!(
+            l,
+            "pipeline queue (2 s): workers' queue 3 known + 12 translated + 240 cold (241 graphics, 14 compute); DXC compiles 1 running, 2 done (302 so far); big compiles waited for commit 500 ms on the big lane (3 begun, 2 waiting now) and 1800 ms on the workers (2 begun, 1 waiting now), 7 s so far; 4 first used with their built pipeline (688 so far); skipped most of every program: 8cfa1517f0f10047 ×812 (1 programs)"
+        );
+        assert!(!l.contains("pipelines (2 s)") && !l.contains("XCL_SKIP_CS") && !l.contains("took "), "no tool's pattern: {l}");
+        let idle = queue_text(&QueueStats::default(), &QueueStats::default(), "none");
+        assert!(idle.starts_with("pipeline queue (2 s): workers' queue 0 known + 0 translated + 0 cold (0 graphics, 0 compute); DXC compiles 0 running, 0 done (0 so far)") && idle.ends_with("skipped most of every program: none"), "{idle}");
+    }
+
+    /// Every program's skips are counted, not only the first 32 named (Q2): of 40 programs the 40th,
+    /// skipped most, comes first – the naming of the first 32 as before –; a full table counts the
+    /// rest apart; hash 0 is not a program.
+    #[test]
+    fn skips_are_counted_for_every_program_not_only_the_first_32() {
+        let t = SkipTable::<64>::new();
+        let mut named = Named { seen: Vec::new() };
+        for i in 0..40u64 {
+            for _ in 0..=i {
+                t.note(0x7A1E_3C00 + i);
+                let _ = named.first_time(0x7A1E_3C00 + i);
+            }
+        }
+        let (programs, most) = t.most(8);
+        assert_eq!(programs, 40);
+        assert_eq!(most, (0..8u64).map(|k| (0x7A1E_3C27 - k, 40 - k)).collect::<Vec<_>>(), "the most skipped first – the 40th program's");
+        assert_eq!(named.seen.len(), 32, "named: the first 32, as before");
+        assert!(!named.seen.iter().any(|e| e.0 == 0x7A1E_3C27));
+        assert_eq!(t.text(2), "000000007a1e3c27 ×40, 000000007a1e3c26 ×39 (40 programs)");
+        let full = SkipTable::<4>::new();
+        for h in 1..=6u64 {
+            full.note(h);
+        }
+        full.note(0);
+        assert_eq!(full.most(8).0, 4, "4 places");
+        assert_eq!(full.most(8).1.iter().map(|e| e.0).collect::<Vec<_>>(), [1, 2, 3, 4], "4's own place is 1's: it is counted in one of the next");
+        assert_eq!(full.others.load(Ordering::Relaxed), 2, "2 counted apart");
+        assert!(full.text(8).ends_with("(4 programs, 2 skips of programs past its 4 places)"), "{}", full.text(8));
+        assert_eq!(SkipTable::<4>::new().text(8), "none");
+    }
+
+    /// A skip told to `note_skip` is counted for its program in every program's table; the
+    /// `[waits]` line keeps every field before 0023.2 in their place and ends with the programs
+    /// skipped most; the end line says them too (atomics only).
+    #[test]
+    fn the_waits_and_end_lines_name_the_programs_skipped_most() {
+        let s = 0x7A1E_3D01usize;
+        submit_held_for_test(s, true, Program { hash: 0x7A1E_3DA1, kind: b'C', dxil: 16 << 10, ..Default::default() });
+        for _ in 0..3 {
+            note_skip(s);
+        }
+        let (_, all) = SKIPS.most(4096);
+        assert_eq!(all.iter().find(|e| e.0 == 0x7A1E_3DA1).map(|e| e.1), Some(3), "three skips of its program");
+        let l = probe_line();
+        assert!(l.starts_with("pipelines: ") && l.contains(" skipped (most: "), "{l}");
+        let (still, most) = (l.find("; the process stood still ").expect("its last field before 0023.2"), l.find(" s so far; skipped most of every program: ").expect("the clause"));
+        assert!(still < most && l[most..].contains("×"), "after every field before 0023.2: {l}");
+        let e = end_line();
+        assert!(e.starts_with("pipelines at the end: ") && e.contains(" skipped (pipeline not built); skipped most of every program: ") && e.contains("×"), "{e}");
+        let _ = released(s);
+    }
+
+    /// B50: the end line's fields in their places – built, failed and skipped from `report_counts`'
+    /// order (0, 1, 5) – and the `[waits]` line's (`probe_text`): every field before 0023.2 where it
+    /// was, the ledger's note only when it is not trusted, the programs skipped most of every one last.
+    #[test]
+    fn the_end_and_waits_lines_say_each_field_in_its_place() {
+        assert_eq!(
+            end_text([689, 12, 3, 4, 5, 20307], "000000007a1e3da1 ×3"),
+            "pipelines at the end: 689 built, 12 failed, 20307 skipped (pipeline not built); skipped most of every program: 000000007a1e3da1 ×3"
+        );
+        let s = Stats { built: 1, failed: 2, refused: 3, went_late: 4, went_late_big: 5, late_binds: 6, skipped: 7, queued: [8, 9, 10], building: [11, 12, 13, 14], in_driver: 15, in_driver_most: 16 };
+        assert_eq!(
+            probe_text(&s, (17, false), [18, 19], 20, "a ×1", "b ×2"),
+            "pipelines: 1 built, 2 failed; 3 programs refused, 4 + 5 big late (6 late binds), 7 skipped (most: a ×1); queued 8 + 9 big + 10 ahead, building 12 + 13 big + 11 binding + 14 ahead, 15 in the driver (at most 16 at once); sized from the translation cache 18, estimated 19; ledger 17 keys (not trusted); the process stood still 20 s so far; skipped most of every program: b ×2"
+        );
+        assert!(probe_text(&s, (17, true), [18, 19], 20, "a", "b").contains("; ledger 17 keys; the process stood still 20 s so far; skipped most of every program: b"), "trusted: no note");
+    }
+}
+
+/// MP4: the first use of each pipeline built in this run. Stand-ins 0x7A1E_5xxx.
+#[cfg(test)]
+mod first_use_tests {
+    use super::*;
+
+    /// A pipeline built by a worker and then bound three times – `resolve` twice, `resolve_wait`
+    /// once – is told once, at its first bind, with its program, where it was built and when (F1);
+    /// a first use through `resolve_wait`, and through a wait with a limit that sees its build end,
+    /// is told as well (each place a resolve gives the real pipeline).
+    #[test]
+    fn the_first_use_of_a_built_pipeline_is_recorded_once() {
+        let (s, s2, s3) = (0x7A1E_5001usize, 0x7A1E_5002usize, 0x7A1E_5003usize);
+        let mine = |s: usize| FIRST_MINE.with(|m| m.borrow().iter().filter(|&&x| x == s).count());
+        let prog = |hash: u64| Program { hash, kind: b'C', dxil: 16 << 10, ..Default::default() };
+        submit_program(s, true, Box::new(|| 0x7A1E_5F01), false, 0, prog(0x7A1E_50A1));
+        submit_program(s2, true, Box::new(|| 0x7A1E_5F02), false, 0, prog(0x7A1E_50A2));
+        let built = |s: usize| {
+            let t = Instant::now();
+            while is_pending(s) {
+                assert!(t.elapsed() < Duration::from_secs(10), "its build did not end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        built(s);
+        assert_eq!(mine(s), 0, "built, not used yet");
+        assert_eq!(resolve(s), 0x7A1E_5F01);
+        assert_eq!(mine(s), 1, "told at its first bind");
+        assert_eq!(resolve(s), 0x7A1E_5F01);
+        assert_eq!(resolve_wait(s), 0x7A1E_5F01);
+        assert_eq!(mine(s), 1, "told once");
+        if FIRST.n.load(Ordering::Acquire) <= 1024 {
+            let found: Vec<FirstUse> = FIRST.recorded().into_iter().filter(|u| u.hash == 0x7A1E_50A1).collect();
+            assert_eq!(found.len(), 1, "one place: {found:?}");
+            let u = found[0];
+            assert_eq!((u.standin, u.kind, u.dxil, u.lane), (s, b'C', 16 << 10, LANE_WORKERS));
+            assert!(u.built_ms > 0 && u.at_ms >= u.built_ms, "{u:?}");
+        } else {
+            crate::gpu::recomp::runner::skip_config("the first uses' 1024 places are full: its place not looked for");
+        }
+        // first used through `resolve_wait`, built already
+        built(s2);
+        assert_eq!(resolve_wait(s2), 0x7A1E_5F02);
+        assert_eq!(mine(s2), 1, "told by resolve_wait");
+        // first used through a wait with a limit that sees its build end – while no lane test holds
+        // the process's workers at its gates (its wait is cut at the frame's cap, 2 s)
+        let _lanes = super::lane_tests::lanes();
+        submit_program(
+            s3,
+            true,
+            Box::new(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                0x7A1E_5F03
+            }),
+            false,
+            0,
+            prog(0x7A1E_50A3),
+        );
+        assert_eq!(resolve_wait_for(s3, Some(Duration::from_millis(3000))), 0x7A1E_5F03, "waited for");
+        assert_eq!(mine(s3), 1, "told by the wait");
+        // (their fake pipelines handed back, not released)
+        for s in [s, s2, s3] {
+            let _ = released(s);
+        }
+    }
+
+    /// The places' protocol (F2): a use is read once, when ready; a place claimed and not written
+    /// yet stops the reader until it is; those past the places are counted, said once.
+    #[test]
+    fn a_first_use_place_is_read_only_once_it_is_ready() {
+        let f = FirstUses::<2>::new();
+        let u = FirstUse { hash: 0x7A1E_50A2, standin: 0x7A1E_5002, kind: b'C', dxil: 16 << 10, estimated: false, lane: LANE_WORKERS, driver_ms: 12, built_ms: 1000, at_ms: 1250, presents: 77 };
+        f.note(&u);
+        assert_eq!(f.lines(), ["[pso] first use of 000000007a1e50a2 (CS, 16 KB of DXIL) with its built pipeline at 1.250 s (77 presents so far): 250 ms after its build (on a worker, 12 ms in the driver; #1)"]);
+        assert!(f.lines().is_empty(), "read once");
+        // claimed, not written yet: the reader stops there
+        assert_eq!(f.n.fetch_add(1, Ordering::AcqRel), 1);
+        assert!(f.lines().is_empty(), "not ready");
+        let s = &f.slots[1];
+        s.hash.store(0, Ordering::Relaxed);
+        s.standin.store(0x7A1E_5003, Ordering::Relaxed);
+        s.what.store(b'G' as u64 | (LANE_HERE as u64) << 8, Ordering::Relaxed);
+        s.built_ms.store(2000, Ordering::Relaxed);
+        s.at_ms.store(2000, Ordering::Relaxed);
+        s.ready.store(true, Ordering::Release);
+        assert_eq!(f.lines(), ["[pso] first use of stand-in 0x7a1e5003 with its built pipeline at 2.000 s (0 presents so far): 0 ms after its build (on a binding thread, 0 ms in the driver; #2)"]);
+        // past the places
+        f.note(&FirstUse { hash: 0x7A1E_50A4, ..u });
+        f.note(&FirstUse { hash: 0x7A1E_50A5, ..u });
+        assert_eq!(f.lines(), ["[pso] first uses of built pipelines past the first 2 are counted only (the pipeline queue line)"]);
+        assert!(f.lines().is_empty(), "said once");
+        assert_eq!(f.n.load(Ordering::Acquire), 4, "counted");
+        // (no tool's pattern: `[pso] <hash> … took N ms in the driver`, `refused`, `still building`, `work of`)
+        let l = first_use_line(&u, 1);
+        assert!(!l.contains("took ") && !l.starts_with("[pso] refused") && !l.starts_with("[pso] still") && !l.starts_with("[pso] work of"), "{l}");
     }
 }

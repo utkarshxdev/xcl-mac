@@ -230,8 +230,9 @@ unsafe impl Send for Uploader {}
 /// queue (raw pointer) → its uploader, while no batch uses it
 static UPLOADERS: std::sync::Mutex<Option<std::collections::HashMap<usize, Uploader>>> = std::sync::Mutex::new(None);
 
-/// bytes of the upload buffers kept (`Uploader::staging`; one left behind by a timed-out
-/// upload stays counted – it is never dropped)
+/// bytes of the upload buffers kept (`Uploader::staging`) and of one made for a texture over the
+/// cap while its upload runs (`OwnStaging`); one left behind by a timed-out upload stays counted –
+/// it is never dropped
 static STAGING_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The upload buffers' bytes (`XCL_ACTIVITY`).
@@ -242,6 +243,57 @@ pub fn staging_bytes() -> u64 {
 /// the smallest upload buffer made, and the placement alignment of texture data in it
 const STAGING_MIN: u64 = 4 << 20;
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+
+/// `XCL_UPLOAD_STAGING_MB`'s default: the kept upload buffer's bytes and one run's at most.
+pub const STAGING_CAP: u64 = 128 << 20;
+
+/// The cap on the kept upload buffer (`Uploader::staging`) and on one run of an upload
+/// (`plan_runs`), and the title textures' batch (`batch_bytes`): `XCL_UPLOAD_STAGING_MB`, read once
+/// (`host_main`, before the title runs). Before 0023.2 the kept buffer only grew, to the next power
+/// of two of the largest batch: 4 → 32 → 128 → 256 MiB in run 66, the last at 92.1 s a block of its
+/// own in D3DMetal's count (+256 MB for the rest of the run, wired while the GPU works). Unset or
+/// not a number: 128 MiB. A number of MiB: that, raised to 16 (with 1 – 15 a texture of a few MiB
+/// would go through a buffer of its own) and 4096 at most. `0`: no cap, as before 0023.2 – one run
+/// a batch, the kept buffer grown to the next power of two, the title textures' batches 256 MiB.
+pub fn staging_cap() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(c) = TEST_CAP.with(|c| c.get()) {
+        return c;
+    }
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| staging_cap_for(std::env::var("XCL_UPLOAD_STAGING_MB").ok().as_deref()))
+}
+
+/// `XCL_UPLOAD_STAGING_MB`'s value → the cap (None: none) – `staging_cap`.
+fn staging_cap_for(v: Option<&str>) -> Option<u64> {
+    match v.and_then(|v| v.trim().parse::<u64>().ok()) {
+        None => Some(STAGING_CAP),
+        Some(0) => None,
+        Some(mb) => Some(mb.clamp(16, 4096) << 20),
+    }
+}
+
+/// The console bytes of one batch of title-texture uploads at most (`title_textures`): the cap – a
+/// batch's PC staging bytes can be more, and `upload_batch_masked_run` cuts it in runs of at most
+/// the cap; 256 MiB with none, as before 0023.2.
+pub fn batch_bytes() -> usize {
+    batch_bytes_for(staging_cap())
+}
+
+fn batch_bytes_for(cap: Option<u64>) -> usize {
+    cap.map_or(256 << 20, |c| c as usize)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) this thread's uploads' cap instead of `XCL_UPLOAD_STAGING_MB`'s (`Some(None)`: none)
+    static TEST_CAP: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    /// (tests) the runs of this thread's last upload: (items, staging bytes, a buffer of its own)
+    static TEST_RUNS: std::cell::RefCell<Vec<(usize, u64, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// (tests) bytes of this thread's buffers of their own alive (`OwnStaging`): made, and not let
+    /// go yet – `STAGING_BYTES` is the process's, which other tests move
+    static TEST_OWN_LIVE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 impl Drop for Uploader {
     fn drop(&mut self) {
@@ -260,14 +312,15 @@ impl Uploader {
         Ok(Uploader { alloc, list, fence, value: 0, staging: None })
     }
 
-    /// An upload buffer of at least `bytes`, mapped: the one kept, or a bigger one.
-    unsafe fn staging(&mut self, dev: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, *mut u8), String> {
-        if let Some((b, p, cap)) = &self.staging {
-            if *cap >= bytes {
+    /// An upload buffer of at least `bytes` (one run's: not over the cap), mapped: the one kept, or
+    /// a bigger one that replaces it – never made above the cap (`kept_capacity`).
+    unsafe fn staging(&mut self, dev: &ID3D12Device, bytes: u64, cap: Option<u64>) -> Result<(ID3D12Resource, *mut u8), String> {
+        if let Some((b, p, c)) = &self.staging {
+            if *c >= bytes {
                 return Ok((b.clone(), *p));
             }
         }
-        let cap = bytes.max(STAGING_MIN).next_power_of_two();
+        let cap = kept_capacity(bytes, cap);
         let b = buffer(dev, cap)?;
         let mut p = std::ptr::null_mut();
         b.Map(0, None, Some(&mut p)).map_err(err)?;
@@ -276,6 +329,160 @@ impl Uploader {
         self.staging = Some((b.clone(), p as *mut u8, cap));
         Ok((b, p as *mut u8))
     }
+}
+
+/// The kept upload buffer's capacity for a run of `bytes` when the one kept is smaller (or there is
+/// none): 4 MiB or the next power of two of `bytes`, as before 0023.2 – but never above the cap,
+/// which a run on the kept buffer is never over (`plan_runs`; with a cap under 4 MiB, the cap).
+fn kept_capacity(bytes: u64, cap: Option<u64>) -> u64 {
+    let grown = bytes.max(STAGING_MIN).next_power_of_two();
+    cap.map_or(grown, |c| grown.min(c.max(bytes)))
+}
+
+/// An upload buffer of its own for one texture whose staging is over the cap (`Run::own`), the
+/// size of its layout: mapped, counted in `STAGING_BYTES` while it lives, dropped once its run's
+/// copies were waited for – never kept (a texture of more than the cap on the PC would otherwise
+/// grow the kept buffer past it for the rest of the run). Forgotten when that wait fails, as the
+/// uploader is: the GPU may still read it.
+struct OwnStaging {
+    buffer: ID3D12Resource,
+    mapped: *mut u8,
+    bytes: u64,
+}
+
+impl OwnStaging {
+    unsafe fn new(dev: &ID3D12Device, bytes: u64) -> Result<OwnStaging, String> {
+        let buffer = buffer(dev, bytes)?;
+        let mut p = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut p)).map_err(err)?;
+        STAGING_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        TEST_OWN_LIVE.with(|l| l.set(l.get() + bytes));
+        Ok(OwnStaging { buffer, mapped: p as *mut u8, bytes })
+    }
+}
+
+impl Drop for OwnStaging {
+    fn drop(&mut self) {
+        STAGING_BYTES.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        TEST_OWN_LIVE.with(|l| l.set(l.get() - self.bytes));
+    }
+}
+
+/// A texture over the cap went through an upload buffer of its own (`OwnStaging`): said the first
+/// 4 times, then at powers of two.
+fn note_own_staging(bytes: u64, cap: Option<u64>) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        crate::xlog_info!("{}", own_staging_line(bytes, cap, n));
+    }
+}
+
+fn own_staging_line(bytes: u64, cap: Option<u64>, n: u64) -> String {
+    format!(
+        "title textures: an upload of one texture's {} MB went through an upload buffer of its own, past XCL_UPLOAD_STAGING_MB={}: made for it and let go once its copy ran ({n} so far)",
+        bytes >> 20,
+        cap.unwrap_or(0) >> 20
+    )
+}
+
+/// One submit of an upload: planned items `items` (indices into the upload's planned items, in
+/// order), each from its base (multiples of D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, from 0), the
+/// staging bytes they take, and whether it goes through a buffer of its own (one texture over the
+/// cap) rather than the kept one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Run {
+    items: std::ops::Range<usize>,
+    bases: Vec<u64>,
+    bytes: u64,
+    own: bool,
+}
+
+/// The runs an upload whose planned items take `totals` staging bytes goes in: whole items in
+/// order, at most `cap` bytes a run (bases from 0 in each), a texture over the cap alone in a run
+/// of its own buffer; with no cap one run of everything (`XCL_UPLOAD_STAGING_MB=0`, as before
+/// 0023.2). The cut is by the PC's staging bytes, not the console's: they are what the buffer
+/// holds, and a texture's PC layout can be larger than its console bytes. (One texture is not cut
+/// by subresource: its copy transitions the whole resource either way, and a second part would need
+/// footprints of its own – for a case not seen.)
+fn plan_runs(totals: &[u64], cap: Option<u64>) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (i, &t) in totals.iter().enumerate() {
+        if cap.is_some_and(|c| t > c) {
+            runs.push(Run { items: i..i + 1, bases: vec![0], bytes: t, own: true });
+            continue;
+        }
+        if let Some(r) = runs.last_mut().filter(|r| !r.own) {
+            let base = r.bytes.div_ceil(PLACEMENT) * PLACEMENT;
+            if cap.is_none_or(|c| base + t <= c) {
+                r.items.end = i + 1;
+                r.bases.push(base);
+                r.bytes = base + t;
+                continue;
+            }
+        }
+        runs.push(Run { items: i..i + 1, bases: vec![0], bytes: t, own: false });
+    }
+    runs
+}
+
+/// What `run_all` appends to the error of an item of a run that was never submitted.
+const NOT_SUBMITTED: &str = " – this part of the batch was not submitted";
+
+/// Whether a failed item's error (`upload_batch_masked_run`'s Ok list) says its run was never
+/// submitted – none of its copies reached the queue, so an upload at a later submit lands what this
+/// one did not; a layout failure would fail again.
+pub fn never_submitted(e: &str) -> bool {
+    e.ends_with(NOT_SUBMITTED)
+}
+
+/// How one run of an upload failed: before its list was submitted (none of its copies reach the
+/// GPU), or after (a Signal or a wait that failed: its copies land on the queue in its order).
+#[derive(Debug)]
+enum RunError {
+    Before(String),
+    After(String),
+}
+
+/// The runs `runs` of an upload one after the other, each through `run` (recorded, submitted and
+/// waited for, as one batch was before 0023.2), and what the caller is told – `planned` is each
+/// planned item's index in the caller's items, `failed` the items whose layout failed:
+/// - every run ran: Ok(failed);
+/// - run r failed before its submit: the first – Err, nothing was submitted (as before 0023.2); a
+///   later one – Ok(failed ∪ the items of r and of every run after it, with the error): the caller
+///   warns of them and tries lazy ones again, as for an item that failed;
+/// - run r failed after its submit (a Signal or a wait): the last – Err with `executed`, as before
+///   0023.2 (its copies land on the queue in its order, and the caller takes them as done); one with
+///   runs after it – Ok(failed ∪ the items of every run after r, with the error) and `executed`:
+///   runs up to r land in the queue's order, and the textures of the runs never submitted are not
+///   reported uploaded (a lazy one would be taken to hold texels its tiles do not hold).
+///
+/// `executed`: whether any run was submitted.
+fn run_all(runs: &[Run], planned: &[usize], mut failed: Vec<(usize, String)>, executed: &mut bool, mut run: impl FnMut(&Run) -> Result<(), RunError>) -> Result<Vec<(usize, String)>, String> {
+    let not_submitted = |from: &[Run], e: &str| -> Vec<(usize, String)> {
+        from.iter().flat_map(|r| r.items.clone()).filter_map(|i| planned.get(i)).map(|&k| (k, format!("{e}{NOT_SUBMITTED}"))).collect()
+    };
+    for (k, r) in runs.iter().enumerate() {
+        match run(r) {
+            Ok(()) => *executed = true,
+            Err(RunError::Before(e)) if k == 0 => return Err(e),
+            Err(RunError::Before(e)) => {
+                failed.extend(not_submitted(&runs[k..], &e));
+                return Ok(failed);
+            }
+            Err(RunError::After(e)) => {
+                *executed = true;
+                if k + 1 == runs.len() {
+                    return Err(e);
+                }
+                failed.extend(not_submitted(&runs[k + 1..], &e));
+                return Ok(failed);
+            }
+        }
+    }
+    Ok(failed)
 }
 
 /// Several uploads on one list, one wait: (resource, subresources, states) each – the states
@@ -298,8 +505,11 @@ pub unsafe fn upload_batch_masked(
     upload_batch_masked_run(dev, queue, items, masks, &mut false)
 }
 
-/// `upload_batch_masked`; `executed` says, on an error too, whether the copies were submitted
-/// (then they land on `queue` in its order – a wait that timed out, a Signal that failed).
+/// `upload_batch_masked`; `executed` says, on an error too, whether copies were submitted (then
+/// they land on `queue` in its order – a wait that timed out, a Signal that failed). The texels go
+/// in runs of at most the cap (`staging_cap`, `plan_runs`), each recorded, submitted and waited for
+/// on its own: the kept buffer is never made above the cap, and a texture over it goes through a
+/// buffer of its own (`OwnStaging`). What a run that failed leaves the caller: `run_all`.
 pub unsafe fn upload_batch_masked_run(
     dev: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -313,22 +523,17 @@ pub unsafe fn upload_batch_masked_run(
     }
     let key = windows::core::Interface::as_raw(queue) as usize;
     let taken = UPLOADERS.lock().unwrap().as_mut().and_then(|m| m.remove(&key));
-    let mut up = match taken {
+    let up = match taken {
         Some(u) => u,
         None => Uploader::new(dev)?,
     };
-    // where each texture's texels go in the upload buffer
+    // where each texture's texels go in the upload buffer: its layout (the runs place it)
     let mut failed = Vec::new();
     let mut planned = Vec::with_capacity(items.len());
-    let mut total = 0u64;
     for (k, (res, subs, states)) in items.iter().enumerate() {
         let mask = masks.get(k).and_then(|m| m.as_deref());
         match layout_masked(dev, res, subs, states, states, mask) {
-            Ok(l) => {
-                let base = total.div_ceil(PLACEMENT) * PLACEMENT;
-                total = base + l.total;
-                planned.push((k, l, base));
-            }
+            Ok(l) => planned.push((k, l)),
             Err(e) => failed.push((k, e)),
         }
     }
@@ -336,35 +541,82 @@ pub unsafe fn upload_batch_masked_run(
         put_back(key, up);
         return Ok(failed);
     }
-    let (staging, mapped) = up.staging(dev, total)?;
-    up.alloc.Reset().map_err(err)?;
-    up.list.Reset(&up.alloc, None).map_err(err)?;
-    for (k, l, base) in &planned {
-        let (res, subs, states) = &items[*k];
-        let mask = masks.get(*k).and_then(|m| m.as_deref());
-        record_into(&up.list, res, subs, l, states, states, &staging, mapped, *base, mask);
+    let cap = staging_cap();
+    let runs = plan_runs(&planned.iter().map(|(_, l)| l.total).collect::<Vec<_>>(), cap);
+    #[cfg(test)]
+    TEST_RUNS.with(|t| *t.borrow_mut() = runs.iter().map(|r| (r.items.len(), r.bytes, r.own)).collect());
+    let index: Vec<usize> = planned.iter().map(|(k, _)| *k).collect();
+    let mut up = Some(up);
+    let done = run_all(&runs, &index, failed, executed, |run| {
+        let Some(u) = up.as_mut() else { return Err(RunError::Before("texture copy: no uploader".into())) };
+        let r = one_run(dev, queue, u, items, masks, &planned, run, cap);
+        match &r {
+            Ok(()) => {}
+            // (a fresh uploader next time, as after a batch that failed before 0023.2)
+            Err(RunError::Before(_)) => up = None,
+            // the GPU may still read the upload buffer and run the list: they stay alive (a fresh
+            // uploader next time) – freeing them under the GPU removed the device
+            Err(RunError::After(_)) => std::mem::forget(up.take()),
+        }
+        r
+    });
+    if let Some(u) = up {
+        put_back(key, u);
     }
-    up.list.Close().map_err(err)?;
+    done
+}
+
+/// One run of `upload_batch_masked_run` on `up`: its texels into the kept buffer (or one of its
+/// own), its copies recorded on the uploader's list, submitted, signalled and waited for (10 s).
+#[allow(clippy::too_many_arguments)]
+unsafe fn one_run(
+    dev: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    up: &mut Uploader,
+    items: &[(ID3D12Resource, Vec<Subresource>, Vec<D3D12_RESOURCE_STATES>)],
+    masks: &[Option<Vec<bool>>],
+    planned: &[(usize, Layout)],
+    run: &Run,
+    cap: Option<u64>,
+) -> Result<(), RunError> {
+    use RunError::{After, Before};
+    let own = if run.own {
+        let o = OwnStaging::new(dev, run.bytes).map_err(Before)?;
+        note_own_staging(run.bytes, cap);
+        Some(o)
+    } else {
+        None
+    };
+    let (staging, mapped) = match &own {
+        Some(o) => (o.buffer.clone(), o.mapped),
+        None => up.staging(dev, run.bytes, cap).map_err(Before)?,
+    };
+    up.alloc.Reset().map_err(|e| Before(err(e)))?;
+    up.list.Reset(&up.alloc, None).map_err(|e| Before(err(e)))?;
+    for (i, &base) in run.items.clone().zip(&run.bases) {
+        let Some((k, l)) = planned.get(i) else { continue };
+        let Some((res, subs, states)) = items.get(*k) else { continue };
+        let mask = masks.get(*k).and_then(|m| m.as_deref());
+        record_into(&up.list, res, subs, l, states, states, &staging, mapped, base, mask);
+    }
+    up.list.Close().map_err(|e| Before(err(e)))?;
     {
         let _ops = crate::hle::d3d12x::d3d_ops();
-        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&up.list).map_err(err)?)]);
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&up.list).map_err(|e| Before(err(e)))?)]);
     }
-    *executed = true;
     up.value += 1;
     let copy_error = |e| format!("texture copy: {e}");
-    if let Err(e) = queue.Signal(&up.fence, up.value) {
-        // (the list was submitted: it and the upload buffer it reads stay alive, as below)
-        std::mem::forget(up);
-        return Err(copy_error(fence::api_error(dev, "Signal", e)));
+    let waited = match queue.Signal(&up.fence, up.value) {
+        Err(e) => Err(copy_error(fence::api_error(dev, "Signal", e))),
+        Ok(()) => fence::wait(&up.fence, up.value, dev, None, 10_000).map_err(copy_error),
+    };
+    if let Err(e) = waited {
+        // (the list was submitted: a buffer of its own it reads stays alive, as the uploader does)
+        std::mem::forget(own);
+        return Err(After(e));
     }
-    if let Err(e) = fence::wait(&up.fence, up.value, dev, None, 10_000) {
-        // the GPU may still read the upload buffer and run the list: they stay alive (a fresh
-        // uploader next time) – freeing them under the GPU removed the device
-        std::mem::forget(up);
-        return Err(copy_error(e));
-    }
-    put_back(key, up);
-    Ok(failed)
+    drop(own);
+    Ok(())
 }
 
 fn put_back(key: usize, up: Uploader) {
@@ -891,6 +1143,273 @@ mod tests {
             }
             assert_eq!(buffers[0], buffers[1], "the second batch made a new upload buffer");
         }
+    }
+
+    /// (tests) This thread's uploads go with cap `cap` until the guard is dropped.
+    fn cap_for_test(cap: Option<u64>) -> impl Drop {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_CAP.with(|c| c.set(None));
+            }
+        }
+        TEST_CAP.with(|c| c.set(Some(cap)));
+        Restore
+    }
+
+    /// (tests) The runs of this thread's last upload: (textures, staging bytes, a buffer of its own).
+    fn last_runs() -> Vec<(usize, u64, bool)> {
+        TEST_RUNS.with(|t| t.borrow().clone())
+    }
+
+    /// (tests) The upload buffer `queue`'s uploader keeps: (buffer, capacity).
+    fn kept(queue: &ID3D12CommandQueue) -> Option<(usize, u64)> {
+        let key = windows::core::Interface::as_raw(queue) as usize;
+        UPLOADERS.lock().unwrap().as_ref().and_then(|m| m.get(&key)).and_then(|u| u.staging.as_ref()).map(|s| (windows::core::Interface::as_raw(&s.0) as usize, s.2))
+    }
+
+    /// (tests) No uploader kept for `queue`: one an earlier queue left at its address (idle – an
+    /// uploader is kept only after its last wait) is let go.
+    fn forget_uploader(queue: &ID3D12CommandQueue) {
+        let key = windows::core::Interface::as_raw(queue) as usize;
+        let gone = UPLOADERS.lock().unwrap().as_mut().and_then(|m| m.remove(&key));
+        drop(gone);
+    }
+
+    /// (tests) A 2D texture of `w` × `h` with `mips` levels in the shader-read states.
+    unsafe fn texture_2d(dev: &ID3D12Device, w: u64, h: u32, mips: u16, format: DXGI_FORMAT) -> ID3D12Resource {
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut r: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &rd, SHADER_READ, None, &mut r).unwrap();
+        r.unwrap()
+    }
+
+    /// (tests) Every subresource of `r`, filled with a pattern of `seed`.
+    unsafe fn pattern(dev: &ID3D12Device, r: &ID3D12Resource, seed: u8) -> Vec<Subresource> {
+        let rd = r.GetDesc();
+        let n = rd.MipLevels as usize;
+        let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+        let (mut rows, mut row_bytes) = (vec![0u32; n], vec![0u64; n]);
+        dev.GetCopyableFootprints(&rd, 0, n as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), None);
+        (0..n)
+            .map(|k| {
+                let (r, b, d) = (rows[k] as usize, row_bytes[k] as usize, fps[k].Footprint.Depth as usize);
+                Subresource { rows: r, row_bytes: b, depth: d, data: (0..r * b * d).map(|i| (i as u8).wrapping_mul(31) ^ (i >> 9) as u8 ^ seed ^ k as u8).collect() }
+            })
+            .collect()
+    }
+
+    /// (tests) Every texture of `items` reads back what was uploaded into it.
+    unsafe fn assert_read_back(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[(ID3D12Resource, Vec<Subresource>, Vec<D3D12_RESOURCE_STATES>)], what: &str) {
+        for (i, (r, want, _)) in items.iter().enumerate() {
+            let got = read_back(dev, queue, r, want);
+            for (k, (g, w)) in got.iter().zip(want).enumerate() {
+                assert!(g == w, "{what}: texture {i}, subresource {k} differs");
+            }
+        }
+    }
+
+    /// GP3 at 1/128 of its scale – this thread's cap 1 MiB for XCL_UPLOAD_STAGING_MB's 128: a batch
+    /// of seven textures of 320 KiB on the PC (2.2 MiB, as a batch of 300 MB is 2.3 caps) goes in 3
+    /// runs of whole textures through the queue's kept buffer, made at the cap and never above it;
+    /// then one texture of 1.6 MiB (as one of 200 MB is 1.6 caps) goes through a buffer of its own
+    /// and leaves the kept one as it was. Every texel reads back as uploaded.
+    #[test]
+    fn gpu_an_upload_over_the_staging_cap_goes_in_runs_and_never_grows_the_kept_buffer_past_it() {
+        let Some((dev, queue)) = device() else {
+            println!("no D3D12 device – skipping");
+            crate::gpu::recomp::runner::skip_test("no GPU");
+            return;
+        };
+        let cap = 1u64 << 20;
+        let _cap = cap_for_test(Some(cap));
+        unsafe {
+            forget_uploader(&queue);
+            let textures: Vec<_> = (0..7).map(|_| texture_2d(&dev, 256, 320, 1, DXGI_FORMAT_R8G8B8A8_UNORM)).collect();
+            let items: Vec<_> = textures.iter().enumerate().map(|(i, r)| (r.clone(), pattern(&dev, r, i as u8 * 16), vec![SHADER_READ])).collect();
+            assert!(upload_batch(&dev, &queue, &items).unwrap().is_empty(), "an upload failed");
+            let runs = last_runs();
+            assert_eq!(runs.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(), [(3, false), (3, false), (1, false)], "runs: {runs:?}");
+            assert!(runs.iter().all(|r| r.1 <= cap), "a run over the cap: {runs:?}");
+            assert_read_back(&dev, &queue, &items, "in runs");
+            let before = kept(&queue).expect("the queue's upload buffer is kept");
+            assert_eq!(before.1, cap, "the kept buffer is made at the cap (4 MiB before 0023.2)");
+            // one texture over the cap: a buffer of its own, the kept one untouched
+            let big = texture_2d(&dev, 512, 800, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+            let one = vec![(big.clone(), pattern(&dev, &big, 0x5A), vec![SHADER_READ])];
+            assert_eq!(TEST_OWN_LIVE.with(|l| l.get()), 0);
+            assert!(upload_batch(&dev, &queue, &one).unwrap().is_empty(), "the upload over the cap failed");
+            let runs = last_runs();
+            assert!(runs.len() == 1 && runs[0].0 == 1 && runs[0].1 > cap && runs[0].2, "runs: {runs:?}");
+            assert_eq!(TEST_OWN_LIVE.with(|l| l.get()), 0, "the buffer of its own is let go once its copy ran");
+            assert_read_back(&dev, &queue, &one, "through a buffer of its own");
+            assert_eq!(kept(&queue), Some(before), "the kept buffer is the one it was, at the cap");
+            // and a batch under the cap after it: the kept buffer again
+            assert!(upload_batch(&dev, &queue, &items[..2]).unwrap().is_empty());
+            assert_eq!(last_runs().iter().map(|r| (r.0, r.2)).collect::<Vec<_>>(), [(2, false)]);
+            assert_read_back(&dev, &queue, &items[..2], "after it");
+            assert_eq!(kept(&queue), Some(before));
+            forget_uploader(&queue);
+        }
+    }
+
+    /// A small batch with the default cap (or XCL_UPLOAD_STAGING_MB=0, or any cap of 16 MiB or
+    /// more) is one run through the queue's kept buffer, made as before 0023.2: 4 MiB, the next
+    /// power of two of 4 MiB or more.
+    #[test]
+    fn gpu_a_small_upload_batch_is_one_run_through_the_kept_buffer_as_before() {
+        let Some((dev, queue)) = device() else {
+            println!("no D3D12 device – skipping");
+            crate::gpu::recomp::runner::skip_test("no GPU");
+            return;
+        };
+        unsafe {
+            forget_uploader(&queue);
+            let textures = [
+                texture_2d(&dev, 64, 64, 7, DXGI_FORMAT_R8G8B8A8_UNORM),
+                texture_2d(&dev, 100, 30, 1, DXGI_FORMAT_R8G8B8A8_UNORM),
+                texture_2d(&dev, 256, 256, 9, DXGI_FORMAT_BC7_UNORM),
+            ];
+            let items: Vec<_> = textures.iter().enumerate().map(|(i, r)| (r.clone(), pattern(&dev, r, 0x40 + i as u8), vec![SHADER_READ])).collect();
+            assert!(upload_batch(&dev, &queue, &items).unwrap().is_empty(), "an upload failed");
+            let runs = last_runs();
+            assert!(runs.len() == 1 && runs[0].0 == 3 && !runs[0].2, "one run: {runs:?}");
+            assert_eq!(kept(&queue).map(|k| k.1), Some(STAGING_MIN), "the kept buffer as before 0023.2");
+            assert_read_back(&dev, &queue, &items, "one run");
+            forget_uploader(&queue);
+        }
+    }
+
+    /// The runs of an upload (`plan_runs`): 300 MiB of 1-MiB textures at the cap of 128 MiB go in 3
+    /// runs of whole textures (128, 128 and 44), each from base 0; a texture of 200 MiB alone in a
+    /// run through a buffer of its own, the ones around it in runs of their own; bases at the
+    /// placement alignment; exactly the cap fits a run; with no cap (`XCL_UPLOAD_STAGING_MB=0`) one
+    /// run of everything, as before 0023.2. The kept buffer for capped runs is never above the cap.
+    #[test]
+    fn an_upload_plan_goes_in_runs_of_at_most_the_cap() {
+        let mib = 1u64 << 20;
+        let cap = Some(STAGING_CAP);
+        let runs = plan_runs(&[mib; 300], cap);
+        assert_eq!(runs.iter().map(|r| r.items.len()).collect::<Vec<_>>(), [128, 128, 44]);
+        assert!(runs.iter().all(|r| !r.own && r.bytes <= STAGING_CAP && r.bases[0] == 0), "{runs:?}");
+        assert_eq!((runs[1].items.clone(), runs[2].items.clone()), (128..256, 256..300));
+        assert_eq!(runs[2].bases, (0..44).map(|k| k * mib).collect::<Vec<_>>());
+        assert!(runs.iter().all(|r| kept_capacity(r.bytes, cap) <= STAGING_CAP));
+        // a texture of 200 MiB between smaller ones: alone, through a buffer of its own
+        assert_eq!(
+            plan_runs(&[3 * mib, 5 * mib, 200 * mib, 7 * mib], cap),
+            [
+                Run { items: 0..2, bases: vec![0, 3 * mib], bytes: 8 * mib, own: false },
+                Run { items: 2..3, bases: vec![0], bytes: 200 * mib, own: true },
+                Run { items: 3..4, bases: vec![0], bytes: 7 * mib, own: false },
+            ]
+        );
+        // bases at the placement alignment (512 B)
+        assert_eq!(plan_runs(&[1000, 1000, 1000], cap), [Run { items: 0..3, bases: vec![0, 1024, 2048], bytes: 3048, own: false }]);
+        // exactly the cap fits; a byte more starts a run
+        assert_eq!(plan_runs(&[64 * mib, 64 * mib], cap).len(), 1);
+        assert_eq!(plan_runs(&[64 * mib, 64 * mib + 1], cap).len(), 2);
+        assert_eq!(plan_runs(&[STAGING_CAP], cap), [Run { items: 0..1, bases: vec![0], bytes: STAGING_CAP, own: false }]);
+        // no cap: one run of everything, its buffer grown as before 0023.2
+        let runs = plan_runs(&[mib; 300], None);
+        assert_eq!((runs.len(), runs[0].items.clone(), runs[0].bytes, runs[0].own), (1, 0..300, 300 * mib, false));
+        assert_eq!(kept_capacity(runs[0].bytes, None), 512 * mib);
+        assert_eq!(plan_runs(&[200 * mib, mib], None).len(), 1);
+        assert!(plan_runs(&[], cap).is_empty());
+    }
+
+    /// `XCL_UPLOAD_STAGING_MB`: unset or not a number 128 MiB; a number of MiB raised to 16 and at
+    /// most 4096; `0` no cap. The title textures' batch follows it (256 MiB with none, as before
+    /// 0023.2). The kept buffer is grown as before 0023.2 – the next power of two of 4 MiB or more –
+    /// but never above the cap (one under 4 MiB: the cap). This process's switch as it was read; the
+    /// line of an upload over the cap.
+    #[test]
+    fn the_upload_staging_cap_is_read_in_mib_and_zero_is_as_before() {
+        let mib = 1u64 << 20;
+        assert_eq!(staging_cap_for(None), Some(128 * mib));
+        assert_eq!(staging_cap_for(Some("x")), Some(128 * mib));
+        assert_eq!(staging_cap_for(Some("")), Some(128 * mib));
+        assert_eq!(staging_cap_for(Some(" 64 ")), Some(64 * mib));
+        assert_eq!(staging_cap_for(Some("5")), Some(16 * mib));
+        assert_eq!(staging_cap_for(Some("99999")), Some(4096 * mib));
+        assert_eq!(staging_cap_for(Some("0")), None);
+        assert_eq!(batch_bytes_for(Some(128 * mib)), 128 << 20);
+        assert_eq!(batch_bytes_for(Some(16 * mib)), 16 << 20);
+        assert_eq!(batch_bytes_for(None), 256 << 20);
+        assert_eq!(kept_capacity(mib, Some(128 * mib)), 4 * mib);
+        assert_eq!(kept_capacity(33 * mib, Some(128 * mib)), 64 * mib);
+        assert_eq!(kept_capacity(100 * mib, Some(128 * mib)), 128 * mib);
+        assert_eq!(kept_capacity(128 * mib, Some(128 * mib)), 128 * mib);
+        assert_eq!(kept_capacity(129 * mib, None), 256 * mib, "no cap: as before 0023.2");
+        assert_eq!(kept_capacity(700 << 10, Some(mib)), mib, "a cap under 4 MiB: the cap");
+        let env = std::env::var("XCL_UPLOAD_STAGING_MB").ok();
+        assert_eq!(staging_cap(), staging_cap_for(env.as_deref()), "this process's switch");
+        assert_eq!(batch_bytes(), batch_bytes_for(staging_cap()));
+        assert_eq!(
+            own_staging_line(200 << 20, Some(128 << 20), 3),
+            "title textures: an upload of one texture's 200 MB went through an upload buffer of its own, past XCL_UPLOAD_STAGING_MB=128: made for it and let go once its copy ran (3 so far)"
+        );
+    }
+
+    /// What a run that failed leaves the caller (`run_all`; the design check's A4): a failure after
+    /// its submit (a Signal or a wait) in run 1 of 3 gives runs 2-3's textures as failed – never
+    /// submitted – and the copies before as submitted (Ok, `executed`); in the last run Err with
+    /// `executed`, as one batch's failure before 0023.2; one before its submit in run 1 is Err with
+    /// nothing submitted, in run 2 gives runs 2-3's textures as failed. A texture whose layout failed
+    /// stays failed; the texts name the failure.
+    #[test]
+    fn a_failed_run_gives_the_textures_of_the_runs_not_submitted_as_failed() {
+        // ten textures: #4's layout failed; the others in 3 runs of 3 textures of 40 MiB at 128
+        let planned = [0usize, 1, 2, 3, 5, 6, 7, 8, 9];
+        let runs = plan_runs(&[40 << 20; 9], Some(STAGING_CAP));
+        assert_eq!(runs.iter().map(|r| r.items.clone()).collect::<Vec<_>>(), [0..3, 3..6, 6..9]);
+        let layout = vec![(4usize, "layout".to_string())];
+        let go = |fail: Option<(usize, bool)>| {
+            let (mut executed, mut called) = (false, 0usize);
+            let r = run_all(&runs, &planned, layout.clone(), &mut executed, |_| {
+                called += 1;
+                match fail {
+                    Some((at, true)) if at + 1 == called => Err(RunError::After("texture copy: timed out".into())),
+                    Some((at, false)) if at + 1 == called => Err(RunError::Before("Reset".into())),
+                    _ => Ok(()),
+                }
+            });
+            (r, executed, called)
+        };
+        let failed = |r: &Result<Vec<(usize, String)>, String>| r.as_ref().map(|f| f.iter().map(|x| x.0).collect::<Vec<_>>()).map_err(Clone::clone);
+        let (r, executed, called) = go(None);
+        assert_eq!((failed(&r), executed, called), (Ok(vec![4]), true, 3), "all ran");
+        let (r, executed, called) = go(Some((0, true)));
+        assert_eq!((failed(&r), executed, called), (Ok(vec![4, 3, 5, 6, 7, 8, 9]), true, 1), "a wait in run 1 of 3: runs 2-3 not submitted");
+        assert_eq!(r.as_ref().unwrap()[1].1, "texture copy: timed out – this part of the batch was not submitted");
+        // (what the caller tells them by – C-F3: the textures never submitted, not the layout failure)
+        let unsent: Vec<usize> = r.unwrap().into_iter().filter(|(_, e)| never_submitted(e)).map(|(k, _)| k).collect();
+        assert_eq!(unsent, [3, 5, 6, 7, 8, 9], "every texture of the runs not submitted, not #4");
+        let (before, _, _) = go(Some((1, false)));
+        assert!(before.unwrap().iter().filter(|(k, _)| *k != 4).all(|(_, e)| never_submitted(e)), "before run 2's submit: runs 2-3 never submitted");
+        assert!(!never_submitted("layout") && !never_submitted("texture copy: timed out"));
+        let (r, executed, called) = go(Some((1, true)));
+        assert_eq!((failed(&r), executed, called), (Ok(vec![4, 7, 8, 9]), true, 2), "a wait in run 2: run 3 not submitted");
+        let (r, executed, called) = go(Some((2, true)));
+        assert_eq!((failed(&r), executed, called), (Err("texture copy: timed out".to_string()), true, 3), "a wait in the last run: as before 0023.2");
+        let (r, executed, called) = go(Some((0, false)));
+        assert_eq!((failed(&r), executed, called), (Err("Reset".to_string()), false, 1), "before run 1's submit: nothing submitted");
+        let (r, executed, called) = go(Some((1, false)));
+        assert_eq!((failed(&r), executed, called), (Ok(vec![4, 3, 5, 6, 7, 8, 9]), true, 2), "before run 2's submit: runs 2-3 not submitted");
+        // one run (a batch under the cap): as before 0023.2
+        let one = plan_runs(&[1 << 20; 3], Some(STAGING_CAP));
+        let mut executed = false;
+        assert_eq!(run_all(&one, &[0, 1, 2], Vec::new(), &mut executed, |_| Err(RunError::After("lost".into()))), Err("lost".to_string()));
+        assert!(executed);
     }
 
     /// Mean |level `k` - level `k - 1` scaled down 2×| per channel (0..255 scale) of a texture

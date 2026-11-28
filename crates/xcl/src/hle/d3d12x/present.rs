@@ -667,6 +667,9 @@ struct FrameDump {
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     format: DXGI_FORMAT,
     tag: String,
+    /// the presents so far when it was taken: its file's and its sample's number, also when it is
+    /// written at a later present (`write_late_dumps`)
+    frame: u64,
 }
 
 unsafe impl Send for Presenter {}
@@ -808,7 +811,8 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, pla
     }
     p.copy_source = None;
     p.composed.clear();
-    p.dumps.clear();
+    // (dumps whose copy outlasted the last present's 2-s wait: done now)
+    write_late_dumps(&mut p.dumps);
     // two planes or more: composed at the size of the largest, in its format
     let compose_into = (planes.len() > 1)
         .then(|| {
@@ -841,8 +845,10 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, pla
     if p.alloc.Reset().is_err() || p.list.Reset(&p.alloc, None).is_err() {
         return;
     }
-    let due = frame_dump_due();
+    let (due_every, due_world) = frame_dump_due();
+    let due = due_every || due_world;
     let mut dumps = Vec::new();
+    let frame = PRESENTS.load(Ordering::Relaxed);
     let after_copy = if compose_into.is_some() {
         let b1 = [transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)];
         p.list.ResourceBarrier(&b1);
@@ -854,7 +860,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, pla
             p.list.ResourceBarrier(&b);
             let bd = bb.GetDesc();
             if let Some((buffer, footprint)) = readback_copy(&p.list, &bb, &bd) {
-                dumps.push(FrameDump { _source: bb.clone(), buffer, footprint, format: bd.Format, tag: "frame".into() });
+                dumps.push(FrameDump { _source: bb.clone(), buffer, footprint, format: bd.Format, tag: "frame".into(), frame });
             }
             D3D12_RESOURCE_STATE_COPY_SOURCE
         } else {
@@ -866,11 +872,15 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, pla
         p.list.CopyResource(&bb, &src);
         if due {
             if let Some((buffer, footprint)) = readback_copy(&p.list, &src, &desc) {
-                dumps.push(FrameDump { _source: src.clone(), buffer, footprint, format: desc.Format, tag: "frame".into() });
+                dumps.push(FrameDump { _source: src.clone(), buffer, footprint, format: desc.Format, tag: "frame".into(), frame });
             }
         }
         D3D12_RESOURCE_STATE_COPY_DEST
     };
+    // (a world dump counts toward XCL_FRAME_DUMP_WORLD's bound once its readback copy is recorded)
+    if due_world && !dumps.is_empty() {
+        WORLD.recorded();
+    }
     // with `XCL_TRACE_FRAME`: also the render target the title binds most (its scene / UI)
     // (and the targets the watched one's contents went on to: rt_<n>_<k>)
     if due && trace_frame() {
@@ -891,7 +901,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, pla
             });
         for (k, (res, buffer, footprint, format)) in targets.enumerate() {
             let tag = if k == 0 { "rt".into() } else { format!("rt{k}") };
-            dumps.push(FrameDump { _source: res, buffer, footprint, format, tag });
+            dumps.push(FrameDump { _source: res, buffer, footprint, format, tag, frame });
         }
     }
     let b2 = [transition(&bb, after_copy, D3D12_RESOURCE_STATE_PRESENT)];
@@ -925,10 +935,12 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, pla
         match fence::wait(&p.fence, p.value, &p.dev, Some(p.event), 2000) {
             Ok(()) => {
                 for dump in p.dumps.drain(..) {
-                    write_frame(&dump.buffer, &dump.footprint, dump.format, &dump.tag);
+                    write_frame(&dump.buffer, &dump.footprint, dump.format, &dump.tag, dump.frame);
                 }
             }
             Err(e) => {
+                // (the dumps stay: written at the next present, once its wait for this copy is
+                // over – `write_late_dumps`)
                 p.disabled = matches!(&e, FenceError::Removed(_));
                 crate::xlog_error!("present: frame dump copy: {e}");
                 if p.disabled {
@@ -949,13 +961,12 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, pla
 /// `XCL_FRAME_DUMP_FROM=<frame>`: none before that frame (a retail game's presents have stopped
 /// at a dump in its first 500 frames on a Mac; where no window can be captured, the dumps of
 /// the frames after are the only picture).
-fn frame_dump_due() -> bool {
+/// (XCL_FRAME_DUMP's, the world's – `XCL_FRAME_DUMP_WORLD`): whether this present is dumped; the
+/// two sets add up.
+fn frame_dump_due() -> (bool, bool) {
     static EVERY: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     let (every, from) = *EVERY.get_or_init(|| {
-        let every = match std::env::var("XCL_FRAME_DUMP") {
-            Ok(v) => v.parse().ok().filter(|&n| n > 1).unwrap_or(120),
-            Err(_) => 0,
-        };
+        let every = frame_dump_every_for(std::env::var("XCL_FRAME_DUMP").ok().as_deref());
         let from = if crate::util::mac_host() {
             std::env::var("XCL_FRAME_DUMP_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
         } else {
@@ -963,9 +974,192 @@ fn frame_dump_due() -> bool {
         };
         (every, from)
     });
-    // the first frames too: a title under bring-up may never reach its 20th
     let n = PRESENTS.load(Ordering::Relaxed);
+    (every_due(n, every, from), world_due(n))
+}
+
+/// `XCL_FRAME_DUMP`'s value → every how many presents a frame is dumped (0: none): a number over 1
+/// that; `1` or anything else 120; unset none.
+fn frame_dump_every_for(v: Option<&str>) -> u64 {
+    match v {
+        Some(v) => v.parse().ok().filter(|&n| n > 1).unwrap_or(120),
+        None => 0,
+    }
+}
+
+/// Whether XCL_FRAME_DUMP's dumps take present `n` (presents so far): from `from` on, the first 4
+/// (a title under bring-up may never reach its 20th), then each `every`-th at 20 (or `every` − 1).
+fn every_due(n: u64, every: u64, from: u64) -> bool {
     every > 0 && n >= from && (n < 4 || n % every == 20.min(every - 1))
+}
+
+/// `XCL_FRAME_DUMP_WORLD=<every>[,<max>]`, read once (`host_main`, before the title runs): frames
+/// dumped every `<every>` presents from the world's first frame on, `<max>` at most (1 – 1000;
+/// default 20), as XCL_FRAME_DUMP's – `frame_<n>.bmp` and its lines. The world's first frame is known
+/// by the first skipped dispatch of a program XCL_SKIP_CS lists, built or not (`bind::skip_cs`,
+/// `skipped_unbuilt_roots`): GTA VI's VFX defrag trio, skipped first inside its first world frame
+/// (run 66: 148.919 s, about 2,318 presents – a count that differs from run to run, ~2,489 in run
+/// 65). Without an XCL_SKIP_CS list there is no mark and no world dump. The title's
+/// DeserializePipelineStateX is no mark: GTA VI calls it first ~4.6 s into its loading (runs 64-66),
+/// long before its world, and the first source is the one kept. Each dump waits for its copy up to
+/// 2 s on the present thread (one whose copy outlasts that is written at a later present, under its
+/// own number: `write_late_dumps`), and run 66's world showed a frame every ~2.9 s: every 5 or more and
+/// 20 at most keep that small. Unset, `0` or not a number: off. XCL_FRAME_DUMP and
+/// XCL_FRAME_DUMP_FROM are unchanged – their dumps come as well; FROM does not hold these back.
+pub fn world_dumps() -> Option<(u64, u64)> {
+    static WORLD_DUMPS: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *WORLD_DUMPS.get_or_init(|| {
+        let w = world_dumps_for(std::env::var("XCL_FRAME_DUMP_WORLD").ok().as_deref());
+        if let Some((every, max)) = w {
+            let listed = super::stall::skip_list().len();
+            if listed == 0 {
+                crate::xlog_warn!("present: XCL_FRAME_DUMP_WORLD={every},{max} without programs listed to be skipped: the world's first frame is never marked and no world frame is dumped");
+            } else {
+                crate::xlog_info!("present: XCL_FRAME_DUMP_WORLD={every},{max}: from the first skipped dispatch of the {listed} programs listed (the world's first frame), a frame dumped every {every} presents, {max} at most");
+            }
+        }
+        w
+    })
+}
+
+/// XCL_FRAME_DUMP_WORLD's dumps at most with no `<max>` given.
+const WORLD_DUMPS_MAX: u64 = 20;
+
+/// `XCL_FRAME_DUMP_WORLD`'s value → (every, max) – `world_dumps`.
+fn world_dumps_for(v: Option<&str>) -> Option<(u64, u64)> {
+    let mut parts = v?.split(',');
+    let every = parts.next()?.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+    let max = parts.next().and_then(|m| m.trim().parse::<u64>().ok()).map_or(WORLD_DUMPS_MAX, |m| m.clamp(1, 1000));
+    Some((every, max))
+}
+
+/// The world's first frame (`note_world_mark`): the program whose skipped dispatch marked it (0: not
+/// marked yet), the presents so far then, the dumps recorded since, whether its line was said.
+pub(super) struct WorldMark {
+    hash: AtomicU64,
+    at: AtomicU64,
+    dumps: AtomicU64,
+    said: std::sync::atomic::AtomicBool,
+}
+
+impl WorldMark {
+    pub(super) const fn new() -> WorldMark {
+        WorldMark { hash: AtomicU64::new(0), at: AtomicU64::new(u64::MAX), dumps: AtomicU64::new(0), said: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Marked at `presents` by a skipped dispatch of `hash`: the first one is kept. True: this one
+    /// marked it.
+    fn note(&self, hash: u64, presents: u64) -> bool {
+        // (the program first: whoever sees `at` sees its program too)
+        if hash == 0 || self.hash.load(Ordering::Relaxed) != 0 || self.hash.compare_exchange(0, hash, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        self.at.store(presents, Ordering::Release);
+        true
+    }
+
+    /// Not marked yet.
+    fn open(&self) -> bool {
+        self.hash.load(Ordering::Relaxed) == 0
+    }
+
+    /// (presents so far when it was marked, its program), once marked.
+    fn at(&self) -> Option<(u64, u64)> {
+        let at = self.at.load(Ordering::Acquire);
+        (at != u64::MAX).then(|| (at, self.hash.load(Ordering::Relaxed)))
+    }
+
+    /// Whether present `n` (presents so far) is dumped for the world: from the mark on, every
+    /// `every`-th, while fewer than `max` were recorded.
+    fn due(&self, n: u64, (every, max): (u64, u64)) -> bool {
+        self.at().is_some_and(|(at, _)| n >= at && (n - at) % every.max(1) == 0 && self.dumps.load(Ordering::Relaxed) < max)
+    }
+
+    /// A world dump's readback copy was recorded – counted only then: a readback that could not be
+    /// made is no dump.
+    fn recorded(&self) {
+        self.dumps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// True once, after the mark: its line is to be said.
+    fn first_say(&self) -> bool {
+        self.at().is_some() && !self.said.swap(true, Ordering::Relaxed)
+    }
+}
+
+/// The process's world mark (`note_world_mark`, `world_due`).
+static WORLD: WorldMark = WorldMark::new();
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) a world mark of this thread's own, which `note_world_mark` and `world_mark_open` use
+    /// instead of the process's
+    static TEST_WORLD: std::cell::RefCell<Option<WorldMark>> = const { std::cell::RefCell::new(None) };
+}
+
+/// (tests) This thread's skipped dispatches mark a world of its own until the guard is dropped.
+#[cfg(test)]
+pub(super) fn world_mark_for_test() -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_WORLD.with(|w| *w.borrow_mut() = None);
+        }
+    }
+    TEST_WORLD.with(|w| *w.borrow_mut() = Some(WorldMark::new()));
+    Restore
+}
+
+/// (tests) This thread's own world mark: (presents so far then, its program), once marked.
+#[cfg(test)]
+pub(super) fn test_world_mark() -> Option<(u64, u64)> {
+    TEST_WORLD.with(|w| w.borrow().as_ref().and_then(WorldMark::at))
+}
+
+/// Whether the world's first frame is marked at all: XCL_FRAME_DUMP_WORLD set and programs listed
+/// in XCL_SKIP_CS (both read before the title runs).
+fn world_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| world_dumps().is_some() && !super::stall::skip_list().is_empty())
+}
+
+/// A dispatch of program `hash`, which XCL_SKIP_CS lists, was skipped (`bind::skip_cs`, or one not
+/// built yet: `skipped_unbuilt_roots`): the world's first frame is near – the first one is kept
+/// (`world_dumps`). On the title's threads: atomics only.
+pub(super) fn note_world_mark(hash: u64) {
+    #[cfg(test)]
+    if TEST_WORLD.with(|w| w.borrow().as_ref().map(|m| m.note(hash, PRESENTS.load(Ordering::Relaxed))).is_some()) {
+        return;
+    }
+    if world_marks() {
+        WORLD.note(hash, PRESENTS.load(Ordering::Relaxed));
+    }
+}
+
+/// Whether the world's first frame is still to be marked: `skipped_unbuilt_roots` looks up a
+/// stand-in's program only while it is (then one load per skip).
+pub(super) fn world_mark_open() -> bool {
+    #[cfg(test)]
+    if let Some(open) = TEST_WORLD.with(|w| w.borrow().as_ref().map(WorldMark::open)) {
+        return open;
+    }
+    world_marks() && WORLD.open()
+}
+
+/// Whether present `n` is dumped for the world (the present thread); the mark's line once, at the
+/// first present after it.
+fn world_due(n: u64) -> bool {
+    let Some(w) = world_dumps() else { return false };
+    if WORLD.first_say() {
+        if let Some((at, hash)) = WORLD.at() {
+            crate::xlog_info!("{}", world_line(at, hash, w));
+        }
+    }
+    WORLD.due(n, w)
+}
+
+fn world_line(at: u64, hash: u64, (every, max): (u64, u64)) -> String {
+    format!("present: the world's first frame is near at present {at} (a dispatch of {hash:016x} skipped (XCL_SKIP_CS)): frames dumped every {every} presents from there, {max} at most (XCL_FRAME_DUMP_WORLD)")
 }
 
 /// Frames shown so far.
@@ -1104,7 +1298,28 @@ fn small_float(v: u32, mantissa_bits: u32) -> f32 {
     }
 }
 
-unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, format: DXGI_FORMAT, tag: &str) {
+/// The dumps a present kept because its 2-s wait for their copy ran out (`present_now`): their copy is
+/// done – the caller waited for it – and each is written under the presents count it was taken at
+/// (the file `frame_<n>.bmp` of its own frame, not the next one's), with a line that says so. A world
+/// dump counted toward XCL_FRAME_DUMP_WORLD's bound when it was recorded is written after all. The
+/// number written.
+unsafe fn write_late_dumps(dumps: &mut Vec<FrameDump>) -> usize {
+    let n = dumps.len();
+    for dump in dumps.drain(..) {
+        crate::xlog_info!("present: {} {}'s copy ended after its present's 2-s wait – written at a later present", dump.tag, dump.frame);
+        write_frame(&dump.buffer, &dump.footprint, dump.format, &dump.tag, dump.frame);
+    }
+    n
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) the sample of this thread's last frame dump written (any tag)
+    static LAST_WRITTEN: std::cell::Cell<Option<FrameDumpSample>> = const { std::cell::Cell::new(None) };
+}
+
+/// A frame dump of present `n` (presents so far when it was taken) written.
+unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, format: DXGI_FORMAT, tag: &str, n: u64) {
     let mut p: *mut c_void = std::ptr::null_mut();
     if rb.Map(0, None, Some(&mut p)).is_err() || p.is_null() {
         return;
@@ -1144,19 +1359,21 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
         bmp.resize(start + row, 0);
     }
     rb.Unmap(0, None);
-    let n = PRESENTS.load(Ordering::Relaxed);
+    let sample = FrameDumpSample {
+        frame: n,
+        width: w as u32,
+        height: h as u32,
+        format: format.0,
+        sample_step: step as u32,
+        sampled_pixels: (ow * oh) as u64,
+        non_dark_samples: decoded.then_some(lit as u64),
+    };
+    #[cfg(test)]
+    LAST_WRITTEN.with(|c| c.set(Some(sample)));
     // `XCL_TRACE_FRAME` also dumps intermediate targets; only the presented image belongs here.
     if tag == "frame" {
         if let Ok(mut last) = LAST_FRAME_DUMP.lock() {
-            *last = Some(FrameDumpSample {
-                frame: n,
-                width: w as u32,
-                height: h as u32,
-                format: format.0,
-                sample_step: step as u32,
-                sampled_pixels: (ow * oh) as u64,
-                non_dark_samples: decoded.then_some(lit as u64),
-            });
+            *last = Some(sample);
         }
     }
     let Some(boot) = crate::state::boot() else { return };
@@ -1319,21 +1536,173 @@ mod frame_dump_tests {
                 buffer.Unmap(0, None);
             };
             fill(30);
-            write_frame(&buffer, &fp, fp.Footprint.Format, "frame");
+            write_frame(&buffer, &fp, fp.Footprint.Format, "frame", 0);
             let dark = last_frame_dump().unwrap();
             assert_eq!((dark.width, dark.height, dark.format), (8, 8, 28));
             assert_eq!(dark.sampled_pixels, (8 / dark.sample_step).pow(2) as u64);
             assert_eq!(dark.non_dark_samples, Some(0));
 
             fill(31);
-            write_frame(&buffer, &fp, fp.Footprint.Format, "rt");
+            write_frame(&buffer, &fp, fp.Footprint.Format, "rt", 0);
             assert_eq!(last_frame_dump(), Some(dark), "intermediate targets must not replace frame content");
-            write_frame(&buffer, &fp, fp.Footprint.Format, "frame");
+            write_frame(&buffer, &fp, fp.Footprint.Format, "frame", 0);
             let bright = last_frame_dump().unwrap();
             assert_eq!(bright.non_dark_samples, Some(bright.sampled_pixels));
-            write_frame(&buffer, &fp, DXGI_FORMAT_R32_FLOAT, "frame");
+            write_frame(&buffer, &fp, DXGI_FORMAT_R32_FLOAT, "frame", 0);
             let json = serde_json::to_value(last_frame_dump().unwrap()).unwrap();
             assert!(json["non_dark_samples"].is_null(), "undecoded is different from dark");
         }
+    }
+
+    /// C-F1: a dump a present kept because its 2-s wait for the copy ran out is written at a later
+    /// present (`write_late_dumps`) – not dropped – under the presents count it was taken at, not the
+    /// later present's; nothing is kept again. On this process's device (an upload buffer laid out as
+    /// a readback's footprint); tag "late", so the frame sample the report shows is not touched.
+    #[test]
+    fn a_dump_whose_copy_outlasted_its_wait_is_written_later_under_its_own_frame() {
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let dev = dev.unwrap();
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 512 + 256 * 8,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+                .expect("an upload buffer");
+            let buffer = buffer.unwrap();
+            let mut p: *mut c_void = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p as *mut u8, 0x80, desc.Width as usize);
+            buffer.Unmap(0, None);
+            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 512,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 8, Height: 8, Depth: 1, RowPitch: 256 },
+            };
+            let frame = 0x7A1E_F101u64;
+            let mut kept = vec![FrameDump { _source: buffer.clone(), buffer: buffer.clone(), footprint, format: DXGI_FORMAT_R8G8B8A8_UNORM, tag: "late".into(), frame }];
+            let _ = LAST_WRITTEN.with(|c| c.take());
+            assert_eq!(write_late_dumps(&mut kept), 1, "the kept dump is written");
+            assert!(kept.is_empty(), "and not kept again");
+            let s = LAST_WRITTEN.with(|c| c.take()).expect("written");
+            assert_eq!((s.frame, s.width, s.height, s.non_dark_samples), (frame, 8, 8, Some(s.sampled_pixels)), "under the count it was taken at");
+            assert_eq!(write_late_dumps(&mut kept), 0, "none left");
+            assert_eq!(LAST_WRITTEN.with(|c| c.take()), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod world_dump_tests {
+    use super::*;
+
+    /// `XCL_FRAME_DUMP_WORLD=<every>[,<max>]`: a number from 1, then dumps at most from 1 to 1000
+    /// (20 with none given or not a number); unset, `0`, not a number or empty: off. This process's
+    /// switch as it was read.
+    #[test]
+    fn the_world_dump_switch_is_read_as_every_and_max() {
+        assert_eq!(world_dumps_for(Some("3")), Some((3, 20)));
+        assert_eq!(world_dumps_for(Some("3,40")), Some((3, 40)));
+        assert_eq!(world_dumps_for(Some(" 5 , 12 ")), Some((5, 12)));
+        assert_eq!(world_dumps_for(Some("5,5000")), Some((5, 1000)));
+        assert_eq!(world_dumps_for(Some("5,0")), Some((5, 1)));
+        assert_eq!(world_dumps_for(Some("5,x")), Some((5, 20)));
+        for off in [None, Some("0"), Some("x"), Some(""), Some(",40"), Some("0,40"), Some("-3")] {
+            assert_eq!(world_dumps_for(off), None, "{off:?}: off");
+        }
+        let env = std::env::var("XCL_FRAME_DUMP_WORLD").ok();
+        assert_eq!(world_dumps(), world_dumps_for(env.as_deref()), "this process's switch");
+    }
+
+    /// The world's dumps (`WorldMark::due`): none before the world's first frame is marked, then
+    /// every n-th present from the mark, the mark's present first, until `max` were recorded – one
+    /// whose readback copy was not recorded is not counted; the mark's line once, after the mark,
+    /// with its text.
+    #[test]
+    fn world_dumps_come_every_n_from_the_mark_up_to_max() {
+        let m = WorldMark::new();
+        let w = (3, 4);
+        assert!((0..2318).all(|n| !m.due(n, w)), "no dump before the world's first frame");
+        assert!(!m.first_say(), "no line before it");
+        assert!(m.note(0x7A1E_0000_0000_7001, 2318));
+        // (before any dump is recorded: the bound does not hide a due before the mark)
+        assert!(!m.due(2317, w), "nothing before the mark");
+        assert!(m.first_say() && !m.first_say(), "its line once");
+        let mut dumped = Vec::new();
+        for n in 2318..2360 {
+            if m.due(n, w) {
+                dumped.push(n);
+                // (2324's readback could not be made: not counted)
+                if n != 2324 {
+                    m.recorded();
+                }
+            }
+        }
+        assert_eq!(dumped, [2318, 2321, 2324, 2327, 2330], "every 3rd from the mark, 4 recorded at most");
+        assert!(!m.due(2333, w) && !m.due(2400, w), "the bound reached");
+        // every 1: each present from the mark
+        let m = WorldMark::new();
+        assert!(m.note(0x7A1E_0000_0000_7002, 10));
+        assert_eq!((0..20).filter(|&n| m.due(n, (1, 20))).collect::<Vec<_>>(), (10..20).collect::<Vec<_>>());
+        assert_eq!(
+            world_line(2318, 0x71f4_ac8a_d5eb_a33c, (5, 20)),
+            "present: the world's first frame is near at present 2318 (a dispatch of 71f4ac8ad5eba33c skipped (XCL_SKIP_CS)): frames dumped every 5 presents from there, 20 at most (XCL_FRAME_DUMP_WORLD)"
+        );
+    }
+
+    /// The mark keeps its first source (the design check's A1): the title's DeserializePipelineStateX
+    /// – GTA VI's first comes ~4.6 s into its loading, long before its world – is no mark; the first
+    /// skipped dispatch of a listed program is, and a later one of another program leaves it; no
+    /// program, no mark. Through the hook (`device_x::deserialize_pso_x`) and `note_world_mark` on a
+    /// world mark of this thread's own, and on a `WorldMark`.
+    #[test]
+    fn the_world_mark_keeps_its_first_source() {
+        let _world = world_mark_for_test();
+        let mut out = 0x7A1E_7EEEusize as *mut c_void;
+        let hr = unsafe { super::super::device_x::deserialize_pso_x(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), &mut out) };
+        assert!(hr < 0 && out.is_null(), "the hook as before: a failure, no pipeline");
+        assert!(world_mark_open() && test_world_mark().is_none(), "a DeserializePipelineStateX call is no mark");
+        let before = presents();
+        note_world_mark(0x7A1E_0000_0000_7101);
+        let after = presents();
+        note_world_mark(0x7A1E_0000_0000_7102);
+        let (at, hash) = test_world_mark().expect("the skip marks the world");
+        assert!(at >= before && at <= after, "marked at the presents so far");
+        assert_eq!(hash, 0x7A1E_0000_0000_7101, "the first source kept");
+        assert!(!world_mark_open());
+        // a mark of its own
+        let m = WorldMark::new();
+        assert!(!m.note(0, 5) && m.open(), "no program: no mark");
+        assert!(m.note(0x7A1E_0000_0000_7103, 2318));
+        assert!(!m.note(0x7A1E_0000_0000_7104, 2400) && !m.note(0x7A1E_0000_0000_7103, 2500), "a later skip leaves it");
+        assert_eq!(m.at(), Some((2318, 0x7A1E_0000_0000_7103)));
+        assert!(!m.open());
+    }
+
+    /// XCL_FRAME_DUMP and XCL_FRAME_DUMP_FROM as before 0023.2 (`frame_dump_every_for`, `every_due`):
+    /// unset none; `1` or not a number every 120th; a number over 1 every n-th, at 20 (or n − 1), the
+    /// first 4 too; none before FROM.
+    #[test]
+    fn xcl_frame_dump_and_its_from_are_as_before() {
+        assert_eq!(frame_dump_every_for(None), 0);
+        assert_eq!(frame_dump_every_for(Some("1")), 120);
+        assert_eq!(frame_dump_every_for(Some("x")), 120);
+        assert_eq!(frame_dump_every_for(Some("300")), 300);
+        assert_eq!(frame_dump_every_for(Some("3")), 3);
+        assert!((0..1000).all(|n| !every_due(n, 0, 0)), "unset: none");
+        assert_eq!((0..300).filter(|&n| every_due(n, 120, 0)).collect::<Vec<_>>(), [0, 1, 2, 3, 20, 140, 260]);
+        assert_eq!((0..12).filter(|&n| every_due(n, 3, 0)).collect::<Vec<_>>(), [0, 1, 2, 3, 5, 8, 11]);
+        assert_eq!((2190..2215).filter(|&n| every_due(n, 3, 2200)).collect::<Vec<_>>(), [2201, 2204, 2207, 2210, 2213], "none before FROM");
+        // PP4's XCL_FRAME_DUMP=10 from 2250: 2259, 2269 … (its verdict)
+        assert_eq!((2250..2290).filter(|&n| every_due(n, 10, 2250)).collect::<Vec<_>>(), [2259, 2269, 2279, 2289]);
     }
 }

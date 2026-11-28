@@ -110,11 +110,37 @@ static MADE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 pub fn arena_bytes() -> (usize, usize) {
     (ARENAS.lock().unwrap().bytes(), MADE_BYTES.load(std::sync::atomic::Ordering::Relaxed))
 }
+
+/// The arenas now – (id, first title address, bytes, resources placed in it) – into `out`, copied
+/// under their lock (the view census, off the title's threads).
+pub(super) fn arena_ranges(out: &mut Vec<(u64, usize, usize, u32)>) {
+    out.extend(ARENAS.lock().unwrap_or_else(|e| e.into_inner()).list.iter().map(|a| (a.id, a.base, a.size, a.users)));
+}
+
+/// Every resource placed in an arena with its arena's id into `out` (the view census).
+pub(super) fn arena_users(out: &mut Vec<(usize, u64)>) {
+    if let Some(m) = ARENA_OF.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        out.extend(m.iter().map(|(&res, &id)| (res, id)));
+    }
+}
 static PLACED_TEXTURES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 
 /// A texture backed by one of the aliasable D3D12 heaps.
 pub(super) fn is_placed_texture(resource: usize) -> bool {
     PLACED_TEXTURES.lock().unwrap().as_ref().is_some_and(|textures| textures.contains(&resource))
+}
+
+/// (tests) once `resource` left its arena (its last release done) and `IDLE` has passed, the arenas no
+/// resource uses let go – as the next placement would: a test that made an arena leaves none for the
+/// next one under `VRAM_TEST_LOCK` to count (`d32s8_targets_take_their_own_size_of_video_memory`).
+#[cfg(test)]
+pub(super) fn let_go_of_arena_for_test(resource: usize) {
+    let t = std::time::Instant::now();
+    while ARENA_OF.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&resource)) && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(IDLE + std::time::Duration::from_millis(100));
+    ARENAS.lock().unwrap_or_else(|e| e.into_inner()).sweep(std::time::Instant::now());
 }
 
 pub(super) fn forget(resource: usize) {

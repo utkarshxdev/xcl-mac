@@ -111,6 +111,14 @@ struct Entry {
     /// a lazy one the title's GPU work writes in the submit it is uploaded for (a copy or a
     /// resolve recorded since the last refresh): what that work writes is its content
     writes_now: bool,
+    /// its console format (the desc's 0x20) – the view census's same-range aliases by format
+    format: u32,
+    /// it was made pending once after an upload whose run was never submitted (`Table::later`): a
+    /// second such upload leaves it as it is – a texture whose own run fails before its submit at
+    /// every try (an upload buffer of its own that cannot be made) would otherwise be detiled and
+    /// tried again at every submit, with those behind it in its batch, and said only for the first
+    /// failures
+    later: bool,
 }
 
 /// textures waiting for their first upload
@@ -327,9 +335,78 @@ impl Table {
         by_res.get_mut(&res).or_else(|| shadowed.get_mut(&res))
     }
 
+    /// `upload_later`'s part for texture `res` (active or shadowed), whose upload's run was never
+    /// submitted: pending – uploaded at the next submit, a shadowed one when it comes back (counted
+    /// then, `remove`) –, unless the title's GPU work wrote it (`note_gpu_write`: its CPU view is
+    /// stale, and uploaded now it would land over what that work wrote – such a texture is not
+    /// uploaded again from its memory, as `remove`'s remap keeps it), it is pending already (its turn
+    /// kept), or it had this turn once (`Entry::later`). The change to `PENDING`: an active one is
+    /// counted.
+    fn later(&mut self, res: usize) -> isize {
+        let active = self.by_res.contains_key(&res);
+        let Some(e) = self.get_mut(res) else { return 0 };
+        if e.gpu_written || e.pending || e.later {
+            return 0;
+        }
+        e.later = true;
+        e.pending = true;
+        isize::from(active)
+    }
+
     fn overlapping(&self, va: usize, len: usize) -> Vec<(usize, usize)> {
         self.active_overlaps(va, va.saturating_add(len)).into_iter().take(4).map(|(ova, ores, _)| (ores, ova)).collect()
     }
+
+    /// Every entry, active and shadowed, as the view census reads it.
+    fn snapshot(&self, out: &mut Vec<Kept>) {
+        let kept = |(&res, e): (&usize, &Entry), shadowed: bool| Kept { res, va: e.va, size: e.tex.size(), pc: e.pc_bytes, lazy: e.lazy, shadowed };
+        out.extend(self.by_res.iter().map(|x| kept(x, false)));
+        out.extend(self.shadowed.iter().map(|x| kept(x, true)));
+    }
+
+    /// Same-range aliases of active entries (beyond the first at a range, as `census` counts them)
+    /// by (the first's console format, the alias's): (aliases, their PC bytes).
+    fn alias_pairs(&self) -> Vec<((u32, u32), u64, u64)> {
+        let mut pairs: std::collections::HashMap<(u32, u32), (u64, u64)> = std::collections::HashMap::new();
+        let mut first: Option<((usize, usize), u32)> = None;
+        for (&(va, res), &end) in self.by_va.iter() {
+            let Some(e) = self.by_res.get(&res) else { continue };
+            match first {
+                Some((range, format)) if range == (va, end) => {
+                    let p = pairs.entry((format, e.format)).or_default();
+                    p.0 += 1;
+                    p.1 += e.pc_bytes;
+                }
+                _ => first = Some(((va, end), e.format)),
+            }
+        }
+        pairs.into_iter().map(|(k, (n, b))| (k, n, b)).collect()
+    }
+}
+
+/// A texture kept in step as the view census reads it (`snapshot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Kept {
+    pub res: usize,
+    /// its title address and console bytes
+    pub va: usize,
+    pub size: u64,
+    /// the PC's committed size of it (a lazy one's too)
+    pub pc: u64,
+    pub lazy: bool,
+    /// shadowed (an older one under a newer texture at its memory), not active
+    pub shadowed: bool,
+}
+
+/// The textures kept in step now, active and shadowed, into `out` – one walk under the table's
+/// lock (the view census, every 10 s off the title's threads; `census` makes the same walk).
+pub(super) fn snapshot(out: &mut Vec<Kept>) {
+    TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).snapshot(out);
+}
+
+/// Same-range aliases of the active textures by console format pair (`Table::alias_pairs`).
+pub(super) fn alias_pairs() -> Vec<((u32, u32), u64, u64)> {
+    TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).alias_pairs()
 }
 
 /// placements over an active texture kept in step, by how they overlap it: the same range,
@@ -350,11 +427,20 @@ fn note_overlap(va: usize, end: usize, ova: usize, oend: usize) {
 }
 
 fn adjust_pending(delta: isize) {
+    #[cfg(test)]
+    TEST_PENDING.with(|d| d.set(d.get() + delta));
     if delta > 0 {
         PENDING.fetch_add(delta as usize, Ordering::Relaxed);
     } else if delta < 0 {
         PENDING.fetch_sub((-delta) as usize, Ordering::Relaxed);
     }
+}
+
+// Tests: this thread's changes to `PENDING` through `adjust_pending` (other tests move `PENDING`
+// from their own threads).
+#[cfg(test)]
+thread_local! {
+    static TEST_PENDING: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 unsafe fn clone_resources(ptrs: &[usize]) -> Vec<ID3D12Resource> {
@@ -467,6 +553,8 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
         lazy: super::lazy_tex::is_lazy(res as usize),
         pc_bytes,
         writes_now: false,
+        format: u32::from_le_bytes(desc[0x20..0x24].try_into().unwrap()),
+        later: false,
     };
     let to_unmap = {
         let mut t = TEXTURES.lock().unwrap();
@@ -1298,10 +1386,9 @@ unsafe fn poll_unwatched() -> Vec<(ID3D12Resource, Upload)> {
         .collect()
 }
 
-/// staging bytes of one batch at most
-const BATCH_BYTES: usize = 256 << 20;
-
-/// The uploads `todo`, in batches of up to `BATCH_BYTES` (one list and one wait each).
+/// The uploads `todo`, in batches of up to `texture::batch_bytes()` of console memory – the upload
+/// staging cap, 128 MiB (`XCL_UPLOAD_STAGING_MB`; 256 MiB before 0023.2) –, each in runs of at most
+/// the cap on the PC (one list and one wait each: `texture::upload_batch_masked_run`).
 unsafe fn upload_all(todo: Vec<(ID3D12Resource, Upload)>) {
     static N: AtomicU64 = AtomicU64::new(0);
     if todo.is_empty() {
@@ -1339,6 +1426,9 @@ unsafe fn upload_batches(todo: Vec<(ID3D12Resource, Upload)>, warned: &AtomicU64
     };
     // where the title's memory has pages (lazy textures: which of their groups get tiles)
     let mut presence = TitleMemory::quiet();
+    // console bytes of one batch at most (the upload staging cap: a batch's PC bytes can be more,
+    // and its upload goes in runs of at most the cap)
+    let batch_bytes = texture::batch_bytes();
     let mut todo = todo.into_iter().peekable();
     while todo.peek().is_some() {
         let mut picked: Vec<Picked> = Vec::new();
@@ -1347,7 +1437,7 @@ unsafe fn upload_batches(todo: Vec<(ID3D12Resource, Upload)>, warned: &AtomicU64
         let mut bytes = 0usize;
         let mut device = 0usize;
         while let Some((_, (dev, _, tex, _, _))) = todo.peek() {
-            if !picked.is_empty() && (bytes + tex.size() as usize > BATCH_BYTES || *dev != device) {
+            if !picked.is_empty() && (bytes + tex.size() as usize > batch_bytes || *dev != device) {
                 break;
             }
             let (r, (dev, va, tex, states, lazy)) = todo.next().unwrap();
@@ -1423,7 +1513,9 @@ type Picked = (ID3D12Resource, usize, Arc<xg::Texture>, Vec<D3D12_RESOURCE_STATE
 /// lazy texture whose copy failed is tried once more at once (`again`): its new tiles hold what
 /// textures before it left there, and the title's GPU work may write into it after this submit;
 /// one that fails twice is uploaded at the next submit (twice at most) – one the title's GPU work
-/// writes is not (its memory would go over what that work wrote).
+/// writes is not (its memory would go over what that work wrote). One that is not lazy, of a run
+/// never submitted, is uploaded at the next submit, once – not one the title's GPU work wrote
+/// (`upload_later`).
 unsafe fn upload_items(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: Vec<(Picked, Option<Vec<bool>>, Lazy)>, warn: &dyn Fn(&str), again: bool) {
     let bytes: usize = items.iter().map(|((_, _, tex, _), _, _)| tex.size() as usize).sum();
     let masks: Vec<Option<Vec<bool>>> = items.iter().map(|(_, m, _)| m.clone()).collect();
@@ -1436,9 +1528,13 @@ unsafe fn upload_items(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: Ve
         }
         batch.push((r.clone(), subs, states.clone()));
     }
-    // (`executed`: the copies were submitted – a wait that timed out, a Signal that failed: they
-    // land in the queue's order, before any later upload; nothing is tried again)
+    // (`executed` with an error: the copies were submitted – a wait that timed out, a Signal that
+    // failed, in the batch's last run: they land in the queue's order, before any later upload;
+    // nothing is tried again. Such a failure in a run before the last gives the textures of the
+    // runs after it – never submitted – as failed: `texture::upload_batch_masked_run`)
     let mut executed = false;
+    // (those of the failed whose run was never submitted: `after_upload`)
+    let mut unsent = Vec::new();
     let failed: Vec<usize> = match own_work(|| {
         super::vram::before_execute(queue);
         texture::upload_batch_masked_run(dev, queue, &batch, &masks, &mut executed)
@@ -1448,6 +1544,7 @@ unsafe fn upload_items(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: Ve
                 warn(e);
             }
             UPLOADS.fetch_add(batch.len() as u64, Ordering::Relaxed);
+            unsent = failed.iter().filter(|(_, e)| texture::never_submitted(e)).map(|&(k, _)| k).collect();
             failed.into_iter().map(|(k, _)| k).collect()
         }
         Err(e) if executed => {
@@ -1464,21 +1561,27 @@ unsafe fn upload_items(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: Ve
     for (k, item) in items.into_iter().enumerate() {
         let res = item.0 .0.as_raw() as usize;
         let lazy = item.2;
-        if !failed.contains(&k) {
-            #[cfg(test)]
-            note_test_upload(res);
-            if lazy.lazy {
-                super::lazy_tex::copied(res);
-            }
-        } else if lazy.lazy && item.1.is_some() {
+        let what = after_upload(failed.contains(&k), unsent.contains(&k), lazy, item.1.is_some(), again);
+        if matches!(what, AfterUpload::Retry | AfterUpload::DropUncopied | AfterUpload::FailedUpload) {
             mapped_uncopied = true;
-            if again {
-                retry.push(item);
-            } else if lazy.written {
-                super::lazy_tex::drop_uncopied(res);
-            } else if super::lazy_tex::failed_upload(res, !lazy.fresh_only) {
-                make_pending(res);
+        }
+        match what {
+            AfterUpload::Copied => {
+                #[cfg(test)]
+                note_test_upload(res);
+                if lazy.lazy {
+                    super::lazy_tex::copied(res);
+                }
             }
+            AfterUpload::Retry => retry.push(item),
+            AfterUpload::DropUncopied => super::lazy_tex::drop_uncopied(res),
+            AfterUpload::FailedUpload => {
+                if super::lazy_tex::failed_upload(res, !lazy.fresh_only) {
+                    make_pending(res);
+                }
+            }
+            AfterUpload::Later => upload_later(res),
+            AfterUpload::Nothing => {}
         }
     }
     if !retry.is_empty() {
@@ -1488,6 +1591,50 @@ unsafe fn upload_items(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: Ve
         // title's work after this submit is to see them mapped)
         let _ = own_work(|| texture::wait(dev, queue));
     }
+}
+
+/// What becomes of an item of an upload batch after it (`upload_items`): `failed` – its copy failed,
+/// `never_submitted` – because its run was never submitted (`texture::never_submitted`), `masked` – it
+/// had a mask of what to copy, `again` – a failed lazy one may be tried once more at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterUpload {
+    /// copied (a lazy one's tiles hold its copy)
+    Copied,
+    /// a lazy one tried again at once, on a fresh uploader
+    Retry,
+    /// a lazy one the title's GPU work writes: its uncopied tiles let go
+    DropUncopied,
+    /// a lazy one: `lazy_tex::failed_upload`, and pending again if it says so
+    FailedUpload,
+    /// not a lazy one, of a run never submitted: uploaded at the next submit (`upload_later`) – at
+    /// HEAD its copies were in the one list submitted and landed; with nothing done it would keep
+    /// stale texels until the title wrote its memory again (its pending flag was cleared when it was
+    /// picked, and on a Mac the unwatched look brings it back only when its bytes change). Once, and
+    /// not one the title's GPU work wrote: that one keeps what the GPU wrote (`Table::later`)
+    Later,
+    /// nothing (a layout failure: it would fail again at every submit)
+    Nothing,
+}
+
+fn after_upload(failed: bool, never_submitted: bool, lazy: Lazy, masked: bool, again: bool) -> AfterUpload {
+    match () {
+        _ if !failed => AfterUpload::Copied,
+        _ if lazy.lazy && masked && again => AfterUpload::Retry,
+        _ if lazy.lazy && masked && lazy.written => AfterUpload::DropUncopied,
+        _ if lazy.lazy && masked => AfterUpload::FailedUpload,
+        _ if !lazy.lazy && never_submitted => AfterUpload::Later,
+        _ => AfterUpload::Nothing,
+    }
+}
+
+/// Texture `res`, whose upload's run was never submitted, uploaded at the next submit: pending –
+/// once, and not one the title's GPU work wrote, which keeps what that work wrote (`Table::later`)
+/// –, and its last upload's content forgotten (off a Mac the unchanged-content skip would take the
+/// failed attempt's hash for an upload done).
+fn upload_later(res: usize) {
+    LAST_CONTENT.lock().unwrap().remove(&res);
+    let delta = TEXTURES.lock().unwrap().later(res);
+    adjust_pending(delta);
 }
 
 /// Texture `res` (if kept in step) is uploaded at the next submit – a shadowed one when it comes
@@ -2186,6 +2333,210 @@ mod tests {
         forget(b);
     }
 
+    /// C-F3: what becomes of an upload batch's items (`after_upload`): the copied ones are; a failed
+    /// lazy one with a mask is tried again at once (`again`), else let go of (written) or handed to
+    /// lazy_tex, as before; a failed one that is not lazy is uploaded at the next submit when its run
+    /// was never submitted – not after a layout failure, which would fail again. `upload_later`
+    /// forgets its last upload's content (the unchanged-content skip off a Mac would take the failed
+    /// attempt for an upload done). Texture 0x7A1E_C301 (no entry: only the content is looked at).
+    #[test]
+    fn items_of_runs_never_submitted_are_uploaded_at_the_next_submit() {
+        use AfterUpload::*;
+        let plain = Lazy::default();
+        let lazy = Lazy { lazy: true, ..Default::default() };
+        let written = Lazy { lazy: true, written: true, ..Default::default() };
+        for unsent in [false, true] {
+            for again in [false, true] {
+                assert_eq!(after_upload(false, unsent, plain, false, again), Copied);
+                assert_eq!(after_upload(false, unsent, lazy, true, again), Copied);
+                assert_eq!(after_upload(true, unsent, lazy, true, again), if again { Retry } else { FailedUpload }, "lazy");
+                assert_eq!(after_upload(true, unsent, written, true, again), if again { Retry } else { DropUncopied }, "lazy, written");
+                assert_eq!(after_upload(true, unsent, plain, false, again), if unsent { Later } else { Nothing }, "not lazy");
+                assert_eq!(after_upload(true, unsent, plain, true, again), if unsent { Later } else { Nothing }, "not lazy, with a mask");
+                assert_eq!(after_upload(true, unsent, lazy, false, again), Nothing, "lazy without a mask: as before");
+            }
+        }
+        let res = 0x7A1E_C301usize;
+        let h = content_hash(&[7u8; 64]);
+        assert!(!same_as_last_upload(res, h) && same_as_last_upload(res, h), "its upload's content remembered");
+        upload_later(res);
+        assert!(!same_as_last_upload(res, h), "forgotten: the next upload is not left out");
+        forget(res);
+    }
+
+    /// R2-F1: `upload_later`'s part (`Table::later`). A texture of an upload run never submitted is
+    /// pending for the next submit – counted when active; shadowed, counted only when it comes back
+    /// (`remove`) – once: after its pick, a second such upload leaves it as it is. One pending already
+    /// stays as it is and keeps its turn; one the title's GPU work wrote is never made pending (its CPU
+    /// view would go up over what that work wrote) and keeps its turn too; one not kept in step is
+    /// nothing. First on a table of the test's own; then through `upload_later` on the process's: a
+    /// GPU-written texture and a CPU-filled one, held there under REFRESH (no refresh picks the
+    /// stand-ins – never dereferenced – while one is pending) and forgotten before it is let go, the
+    /// assertions after it (one failing under REFRESH would poison it for the other tests' submits);
+    /// `PENDING` by this thread's changes (`TEST_PENDING`: other tests move it from theirs).
+    /// Stand-ins 0x7A1E_C302 to 0x7A1E_C309 at 0x7A1E_C302_0000 and up.
+    #[test]
+    fn a_texture_of_a_run_never_submitted_is_pending_once_and_never_over_what_the_gpu_wrote() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tex = Arc::new(xg::Texture::new(&console_desc(3, 64, 64, 1, 1, 28, 0x105)).unwrap());
+        assert_eq!(tex.size(), 0x4000);
+        let entry = |va: usize, gpu_written: bool| Entry { device: 0, va, src: va, in_gpu_view: false, tex: Arc::clone(&tex), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written, placed: false, unmapped: false, seq: 0, unwatched: false, sent: 0, changed: 0, dynamic: false, cpu_unmapped: false, mapped: false, made: 0, lazy: false, pc_bytes: 0, writes_now: false, format: 0, later: false };
+        let flags = |t: &Table, r: usize| t.by_res.get(&r).or_else(|| t.shadowed.get(&r)).map(|e| (e.pending, e.later));
+        let base = 0x7A1E_C302_0000usize;
+        let (a, b, g, s, over, none) = (0x7A1E_C302usize, 0x7A1E_C303usize, 0x7A1E_C304usize, 0x7A1E_C305usize, 0x7A1E_C306usize, 0x7A1E_C307usize);
+        let mut t = Table::new();
+        // a CPU-filled active one: pending, counted, its turn taken
+        assert_eq!(t.insert(a, entry(base, false)).0, 0);
+        assert_eq!(t.later(a), 1, "active: counted");
+        assert_eq!(flags(&t, a), Some((true, true)), "active: pending, its turn taken");
+        assert_eq!(t.later(a), 0, "pending already: as it is");
+        assert_eq!(flags(&t, a), Some((true, true)));
+        // picked (the refresh clears pending), and its run again never submitted: left as it is
+        t.by_res.get_mut(&a).unwrap().pending = false;
+        assert_eq!(t.later(a), 0, "once");
+        assert_eq!(flags(&t, a), Some((false, true)), "once: not pending again");
+        // one pending already (made since the last submit): as it is, its turn kept for after its pick
+        let mut fresh = entry(base + 0x1_0000, false);
+        fresh.pending = true;
+        assert_eq!(t.insert(b, fresh).0, 1);
+        assert_eq!(t.later(b), 0, "pending already");
+        assert_eq!(flags(&t, b), Some((true, false)), "pending already: its turn kept");
+        t.by_res.get_mut(&b).unwrap().pending = false;
+        assert_eq!(t.later(b), 1, "its turn after its pick");
+        assert_eq!(flags(&t, b), Some((true, true)));
+        // one the title's GPU work wrote: never pending, its turn not taken
+        assert_eq!(t.insert(g, entry(base + 0x2_0000, true)).0, 0);
+        assert_eq!(t.later(g), 0, "GPU-written: not counted");
+        assert_eq!(flags(&t, g), Some((false, false)), "GPU-written: what the GPU wrote kept");
+        // a shadowed one (a texture over part of it): pending, not counted – counted when it comes back
+        assert_eq!(t.insert(s, entry(base + 0x3_0000, false)).0, 0);
+        assert_eq!(t.insert(over, entry(base + 0x3_0800, true)).0, 0);
+        assert!(t.shadowed.contains_key(&s), "shadowed");
+        assert_eq!(t.later(s), 0, "shadowed: not counted");
+        assert_eq!(flags(&t, s), Some((true, true)), "shadowed: pending");
+        assert_eq!(t.remove(over).1, 1, "counted when it comes back");
+        assert!(t.by_res.contains_key(&s), "back");
+        // not kept in step: nothing
+        assert_eq!(t.later(none), 0);
+        assert_eq!(flags(&t, none), None, "not kept: no entry made");
+        // through `upload_later`, on the process's table
+        let (gw, cpu) = (0x7A1E_C308usize, 0x7A1E_C309usize);
+        let mine = || TEST_PENDING.with(|d| d.get());
+        let now = |r: usize| flags(&TEXTURES.lock().unwrap(), r);
+        let seen = {
+            let _refresh = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut tt = TEXTURES.lock().unwrap();
+                tt.insert(gw, entry(base + 0x4_0000, true));
+                tt.insert(cpu, entry(base + 0x5_0000, false));
+                TEXTURES_LEN.store(tt.by_res.len(), Ordering::Relaxed);
+            }
+            let d0 = mine();
+            upload_later(gw);
+            let (d1, f_gw) = (mine(), now(gw));
+            upload_later(cpu);
+            let (d2, f_cpu) = (mine(), now(cpu));
+            upload_later(cpu);
+            let d3 = mine();
+            forget(gw);
+            forget(cpu);
+            (d1 - d0, f_gw, d2 - d1, f_cpu, d3 - d2, now(gw), now(cpu))
+        };
+        assert_eq!(seen.0, 0, "GPU-written: PENDING unchanged");
+        assert_eq!(seen.1, Some((false, false)), "GPU-written: not pending, its turn not taken");
+        assert_eq!(seen.2, 1, "CPU-filled: counted");
+        assert_eq!(seen.3, Some((true, true)), "CPU-filled: pending, its turn taken");
+        assert_eq!(seen.4, 0, "pending already: not counted again");
+        assert_eq!((seen.5, seen.6), (None, None), "forgotten");
+    }
+
+    /// E14 and the creation's hand-overs (part A's review): a texture made for a view by address
+    /// (`real::resource_at`) is put in MADE with how `create_placed_resource_x` made it – the record
+    /// is there with the view census on (`XCL_ACTIVITY=1`, a process of its own; the default suite:
+    /// None) – and a second view of the same memory and desc finds it, with no new texture. (a) a
+    /// sampled 2D texture in unified memory: kept in step (in every env: its entry a new one, its
+    /// turn after an upload run never submitted not taken, `Entry::later`), its PC size known; (b)
+    /// console format 116 (half floats on the PC): not kept; (c) a render target at a 64 KiB-aligned
+    /// address: an arena (`vram::place`), not kept, no PC size (skipped where vram places none). On
+    /// this process's device, adopted as the title's; MADE's entries taken out, the textures
+    /// forgotten and released and the memory freed after.
+    #[test]
+    fn views_by_address_keep_how_their_texture_was_made() {
+        use super::super::device_x::{Made, MadeAs};
+        use super::super::real::{made_for_test, resource_at_for_test, set_made_for_test};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let _vram_guard = super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _clocks = super::super::late_release::TEST_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            if super::super::backend() != super::super::Backend::Real {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let Some(uma) = crate::gpu::uma::get() else { return crate::gpu::recomp::runner::skip_config("no unified memory") };
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let dev = dev.unwrap();
+            super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+            let Some(base) = uma.alloc(3 << 16, 0x1_0000).map(|p| p as usize) else { return crate::gpu::recomp::runner::skip_config("unified memory is full") };
+            let census = super::super::view_census::on();
+            // (MADE's key: the desc's PC part, bytes 0x34.. zero)
+            let key = |d: &[u8; 0x38]| {
+                let mut k = *d;
+                k[0x34..].fill(0);
+                k
+            };
+            let sampled = console_desc(3, 64, 64, 1, 1, 28, 0x105);
+            let half = console_desc(3, 64, 64, 1, 1, 116, 0x105);
+            let mut target = console_desc(3, 64, 64, 1, 1, 28, 0x105);
+            target[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+            let views = [(base, sampled), (base + 0x1_0000, half), (base + 0x2_0000, target)];
+            let mut made = Vec::new();
+            for (va, d) in &views {
+                let r = resource_at_for_test(dev.as_raw(), d.as_ptr(), *va as u64);
+                assert!(!r.is_null(), "a texture for the view at {va:#x}");
+                let m = made_for_test(*va as u64, &key(d)).expect("in MADE");
+                assert_eq!(m.res, r as usize, "MADE holds the texture made");
+                assert_eq!(resource_at_for_test(dev.as_raw(), d.as_ptr(), *va as u64), r, "a second view finds it");
+                assert_eq!(made_for_test(*va as u64, &key(d)), Some(m), "no new entry");
+                made.push(m);
+            }
+            // (a) is kept in step (`register`) as a new texture: its turn after an upload run never
+            // submitted is not taken yet (`Entry::later`, R2-F1)
+            assert!(TEXTURES.lock().unwrap().by_res.get(&made[0].res).is_some_and(|e| !e.later), "(a) kept in step, its turn not taken");
+            if census {
+                let [a, b, c] = [made[0].made, made[1].made, made[2].made].map(|m| m.expect("how it was made, with the census on"));
+                assert!(a.kept && a.pc > 0 && matches!(a.how, Made::Committed | Made::Lazy | Made::Pages), "(a) kept: {a:?}");
+                assert!(!b.kept && matches!(b.how, Made::Committed | Made::Lazy | Made::Pages), "(b) 116 is not kept: {b:?}");
+                // (an arena or not by vram's own record, not by the hand-over's)
+                let mut users = Vec::new();
+                super::super::vram::arena_users(&mut users);
+                if users.iter().any(|&(r, _)| r == made[2].res) {
+                    assert_eq!(c, MadeAs { how: Made::Arena, pc: 0, kept: false }, "(c) an arena");
+                } else {
+                    crate::gpu::recomp::runner::skip_config("(c) only: vram placed no arena for the render target here");
+                    assert!(!c.kept, "(c) a render target is not kept: {c:?}");
+                }
+            } else {
+                assert!(made.iter().all(|m| m.made.is_none()), "the census off: no record");
+            }
+            // (the render target's arena, if vram made one: let go before VRAM_TEST_LOCK is – the next
+            // vram test counts arena bytes)
+            let arena = super::super::vram::is_placed_texture(made[2].res).then_some(made[2].res);
+            for ((va, d), m) in views.iter().zip(&made) {
+                forget(m.res);
+                set_made_for_test(*va as u64, &key(d), None);
+                drop(ID3D12Resource::from_raw(m.res as *mut c_void));
+            }
+            if let Some(r) = arena {
+                super::super::vram::let_go_of_arena_for_test(r);
+            }
+            assert!(uma.free(base));
+            dev.GetDeviceRemovedReason().expect("the device is not removed");
+        }
+    }
+
     /// Real uploads, dirty-page detection and a source changing after registration:
     /// bookkeeping alone cannot show that the bytes the GPU sees follow the mirror.
     #[test]
@@ -2371,7 +2722,7 @@ mod tests {
             d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
             d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
             let tex = Arc::new(xg::Texture::new(&d).unwrap());
-            let mut e = Entry { device: 0, va: at, src: mirror_source(at), in_gpu_view: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, placed: false, unmapped: false, seq: 0, unwatched: false, sent: 0, changed: 0, dynamic: false, cpu_unmapped: false, mapped: false, made: 0, lazy: false, pc_bytes: 0, writes_now: false };
+            let mut e = Entry { device: 0, va: at, src: mirror_source(at), in_gpu_view: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, placed: false, unmapped: false, seq: 0, unwatched: false, sent: 0, changed: 0, dynamic: false, cpu_unmapped: false, mapped: false, made: 0, lazy: false, pc_bytes: 0, writes_now: false, format: 0, later: false };
             assert_eq!(e.src, cpu + 0x2_0000);
             assert!(!recheck_source(&mut e, true), "nothing changed yet");
             assert_eq!(kernelx::MapTitlePhysicalPages(at as *mut c_void, 1, 0, 4, pages.as_mut_ptr()) as usize, at);
@@ -2527,7 +2878,7 @@ mod tests {
         assert_eq!(subresource_count(&tex), 6);
         // fake resource / list keys, never dereferenced: GPU-written, so no refresh uploads it
         let (res, other, l1, l2) = (0x7E57_0000_1000usize, 0x7E57_0000_2000usize, 0x7E57_0000_3000usize, 0x7E57_0000_4000usize);
-        TEXTURES.lock().unwrap().insert(res, Entry { device: 0, va: 0x7E57_0000_0000, src: 0x7E57_0000_0000, in_gpu_view: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: true, placed: false, unmapped: false, seq: 0, unwatched: false, sent: 0, changed: 0, dynamic: false, cpu_unmapped: false, mapped: false, made: 0, lazy: false, pc_bytes: 0, writes_now: false });
+        TEXTURES.lock().unwrap().insert(res, Entry { device: 0, va: 0x7E57_0000_0000, src: 0x7E57_0000_0000, in_gpu_view: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: true, placed: false, unmapped: false, seq: 0, unwatched: false, sent: 0, changed: 0, dynamic: false, cpu_unmapped: false, mapped: false, made: 0, lazy: false, pc_bytes: 0, writes_now: false, format: 0, later: false });
         TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
         let states = || TEXTURES.lock().unwrap().by_res.get(&res).unwrap().states.clone();
         let (p1, p2) = (l1 as *mut c_void, l2 as *mut c_void);
@@ -2790,6 +3141,83 @@ mod tests {
         d
     }
 
+    /// The view census's reads of the table: every entry, active and shadowed; same-range aliases by
+    /// console format pair; and a texture `retire_range` drops (a GPU-owned placement over its
+    /// memory) is gone from the census while – alive in MADE – it is counted live there, as retired
+    /// (`v.missed[0]`: the census's live bytes are a floor).
+    #[test]
+    fn the_census_reads_every_entry_and_a_retired_texture_stays_live_in_made() {
+        use super::super::device_x::{Made, MadeAs};
+        use super::super::real::ViewTexture;
+        let tex = |format: u32| Arc::new(xg::Texture::new(&console_desc(3, 64, 64, 1, 1, format, 0x105)).unwrap());
+        let entry = |va: usize, format: u32| Entry {
+            device: 0,
+            va,
+            src: va,
+            in_gpu_view: false,
+            tex: tex(format),
+            states: vec![D3D12_RESOURCE_STATE_COMMON],
+            pending: false,
+            gpu_written: false,
+            placed: false,
+            unmapped: false,
+            seq: 0,
+            unwatched: false,
+            sent: 0,
+            changed: 0,
+            dynamic: false,
+            cpu_unmapped: false,
+            mapped: false,
+            made: 0,
+            lazy: false,
+            pc_bytes: 0x1_0000,
+            writes_now: false,
+            format,
+            later: false,
+        };
+        assert_eq!((tex(28).size(), tex(29).size()), (0x4000, 0x4000));
+        let (a, b, c, d) = (0x7A1E_2D01usize, 0x7A1E_2D02usize, 0x7A1E_2D03usize, 0x7A1E_2D04usize);
+        let mut t = Table::new();
+        t.insert(a, entry(0x10_0000, 28));
+        // (a committed alias of the same range: both active)
+        t.insert(b, entry(0x10_0000, 29));
+        t.insert(c, entry(0x20_0000, 28));
+        // (over part of c: c shadowed)
+        t.insert(d, entry(0x20_2000, 28));
+        let read = |t: &Table| {
+            let mut s = Vec::new();
+            t.snapshot(&mut s);
+            s.sort_unstable_by_key(|k| k.res);
+            s
+        };
+        let before = read(&t);
+        assert_eq!(before.iter().map(|k| (k.res, k.va, k.size, k.pc, k.shadowed)).collect::<Vec<_>>(), vec![
+            (a, 0x10_0000, 0x4000, 0x1_0000, false),
+            (b, 0x10_0000, 0x4000, 0x1_0000, false),
+            (c, 0x20_0000, 0x4000, 0x1_0000, true),
+            (d, 0x20_2000, 0x4000, 0x1_0000, false),
+        ]);
+        assert_eq!(t.alias_pairs(), vec![((28, 29), 1, 0x1_0000)], "b: an alias of a's range");
+        // a GPU-owned texture placed over a's and b's memory retires them from the census
+        assert_eq!(t.retire_range(0x10_0000, 0x10_4000).1, 2);
+        let after = read(&t);
+        assert_eq!(after.iter().map(|k| k.res).collect::<Vec<_>>(), vec![c, d]);
+        assert!(t.alias_pairs().is_empty());
+        // three at one range: each alias with the first's format
+        let mut three = Table::new();
+        for (res, format) in [(a, 28), (b, 29), (c, 30)] {
+            three.insert(res, entry(0x30_0000, format));
+        }
+        let mut p = three.alias_pairs();
+        p.sort_unstable();
+        assert_eq!(p, vec![((28, 29), 1, 0x1_0000), ((28, 30), 1, 0x1_0000)]);
+        // MADE still holds a and b (views by address made them, kept in step then)
+        let made = |res: usize| ViewTexture { res, made: Some(MadeAs { how: Made::Committed, pc: 0x1_0000, kept: true }) };
+        let views = [made(a), made(b), made(c)];
+        assert_eq!(super::super::view_census::classes_for_test(&views, &before), ([2, 1, 0, 0], 3));
+        assert_eq!(super::super::view_census::classes_for_test(&views, &after), ([0, 1, 2, 0], 3), "retired, still counted live");
+    }
+
     /// Overlapping textures shadow earlier ones so dead placements never re-upload over shared
     /// `vram::Pages` tiles; different-range overlaps request unmapping while exact same-range
     /// overlaps stay mapped; releasing a newer placement reactivates uncovered older ones.
@@ -2820,6 +3248,8 @@ mod tests {
             lazy: false,
             pc_bytes: 0,
             writes_now: false,
+            format: 0,
+            later: false,
         };
         let mut tbl = Table::new();
         // Two adjacent placed 16 KiB textures + one placed 64 KiB texture after them.
@@ -3444,6 +3874,10 @@ mod tests {
             let r = w.place(va, &desc);
             let key = r.as_raw() as usize;
             assert!(super::super::lazy_tex::is_lazy(key), "a sampled BC7 texture in a GPU view is lazy");
+            // (what the view census reads of it: how it was made – with the census on, in a process of
+            // its own with `EXTRA_ENV=XCL_ACTIVITY=1` –, and its console format)
+            assert_eq!(super::super::device_x::take_last_made().map(|m| (m.how, m.kept)), super::super::view_census::on().then_some((super::super::device_x::Made::Lazy, true)));
+            assert_eq!(TEXTURES.lock().unwrap().by_res.get(&key).map(|e| e.format), Some(98));
             assert!(w.tiles(&r).iter().all(|&t| t == 0), "no tiles when made");
             refresh(w.queue.as_raw());
             assert!(w.tiles(&r).iter().all(|&t| t == 0), "nothing of its memory there: no tiles");
@@ -3469,6 +3903,9 @@ mod tests {
             refresh(w.queue.as_raw());
             assert!(w.tiles(&r).iter().all(|&n| n > 0), "all of it ({:?})", w.tiles(&r));
             w.check(&r, va, &desc, "whole");
+            let mut by = Vec::new();
+            super::super::lazy_tex::tiles_by_texture(&mut by);
+            assert_eq!(by.iter().find(|x| x.0 == key).map(|x| x.1 as usize), Some(w.tiles(&r).iter().sum()), "the view census's tiles of it");
             let (heaps, _, _, used) = w.pool();
             assert_eq!(used, 22, "22 tiles");
             assert!(heaps <= heaps0.max(1), "one pool heap at most ({heaps0} before, {heaps} now)");
@@ -3864,7 +4301,7 @@ mod tests {
         d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
         let tex = Arc::new(xg::Texture::new(&d).unwrap());
         // (an address in no GPU view: its source is itself – one said to be elsewhere changes)
-        let entry = |va: usize, in_gpu_view: bool, src: usize| Entry { device: 0, va, src, in_gpu_view, tex: Arc::clone(&tex), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, placed: false, unmapped: false, seq: 0, unwatched: false, sent: 0, changed: 0, dynamic: false, cpu_unmapped: false, mapped: false, made: 0, lazy: false, pc_bytes: 0, writes_now: false };
+        let entry = |va: usize, in_gpu_view: bool, src: usize| Entry { device: 0, va, src, in_gpu_view, tex: Arc::clone(&tex), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, placed: false, unmapped: false, seq: 0, unwatched: false, sent: 0, changed: 0, dynamic: false, cpu_unmapped: false, mapped: false, made: 0, lazy: false, pc_bytes: 0, writes_now: false, format: 0, later: false };
         let mut t = Table::new();
         let counted = |t: &Table| t.by_res.values().filter(|e| e.pending).count() as isize;
         let a_va = 0x7E57_0010_0000usize;

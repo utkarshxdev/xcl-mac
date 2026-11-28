@@ -126,6 +126,52 @@ pub fn translated_dxil_len(blob: &[u8], stage: Stage, sampler_base: u32, split_w
     Some(n)
 }
 
+/// The static samplers of the translation the cache holds for a program known by its hash only
+/// (`fnv64` of its bytes) – the file `console_to_dxil_for` loads with these parameters and the
+/// title's memory windows –, None: none. Only the header's magic and identity are checked (the
+/// bytes are not at hand) and that the file is whole: what orders a pipeline in the workers' queue
+/// (`pso_async::tier_of`), never what one is built from. A translation found, and every one this
+/// run's builds stored or loaded (`translated::cached_in`), is kept for the run; none found is not:
+/// the next look reads the disk again, so a translation a build stores meanwhile is found (a pixel
+/// shader has tens of pipelines, and the first one's build translates it for all).
+pub fn translated_by_hash(hash: u64, stage: Stage, sampler_base: u32, split_wave64: bool) -> Option<u32> {
+    let (dir, allowed) = translation_lookup();
+    let at = match stage {
+        Stage::Vertex => 0,
+        Stage::Pixel => 1,
+        Stage::Compute => 2,
+    };
+    if !allowed[at] {
+        return None;
+    }
+    translated_by_hash_in(dir, translated::identity(), hash, stage, sampler_base, mem_windows(), split_wave64)
+}
+
+/// Where `translated_by_hash` looks – the cache folder – and for which stages (vertex, pixel, compute)
+/// the cache may be used (`cache_allowed`'s debug switches), read once: `host_main` asks first, before
+/// the title runs, so that no title call (a pipeline's first bind, `pso_async::tier_of`) reads the
+/// environment for it; they do not change while a title runs.
+pub fn translation_lookup() -> &'static (PathBuf, [bool; 3]) {
+    static WHERE: OnceLock<(PathBuf, [bool; 3])> = OnceLock::new();
+    WHERE.get_or_init(|| {
+        let present = |name: &str| std::env::var_os(name).is_some();
+        (dxc::cache_dir(), [Stage::Vertex, Stage::Pixel, Stage::Compute].map(|s| cache_allowed(s, present)))
+    })
+}
+
+/// `translated_by_hash` in the cache folder `dir` of the translator identity `ident` (0: the cache
+/// off – none) with `windows` memory windows.
+pub fn translated_by_hash_in(dir: &Path, ident: u64, hash: u64, stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool) -> Option<u32> {
+    translated::samplers_by_hash(dir, ident, hash, stage, sampler_base, windows, split_wave64)
+}
+
+/// (tests) `blob`'s translation `compiled` through the translation cache in `dir` (`ident`), as a
+/// build's: stored when not there, else loaded – what `translated_by_hash_in` then finds.
+#[cfg(test)]
+pub(crate) fn translate_for_test(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool, compiled: Compiled) -> Compiled {
+    translated::cached_in(dir, ident, blob, stage, sampler_base, windows, split, || Ok(compiled)).unwrap()
+}
+
 /// This build's translator identity – the translation cache's folder (`XCL_TRANSLATED_IDENT`'s
 /// when set), also with the cache off (this binary's own then): what every translation's DXIL
 /// depends on (the built-pipelines ledger's name).
@@ -178,10 +224,73 @@ pub fn console_to_dxil_shared(blob: &[u8], stage: Stage, sampler_base: u32, spli
 /// `XCL_TRANSLATED_CACHE=0` turns it off; `XCL_TRANSLATED_IDENT=<hex>` stands for the hash.
 mod translated {
     use super::{Compiled, Stage};
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock, PoisonError};
 
     const MAGIC: &[u8; 8] = b"XCLTRAN2";
+
+    /// A translation this run found by its program's hash, stored or loaded: its folder (a hash of
+    /// its path), identity, program's hash, stage and parameters – `FOUND`'s key.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct Found {
+        dir: u64,
+        ident: u64,
+        hash: u64,
+        stage: Stage,
+        sampler_base: u32,
+        windows: u32,
+        split: bool,
+    }
+
+    /// The static samplers of each translation in `Found`: kept for the run (a translation is never
+    /// taken off the disk while a title runs), only those that exist (`samplers_by_hash`).
+    static FOUND: Mutex<Option<HashMap<Found, u32>>> = Mutex::new(None);
+
+    fn found_key(dir: &Path, ident: u64, hash: u64, stage: Stage, sampler_base: u32, windows: u32, split: bool) -> Found {
+        Found { dir: crate::gpu::shader::fnv64(dir.as_os_str().as_encoded_bytes()), ident, hash, stage, sampler_base, windows, split }
+    }
+
+    fn note_found(k: Found, samplers: usize) {
+        FOUND.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).insert(k, samplers.min(u32::MAX as usize) as u32);
+    }
+
+    /// The static samplers of the translation of the program whose `fnv64` is `hash` in `dir` for
+    /// `ident` (`file_by_hash`), None: none – kept for the run once found (`FOUND`); a look that
+    /// finds none reads the disk again the next time.
+    pub(super) fn samplers_by_hash(dir: &Path, ident: u64, hash: u64, stage: Stage, sampler_base: u32, windows: u32, split: bool) -> Option<u32> {
+        if ident == 0 || hash == 0 {
+            return None;
+        }
+        let k = found_key(dir, ident, hash, stage, sampler_base, windows, split);
+        if let Some(&n) = FOUND.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|m| m.get(&k)) {
+            return Some(n);
+        }
+        let n = samplers_on_disk(&file_by_hash(dir, ident, hash, stage, sampler_base, windows, split), ident)?;
+        note_found(k, n as usize);
+        Some(n)
+    }
+
+    /// The static samplers of the translation at `path` for `ident`, from its header – its magic
+    /// and identity only: the program's bytes are not at hand for the rest – and the file whole, as
+    /// `dxil_len` checks it. None: missing, cut, or another identity's.
+    pub(super) fn samplers_on_disk(path: &Path, ident: u64) -> Option<u32> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(path).ok()?;
+        let mut head = [0u8; 36];
+        f.read_exact(&mut head).ok()?;
+        if head[..8] != MAGIC[..] || head[8..16] != ident.to_le_bytes() {
+            return None;
+        }
+        let n = u32::from_le_bytes(head[32..36].try_into().unwrap());
+        // then 4 words and a byte a static sampler, the DXIL's length and the DXIL
+        let at = 36 + 17 * n as u64;
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut l = [0u8; 4];
+        f.read_exact(&mut l).ok()?;
+        let len = u32::from_le_bytes(l) as u64;
+        (len > 0 && f.metadata().ok()?.len() == at + 4 + len).then_some(n)
+    }
 
     pub(super) fn identity_for(source: &str, toolchain: &str) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -219,10 +328,15 @@ mod translated {
     }
 
     pub(super) fn file(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool) -> PathBuf {
+        file_by_hash(dir, ident, crate::gpu::shader::fnv64(blob), stage, sampler_base, windows, split)
+    }
+
+    /// `file` of the program whose `fnv64` is `hash`
+    pub(super) fn file_by_hash(dir: &Path, ident: u64, hash: u64, stage: Stage, sampler_base: u32, windows: u32, split: bool) -> PathBuf {
         dir.join("translated")
             .join("v2")
             .join(format!("{ident:016x}"))
-            .join(format!("{:016x}_{stage:?}_{sampler_base}_{windows}_{}.bin", crate::gpu::shader::fnv64(blob), split as u8))
+            .join(format!("{hash:016x}_{stage:?}_{sampler_base}_{windows}_{}.bin", split as u8))
     }
 
     fn header(ident: u64, blob: &[u8]) -> Vec<u8> {
@@ -277,7 +391,8 @@ mod translated {
         (r.len() == len && len > 0).then(|| Compiled { dxil: r.to_vec(), samplers })
     }
 
-    pub(super) fn store_in(path: &Path, ident: u64, blob: &[u8], c: &Compiled) {
+    /// `c` as `blob`'s translation at `path`; whether it is there now.
+    pub(super) fn store_in(path: &Path, ident: u64, blob: &[u8], c: &Compiled) -> bool {
         let mut b = header(ident, blob);
         b.extend_from_slice(&(c.samplers.len() as u32).to_le_bytes());
         for (s, cmp) in &c.samplers {
@@ -286,12 +401,17 @@ mod translated {
         }
         b.extend_from_slice(&(c.dxil.len() as u32).to_le_bytes());
         b.extend_from_slice(&c.dxil);
-        let Some(dir) = path.parent() else { return };
+        let Some(dir) = path.parent() else { return false };
         let tmp = dir.join(format!("{}.{}.{:?}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), std::process::id(), std::thread::current().id()));
         // written whole, then renamed: a reader never sees half a file
-        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        if std::fs::create_dir_all(dir).is_err() || std::fs::write(&tmp, &b).is_err() {
+            return false;
         }
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
     }
 
     pub(super) fn cached_in(
@@ -307,13 +427,19 @@ mod translated {
         if ident == 0 {
             return translate();
         }
-        let path = file(dir, ident, blob, stage, sampler_base, windows, split);
+        let hash = crate::gpu::shader::fnv64(blob);
+        let path = file_by_hash(dir, ident, hash, stage, sampler_base, windows, split);
+        // (each one there from now on is what `samplers_by_hash` finds: a pipeline sent after
+        // this one with the same shader goes where those that need no DXC go – `pso_async`)
         if let Some(c) = load_in(&path, ident, blob) {
             super::dxc::note_memory_hit();
+            note_found(found_key(dir, ident, hash, stage, sampler_base, windows, split), c.samplers.len());
             return Ok(c);
         }
         let c = translate()?;
-        store_in(&path, ident, blob, &c);
+        if store_in(&path, ident, blob, &c) {
+            note_found(found_key(dir, ident, hash, stage, sampler_base, windows, split), c.samplers.len());
+        }
         Ok(c)
     }
 
@@ -953,6 +1079,84 @@ mod shader_cache_tests {
         let second = translated::cached_in(&dir, ident, blob, Stage::Compute, 0, 1, false, || panic!("v2 entry was not reused")).unwrap();
         assert_eq!(second.dxil, first.dxil);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A translation is found by its program's hash alone – the file `console_to_dxil_for` loads,
+    /// its static samplers from the header – for that hash, stage, sampler base, windows, split and
+    /// identity only, whole, and never for hash 0 or the cache off (identity 0). (PP2's P5; a folder
+    /// of its own: the user's cache is never written.)
+    #[test]
+    fn a_translation_is_found_by_its_programs_hash() {
+        let dir = std::env::temp_dir().join(format!("xcl-by-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blob = b"a console pixel shader";
+        let h = crate::gpu::shader::fnv64(blob);
+        let c = Compiled { dxil: vec![9; 40], samplers: vec![([1, 2, 3, 4], false), ([5, 6, 7, 8], true)] };
+        let path = translated::file(&dir, 42, blob, Stage::Pixel, 0, 4, true);
+        assert_eq!(path, translated::file_by_hash(&dir, 42, h, Stage::Pixel, 0, 4, true), "the file of its hash");
+        assert!(translated::store_in(&path, 42, blob, &c));
+        let by = |hash: u64, stage: Stage, base: u32, windows: u32, split: bool, ident: u64| translated_by_hash_in(&dir, ident, hash, stage, base, windows, split);
+        assert_eq!(by(h, Stage::Pixel, 0, 4, true, 42), Some(2), "its two static samplers");
+        assert_eq!(by(h, Stage::Pixel, 1, 4, true, 42), None, "another sampler base");
+        assert_eq!(by(h, Stage::Vertex, 0, 4, true, 42), None, "another stage");
+        assert_eq!(by(h, Stage::Pixel, 0, 1, true, 42), None, "other windows");
+        assert_eq!(by(h, Stage::Pixel, 0, 4, false, 42), None, "the other split");
+        assert_eq!(by(h ^ 1, Stage::Pixel, 0, 4, true, 42), None, "another program");
+        assert_eq!(by(0, Stage::Pixel, 0, 4, true, 42), None, "no program");
+        assert_eq!(by(h, Stage::Pixel, 0, 4, true, 0), None, "the cache off");
+        // the header: its magic and identity, the file whole
+        assert_eq!(translated::samplers_on_disk(&path, 42), Some(2));
+        assert_eq!(translated::samplers_on_disk(&path, 43), None, "another identity");
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &good[..good.len() - 1]).unwrap();
+        assert_eq!(translated::samplers_on_disk(&path, 42), None, "a cut file");
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        assert_eq!(translated::samplers_on_disk(&path, 42), None, "not a translation");
+        assert_eq!(translated::samplers_on_disk(&dir.join("none.bin"), 42), None, "no file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A translation a build stores after a look found none is found by the next look – on disk,
+    /// and told by the store itself (its file taken away before the look: still found) –; one a
+    /// build loads is told the same way; what was found is kept for the run: a "none" never outlives
+    /// a store, and nothing not found is kept (PP2's A2).
+    #[test]
+    fn a_translation_stored_after_a_look_found_none_is_found_by_the_next() {
+        let dir = std::env::temp_dir().join(format!("xcl-by-hash-a2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (vs, ps, cs) = (b"a console vertex shader".as_slice(), b"a console pixel shader".as_slice(), b"a console compute shader".as_slice());
+        let fnv = crate::gpu::shader::fnv64;
+        let by = |blob: &[u8], stage: Stage| translated_by_hash_in(&dir, 42, fnv(blob), stage, 0, 4, true);
+        assert_eq!(by(vs, Stage::Vertex), None, "not translated yet");
+        assert_eq!(by(ps, Stage::Pixel), None, "not translated yet");
+        // a build translates them: stored
+        let c = Compiled { dxil: vec![3; 24], samplers: vec![([1, 1, 1, 1], false); 3] };
+        let mut translated = 0;
+        for (blob, stage) in [(vs, Stage::Vertex), (ps, Stage::Pixel)] {
+            let back = translated::cached_in(&dir, 42, blob, stage, 0, 4, true, || {
+                translated += 1;
+                Ok(c.clone())
+            })
+            .unwrap();
+            assert_eq!(back.dxil.len(), 24);
+        }
+        assert_eq!(translated, 2);
+        assert_eq!(by(vs, Stage::Vertex), Some(3), "stored since: found");
+        // (the PS's file gone before any look: what the store told)
+        std::fs::remove_file(translated::file(&dir, 42, ps, Stage::Pixel, 0, 4, true)).unwrap();
+        assert_eq!(by(ps, Stage::Pixel), Some(3), "the store told it");
+        // one an earlier run stored, loaded by a build: told by the load (its file gone before any look)
+        let path = translated::file(&dir, 42, cs, Stage::Compute, 0, 4, true);
+        assert!(translated::store_in(&path, 42, cs, &compiled(5)));
+        let loaded = translated::cached_in(&dir, 42, cs, Stage::Compute, 0, 4, true, || panic!("on disk: loaded")).unwrap();
+        assert_eq!(loaded.dxil[0], 5);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(by(cs, Stage::Compute), Some(compiled(5).samplers.len() as u32), "the load told it");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(by(vs, Stage::Vertex), Some(3), "kept for the run");
+        assert_eq!(translated_by_hash_in(&dir, 42, fnv(cs), Stage::Compute, 0, 4, false), None, "the other split: never stored, none kept");
     }
 
     fn key(hash: u64) -> ShaderKey {

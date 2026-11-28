@@ -1697,6 +1697,8 @@ fn skip_cs(list: *mut c_void, hash: u64, threads: u32, call: super::skip_roots::
     if !super::stall::skipped(hash) {
         return false;
     }
+    // (the world's first frame is near: `XCL_FRAME_DUMP_WORLD` – the first one kept)
+    super::present::note_world_mark(hash);
     count(DISPATCHES_SKIPPED);
     super::stall::count_skipped();
     super::stall::note(list, super::stall::Rec { hash, threads, what: super::stall::What::Skipped });
@@ -1713,14 +1715,23 @@ fn skip_cs(list: *mut c_void, hash: u64, threads: u32, call: super::skip_roots::
 /// root views logged at it all the same – log only, its work stays skipped as unbuilt, within the
 /// same budget as `skip_cs`'s. B-1 skips such a dispatch before `skip_cs` sees it: a listed program
 /// late at its first world frame's bind would have left no root view line, its key data lost if
-/// the title crashed then (run 63) or stalled (run 64).
+/// the title crashed then (run 63) or stalled (run 64). Such a skip marks the world's first frame
+/// too (`XCL_FRAME_DUMP_WORLD`), as `skip_cs`'s does.
 fn skipped_unbuilt_roots(list: *mut c_void, raw: usize, why: Unbuilt, call: super::skip_roots::Call) {
-    // (no root view left to log – none listed, XCL_SKIP_CS_ROOTS=0, the budget spent: one look)
-    if !super::skip_roots::recording() {
+    // (no root view left to log – none listed, XCL_SKIP_CS_ROOTS=0, the budget spent – and the
+    // world marked or not to be: one look each)
+    let recording = super::skip_roots::recording();
+    let marking = super::present::world_mark_open();
+    if !recording && !marking {
         return;
     }
     let Some(hash) = super::pso_async::program_hash(raw).filter(|&h| super::stall::skipped(h)) else { return };
-    unsafe { super::skip_roots::note_skip(list, hash, super::skip_roots::Pipeline::Unbuilt(why.describe()), call, || compute_roots(list)) };
+    if marking {
+        super::present::note_world_mark(hash);
+    }
+    if recording {
+        unsafe { super::skip_roots::note_skip(list, hash, super::skip_roots::Pipeline::Unbuilt(why.describe()), call, || compute_roots(list)) };
+    }
 }
 
 /// The compute root signature's layout and the arguments `list` keeps (none for a list bind does
@@ -2995,6 +3006,67 @@ mod tests {
         assert!(dispatched.first().is_some_and(|l| l.starts_with(&head)), "missing:\n{head}\nin:\n{dispatched:?}");
         let head = format!("D3D12.X: XCL_SKIP_CS: {h_failed:016x} root views at its skip #1 (#2 logged in the process): ExecuteIndirect of up to 1 command(s) with signature 0x7a0c90a0: arguments unknown on list {:#x}, its pipeline not built yet", list as usize);
         assert!(indirect.first().is_some_and(|l| l.starts_with(&head) && l.contains(Unbuilt::Failed.describe())), "missing:\n{head}\nin:\n{indirect:?}");
+    }
+
+    /// The world's first frame (`XCL_FRAME_DUMP_WORLD`) is marked by the first skipped dispatch of a
+    /// program XCL_SKIP_CS lists – one not built yet (`skipped_unbuilt_roots`, with no root views to
+    /// log) or a built one (`skip_cs`) –, the first kept; the title's DeserializePipelineStateX before
+    /// it (GTA VI's first: ~4.6 s into its loading) and the skip of a program not listed are no
+    /// mark. Nothing reaches the PC. On a world mark of this thread's own. Pipelines and hashes
+    /// 0x7A1E_70xx.
+    #[test]
+    fn the_first_skip_of_a_listed_program_marks_the_worlds_first_frame() {
+        use super::super::{device_x, present, stall};
+        let fake = Fake::new(0);
+        let list = fake.ptr();
+        let (late, other, built) = (0x7A1E_7001usize, 0x7A1E_7003usize, 0x7A1E_7002usize);
+        let (h_late, h_other, h_built) = (0x7A1E_0000_0000_7001u64, 0x7A1E_0000_0000_7003u64, 0x7A1E_0000_0000_7002u64);
+        let _skip = stall::skip_for_test(&[h_late, h_built]);
+        let prog = |h: u64| pso_async::Program { hash: h, kind: b'C', dxil: 16 << 10, ..Default::default() };
+        // not built yet: lazy ones past their wait, never sent (their jobs never run)
+        for (p, h) in [(late, h_late), (other, h_other)] {
+            pso_async::submit_program(p, true, Box::new(|| 0), true, 0, prog(h));
+            pso_async::make_late_for_test(p);
+        }
+        real::register_translated_compute_for_test(built);
+        real::register_console_cs_for_test(built, h_built, 64);
+        let dispatch_of = |pso: usize| unsafe {
+            reset(list, 0x7A1E_7100, pso);
+            dispatch(list, 2, 1, 1);
+        };
+        // a Deserialize call and the skip of a program not listed first: no mark; then the one not
+        // built yet, then a built one
+        let world = present::world_mark_for_test();
+        let mut out = std::ptr::null_mut();
+        let _ = unsafe { device_x::deserialize_pso_x(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), &mut out) };
+        dispatch_of(other);
+        let before_any = (present::test_world_mark(), present::world_mark_open());
+        let p0 = present::presents();
+        dispatch_of(late);
+        let p1 = present::presents();
+        let by_late = present::test_world_mark();
+        dispatch_of(built);
+        let kept = (present::test_world_mark(), present::world_mark_open());
+        drop(world);
+        // a built one's skip first
+        let world = present::world_mark_for_test();
+        dispatch_of(built);
+        dispatch_of(late);
+        let by_built = present::test_world_mark();
+        drop(world);
+        let skipped_late = take_last_unbuilt();
+        let pc = (fake.count(14), fake.count(25));
+        forget(list);
+        let _ = pso_async::released(late);
+        let _ = pso_async::released(other);
+        real::forget_pso_for_test(built);
+        assert_eq!(before_any, (None, true), "a DeserializePipelineStateX call and the skip of a program not listed are no mark");
+        let (at, hash) = by_late.expect("the skip of a listed program not built yet marks the world");
+        assert!(hash == h_late && at >= p0 && at <= p1, "{by_late:?} ({p0}-{p1})");
+        assert_eq!(kept, (by_late, false), "a later skip leaves the first mark");
+        assert_eq!(by_built.map(|m| m.1), Some(h_built), "a built one's skip (skip_cs) marks it");
+        assert_eq!(skipped_late, Some((late, U_DISPATCH, Unbuilt::Late)), "the one not built yet skipped as unbuilt, as before");
+        assert_eq!(pc, (0, 0), "nothing reaches the PC");
     }
 
     /// DispatchX's flags are named once per value – never 0, 16 values at most – with the program
