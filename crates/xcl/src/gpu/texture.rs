@@ -293,12 +293,26 @@ thread_local! {
     /// (tests) bytes of this thread's buffers of their own alive (`OwnStaging`): made, and not let
     /// go yet – `STAGING_BYTES` is the process's, which other tests move
     static TEST_OWN_LIVE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// (tests) what this thread added to and took from `STAGING_BYTES` for kept buffers
+    /// (`Uploader::staging`, its Drop), and the most that sum reached: (now, peak)
+    static TEST_KEPT_LIVE: std::cell::Cell<(i64, i64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// (tests) `TEST_KEPT_LIVE` moved by `bytes`, its peak kept
+#[cfg(test)]
+fn test_kept_moved(bytes: i64) {
+    TEST_KEPT_LIVE.with(|l| {
+        let now = l.get().0 + bytes;
+        l.set((now, l.get().1.max(now)));
+    });
 }
 
 impl Drop for Uploader {
     fn drop(&mut self) {
         if let Some((_, _, cap)) = &self.staging {
             STAGING_BYTES.fetch_sub(*cap, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            test_kept_moved(-(*cap as i64));
         }
     }
 }
@@ -326,11 +340,15 @@ impl Uploader {
         // made, so that growing never holds both (upstream 9db0989).
         if let Some((_, _, old)) = self.staging.take() {
             STAGING_BYTES.fetch_sub(old, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            test_kept_moved(-(old as i64));
         }
         let b = buffer(dev, cap)?;
         let mut p = std::ptr::null_mut();
         b.Map(0, None, Some(&mut p)).map_err(err)?;
         STAGING_BYTES.fetch_add(cap, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        test_kept_moved(cap as i64);
         self.staging = Some((b.clone(), p as *mut u8, cap));
         Ok((b, p as *mut u8))
     }
@@ -1422,7 +1440,11 @@ mod tests {
     /// (upstream 9db0989) A large mixed batch – a 128 MiB RGBA texture, then it with a 4 MiB BC7
     /// one – reads back byte for byte and keeps its staging tight: under the cap (`staging_cap`,
     /// 128 MiB by default) the 132 MiB batch goes in two runs on the kept buffer of 128 MiB, which
-    /// the repeated batch reuses; no D3D12 debug errors with XCL_D3D12_DEBUG.
+    /// the repeated batch reuses; no D3D12 debug errors with XCL_D3D12_DEBUG. Before that the kept
+    /// buffer grows: the BC7 texture alone keeps one of 4 MiB, and the RGBA one alone then a new
+    /// one of 128 MiB – the 4 MiB one let go, and taken off `STAGING_BYTES`, before the bigger one
+    /// is made, so this thread's kept bytes peak at 128 MiB, never 132 (`TEST_KEPT_LIVE`); both
+    /// read back byte for byte, and the uploader's Drop takes its buffer off again.
     #[test]
     fn gpu_large_mixed_upload_keeps_tight_staging_and_exact_pixels() {
         use windows::core::Interface;
@@ -1475,8 +1497,21 @@ mod tests {
                 (stage.0.as_raw() as usize, stage.2)
             };
             let batch = [rgba, bc7];
+            // the growth: this thread's kept bytes from here, the peak reset
+            let base = TEST_KEPT_LIVE.with(|l| {
+                let now = l.get().0;
+                l.set((now, now));
+                now
+            });
+            assert!(upload_batch(&dev, &queue, &batch[1..]).unwrap().is_empty());
+            let small = kept();
+            assert_eq!(small.1, 4 << 20, "the BC7 texture alone: a kept buffer of 4 MiB");
+            assert!(read_back(&dev, &queue, &batch[1].0, &batch[1].1) == batch[1].1, "BC7 alone pixel mismatch");
             assert!(upload_batch(&dev, &queue, &batch[..1]).unwrap().is_empty());
             let first = kept();
+            let (now, peak) = TEST_KEPT_LIVE.with(|l| l.get());
+            assert_eq!((now - base, peak - base), (128 << 20, 128 << 20), "grown to 128 MiB, the 4 MiB buffer let go before");
+            assert!(read_back(&dev, &queue, &batch[0].0, &batch[0].1) == batch[0].1, "RGBA alone pixel mismatch");
             let before = std::time::Instant::now();
             assert!(upload_batch(&dev, &queue, &batch).unwrap().is_empty());
             let growth = before.elapsed();
@@ -1494,6 +1529,7 @@ mod tests {
             // Drop the test's large uploader after its last copy fence and readbacks have passed.
             let uploader = UPLOADERS.lock().unwrap().as_mut().unwrap().remove(&key);
             drop(uploader);
+            assert_eq!(TEST_KEPT_LIVE.with(|l| l.get().0) - base, 0, "the kept buffer taken off STAGING_BYTES with its uploader");
             if let Ok(info) = dev.cast::<ID3D12InfoQueue>() {
                 let mut errors = 0;
                 for index in 0..info.GetNumStoredMessagesAllowedByRetrievalFilter() {
