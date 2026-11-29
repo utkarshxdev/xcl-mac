@@ -311,6 +311,18 @@ fn unregister_with_resync(obj: usize, track_resync: bool) {
     }
 }
 
+/// Console window-zero addresses of the currently bound view and sampler heaps.
+pub(super) fn bound_bases(objects: &[usize]) -> [u32; 2] {
+    let heaps = HEAPS.lock().unwrap();
+    let mut bases = [0; 2];
+    for &obj in objects {
+        if let Some(heap) = heaps.iter().find(|heap| heap.obj == obj && heap.visible) {
+            bases[heap.sampler as usize] = heap.shadow as u32;
+        }
+    }
+    bases
+}
+
 /// Start of the console slots of heap `obj` (CPU handle = GPU handle on the console).
 pub fn start(obj: usize) -> Option<u64> {
     HEAPS.lock().unwrap().iter().find(|h| h.obj == obj).map(|h| h.shadow as u64)

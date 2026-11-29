@@ -3512,11 +3512,14 @@ pub(super) unsafe fn pc_heaps(n: u32, heaps: *const usize) -> Vec<Option<ID3D12D
 pub(super) unsafe extern "system" fn set_descriptor_heaps_x(this: *mut c_void, n: u32, heaps: *const usize) {
     const PC_SET_DESCRIPTOR_HEAPS: usize = 28;
     let f = pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(this, PC_SET_DESCRIPTOR_HEAPS);
+    if n > 2 || (n != 0 && heaps.is_null()) {
+        crate::xlog_warn!("D3D12.X: invalid SetDescriptorHeaps ({n} heaps)");
+        return;
+    }
+    let given = if n == 0 { &[] } else { std::slice::from_raw_parts(heaps, n as usize) };
+    super::bind::set_heaps(this, given);
     if heaps.is_null() || super::console_heap::global_heap().is_none() {
-        if !heaps.is_null() {
-            let given = std::slice::from_raw_parts(heaps, n as usize).to_vec();
-            with_bindings(this, |b| b.heaps = given);
-        }
+        with_bindings(this, |b| b.heaps = given.to_vec());
         return f(this, n, heaps);
     }
     let h = pc_heaps(n, heaps);

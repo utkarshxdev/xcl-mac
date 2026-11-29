@@ -75,6 +75,8 @@ pub struct Layout {
     pub inline: u32,
     pub inline_gfx: u32,
     pub inline_ms: u32,
+    /// The independently indexed view and sampler heap, in user-register order.
+    pub direct_heaps: [bool; 2],
 }
 
 /// User SGPRs the console's compiler gives root arguments: compute s4…s15 (s0…s3 are the
@@ -98,7 +100,13 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
     };
     let r = |o: usize| rts0.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let (n, poff) = (r(4)? as usize, r(8)? as usize);
-    let mut l = Layout::default();
+    // Console direct-heap arguments follow the inline root parameters.
+    // Adapted from veyn-sudo's XCL #1803 (cb00751), 2026-11-29.
+    let flags = r(20).unwrap_or(0);
+    let mut l = Layout {
+        direct_heaps: [0x400, 0x800].map(|flag| flags & flag != 0),
+        ..Default::default()
+    };
     // the parameters go into user SGPRs in order while each fits whole; from the first one
     // that does not, the rest go to the table (packed from its start) – as the console's
     // compiler expects them (HANDOFF: root argument binding)
@@ -182,6 +190,16 @@ pub fn user_data_for(l: &Layout, user_sgprs: Option<u32>, args: &[u8], table_at:
 /// `user_data` of a draw: the vertex and pixel shader's user SGPRs (inline from s8).
 pub fn user_data_gfx(l: &Layout, args: &[u8], table_at: u64) -> Vec<u32> {
     sgprs(FIRST_SGPR_GFX, l.inline_gfx, args, table_at)
+}
+
+/// Append console heap addresses after the ordinary root words. The view heap
+/// comes first when both flags are set, and compute honors the PSO register count.
+pub(super) fn append_heap_addresses(layout: &Layout, io: &mut Vec<u32>, heaps: [u32; 2], user_sgprs: Option<u32>) {
+    for (enabled, base) in layout.direct_heaps.into_iter().zip(heaps) {
+        if enabled && user_sgprs.is_none_or(|n| io.len() < n as usize) {
+            io.push(base);
+        }
+    }
 }
 
 fn sgprs(first: usize, inline: u32, args: &[u8], table_at: u64) -> Vec<u32> {
@@ -718,6 +736,7 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
     let mut out = Translation::default();
     let mut layout: Option<Arc<Layout>> = None;
     let mut table: Vec<u8> = Vec::new();
+    let mut heap_bases = [0; 2];
     let mut pso: Option<*const ConsolePso> = None;
     let chunks: Vec<Vec<u32>> = st.chunks.iter().map(|(c, used)| c[..*used].chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()).collect();
     'chunks: for words in &chunks {
@@ -736,6 +755,7 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
             } else if w0 == HEAPS_MARKER {
                 let n = get(1) as usize;
                 let named: Vec<usize> = (0..n).map(|k| get(2 + 2 * k) as usize | (get(3 + 2 * k) as usize) << 32).collect();
+                heap_bases = super::console_heap::bound_bases(&named);
                 let heaps = super::list_x::pc_heaps(n as u32, named.as_ptr());
                 if super::present::trace_frame() {
                     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -845,6 +865,9 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                             Some(l) => user_data_for(l, user_sgprs, &table, table_at as u64),
                             None => vec![table_at as u32, (table_at >> 32) as u32],
                         };
+                        if let Some(layout) = &layout {
+                            append_heap_addresses(layout, &mut io, heap_bases, user_sgprs);
+                        }
                         io.resize(crate::gpu::recomp::KERNEL_SGPRS, 0);
                         io[crate::gpu::recomp::IO_UMA_BASE_HI] = (u.base() >> 32) as u32;
                         let io_at = uma_copy(st, bytemuck_u32(&io)).ok_or("UMA: io")?;
@@ -980,6 +1003,71 @@ mod tests {
             r.extend([0, 0, count]);
         }
         r.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn direct_heap_addresses_follow_inline_root_arguments() {
+        let heap_bases = [0x6010_0000, 0x6020_0000];
+        let args = [13u32, 17, 19].map(u32::to_le_bytes).concat();
+        for (flags, expected) in [
+            (0, &[][..]),
+            (0x400, &heap_bases[..1]),
+            (0x800, &heap_bases[1..]),
+            (0xc00, &heap_bases[..]),
+        ] {
+            let mut blob = rts0(&[(1, 3)]);
+            blob[20..24].copy_from_slice(&(flags as u32).to_le_bytes());
+            let layout = layout_from_blob(&blob).unwrap();
+            for (mut io, first) in [(user_data_gfx(&layout, &args, 0), 8), (user_data_ms(&layout, &args, 0), 16)] {
+                append_heap_addresses(&layout, &mut io, heap_bases, None);
+                assert_eq!(&io[first..first + 3], &[13, 17, 19]);
+                assert_eq!(&io[first + 3..], expected);
+            }
+            for max in [7, 8, 9] {
+                let mut io = user_data_for(&layout, Some(max), &args, 0);
+                append_heap_addresses(&layout, &mut io, heap_bases, Some(max));
+                assert_eq!(&io[4..7], &[13, 17, 19]);
+                assert_eq!(&io[7..], &expected[..expected.len().min(max as usize - 7)]);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_shader_loads_a_descriptor_through_its_direct_heap_address() {
+        use crate::gpu::{rdna2::encode, recomp::{dxc, runner, translate, CsInterface, Mode, Options}};
+        if runner::adapter().is_err() || dxc::location().is_err() {
+            runner::skip_test("no D3D12 device or DXC");
+            return;
+        }
+        let mut code = Vec::new();
+        for (name, encoding, fields) in [
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 5), ("SSRC0", 128)][..]),
+            ("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 2), ("OFFSET", 0), ("SOFFSET", 125)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 8)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 192)][..]),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)][..]),
+            ("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 2), ("DATA", 1), ("SADDR", 0x7d)][..]),
+            ("S_ENDPGM", "ENC_SOPP", &[][..]),
+        ] {
+            code.extend(encode(name, encoding, fields, None).unwrap());
+        }
+        let mut blob = rts0(&[]);
+        blob[20..24].copy_from_slice(&0x400u32.to_le_bytes());
+        let layout = layout_from_blob(&blob).unwrap();
+        let cs = CsInterface { threads: [1, 1, 1], user_sgprs: 5, ..Default::default() };
+        let translated = translate(&code, &Options { mode: Mode::Compute(cs), wave64: false, ..Default::default() }).unwrap();
+        assert!(translated.complete(), "{:?}", translated.unsupported_why);
+        let dxil = dxc::compile(&translated.hlsl, "main", "cs_6_6", &[]).unwrap();
+
+        let mut io = user_data_for(&layout, Some(5), &[], 0);
+        let mut memory = [0; 64];
+        memory[8] = 0xabc0_1234;
+        let control = runner::dispatch(&dxil, [1, 1, 1], &io, &memory).unwrap();
+        assert_eq!(control[16], 0, "the old zero-address binding misses the heap");
+
+        append_heap_addresses(&layout, &mut io, [32, 0], Some(5));
+        let output = runner::dispatch(&dxil, [1, 1, 1], &io, &memory).unwrap();
+        assert_eq!(output[16], memory[8], "shader loaded the descriptor from the bound heap");
     }
 
     /// What the console's compiler does (its output on these root signatures): parameters in

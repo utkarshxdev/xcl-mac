@@ -67,6 +67,8 @@ All Mac-specific subsystems are strictly gated behind `crate::util::mac_host()` 
 - **Content-Based Texture Polling (`poll_unwatched`):** Detects CPU texture changes when write-watch is unavailable. Polling and overlap handling validate Mac texture references under the release guard, including resources outside Wine's memory map.
 - **Texture Uploads on Mac:** Keep `XCL_TEXTURE_SKIP_UNCHANGED=0` or leave it unset. Enabling the shortcut has produced blank frames on D3DMetal.
 
+- **Directly indexed descriptor heaps:** Pass the console view and sampler heap addresses to translated shaders, including shaders used for world-geometry culling and the Mac two-pass mesh path.
+
 ### 4. Wine & CrossOver Stability
 
 - **DirectStorage fences:** Check native D3DMetal fence objects by reading their COM table so queued CPU signals can reach fences outside Wine's virtual memory map.

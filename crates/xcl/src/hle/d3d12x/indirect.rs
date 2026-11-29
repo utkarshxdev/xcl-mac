@@ -393,7 +393,7 @@ mod tests {
         register(key, 40, &desc);
         let sig = lookup(key).unwrap().unwrap();
         assert_eq!((sig.stride, sig.action_offset, sig.action_bytes), (40, 16, 20));
-        let layout = Layout { params: vec![Param::Constants { at: 0, count: 3 }, Param::Descriptor { at: 12 }], size: 20, inline: 12, inline_gfx: 12, inline_ms: 12 };
+        let layout = Layout { params: vec![Param::Constants { at: 0, count: 3 }, Param::Descriptor { at: 12 }], size: 20, inline: 12, inline_gfx: 12, inline_ms: 12, ..Default::default() };
         let patches = sig.patches(&layout, 12, true).unwrap();
         assert_eq!(
             patches.iter().map(|p| (p.source, p.dest, p.shadow)).collect::<Vec<_>>(),
@@ -493,7 +493,7 @@ mod tests {
                 arguments: packed,
                 bound_io: single_dispatch.then_some(va),
                 patches: sig.patches(
-                    &Layout { params: vec![Param::Constants { at: 0, count: 4 }], size: 16, inline: 16, inline_gfx: 16, inline_ms: 16 },
+                    &Layout { params: vec![Param::Constants { at: 0, count: 4 }], size: 16, inline: 16, inline_gfx: 16, inline_ms: 16, ..Default::default() },
                     16,
                     false,
                 ).unwrap(),
