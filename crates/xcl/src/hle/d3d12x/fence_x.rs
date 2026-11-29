@@ -270,4 +270,29 @@ mod tests {
             std::mem::forget(fence); // the map keeps its address
         }
     }
+
+    /// The all-ones a removed device's fences read reaches the cell too (here a CPU Signal of
+    /// u64::MAX stands for it): the title's wait on the cell ends, and its next call reaches
+    /// `real::stop_if_device_removed` – the cell is not left at the last value it had.
+    #[test]
+    fn the_cell_takes_all_ones_too() {
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).expect("WARP D3D12 device");
+            }
+            let dev = dev.unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(3, D3D12_FENCE_FLAG_NONE).unwrap();
+            let p = fence.as_raw();
+            let cell = completed_value_address(p);
+            assert_eq!(*cell, 3);
+            fence.Signal(u64::MAX).unwrap();
+            assert_eq!(fence.GetCompletedValue(), u64::MAX);
+            note_cpu_signal(p as usize, u64::MAX, 3);
+            assert_eq!(*cell, u64::MAX, "the cell reads all ones after refresh");
+            std::mem::forget(fence); // the map keeps its address
+        }
+    }
 }
