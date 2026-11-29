@@ -342,8 +342,10 @@ unsafe fn compose_planes(planes: *const u8, plane_count: u32) -> Vec<super::comp
             continue;
         }
         let raw = (list as *const usize).read_unaligned() as *mut c_void;
-        let Some(res) = ID3D12Resource::from_raw_borrowed(&raw).filter(|_| !raw.is_null()) else { continue };
-        let d = res.GetDesc();
+        // (upstream's guarded GetDesc: a plane whose object, vtable or GetDesc cannot be read is
+        // left out – the configuration line says why)
+        let Ok(d) = get_resource_desc(raw as usize) else { continue };
+        let Some(res) = ID3D12Resource::from_raw_borrowed(&raw) else { continue };
         if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.DepthOrArraySize != 1 || swap_format(d.Format).is_none() {
             continue;
         }
@@ -379,13 +381,14 @@ unsafe fn describe_plane(plane: *const u8) -> String {
     if count > 0 && count <= 8 && read(list, 8 * count as usize) {
         for k in 0..count as usize {
             let r = (list as *const usize).add(k).read_unaligned();
-            let rr = r as *mut c_void;
-            match ID3D12Resource::from_raw_borrowed(&rr).filter(|_| r != 0) {
-                Some(res) => {
-                    let d = res.GetDesc();
-                    out += &format!(" [{r:#x} {}x{} format {}]", d.Width, d.Height, d.Format.0);
-                }
-                None => out += " [none]",
+            if r == 0 {
+                out += " [none]";
+                continue;
+            }
+            // (through upstream's guarded GetDesc, as the plane shown alone is read)
+            match get_resource_desc(r) {
+                Ok(d) => out += &format!(" [{r:#x} {}x{} format {}]", d.Width, d.Height, d.Format.0),
+                Err(why) => out += &format!(" [{r:#x}: {why}]"),
             }
         }
     }
@@ -1718,6 +1721,38 @@ mod tests {
             let vtable_ptr2: usize = vtable_with_null_fn.as_ptr() as usize;
             let dummy_obj_null_fn: *const usize = &vtable_ptr2;
             assert!(backbuffer_like(dummy_obj_null_fn as usize).is_none());
+        }
+    }
+
+    /// The composed planes and the planes' log line read their resources through the guarded
+    /// GetDesc too: planes whose first resource is an object with a null vtable, an unmapped one,
+    /// or a null GetDesc entry are left out of the composition (none to compose) and named with the
+    /// reason in the log line – nothing is called through them.
+    #[test]
+    fn composed_and_described_planes_guard_their_resources() {
+        unsafe {
+            let null_vtable: usize = 0;
+            let unmapped_vtable: usize = 0xDEAD_CAFE_0000;
+            let vtable_null_get_desc = [0usize; 15];
+            let null_get_desc: usize = vtable_null_get_desc.as_ptr() as usize;
+            let objects = [&null_vtable as *const usize as usize, &unmapped_vtable as *const usize as usize, &null_get_desc as *const usize as usize];
+            let lists: Vec<Box<usize>> = objects.iter().map(|&o| Box::new(o)).collect();
+            let mut planes = vec![0u8; RETAIL_PLANE_STRIDE * objects.len()];
+            for (i, list) in lists.iter().enumerate() {
+                let p = planes.as_mut_ptr().add(i * RETAIL_PLANE_STRIDE);
+                *(p as *mut u64) = 1 + i as u64;
+                *(p.add(8) as *mut u32) = 1;
+                *(p.add(0x10) as *mut usize) = &**list as *const usize as usize;
+            }
+            assert!(compose_planes(planes.as_ptr(), objects.len() as u32).is_empty(), "no plane to compose");
+            let reasons = ["resource vtable is misaligned or unreadable", "resource vtable is misaligned or unreadable", "GetDesc entry is null or unreadable"];
+            for (i, (&o, why)) in objects.iter().zip(reasons).enumerate() {
+                let line = describe_plane(planes.as_ptr().add(i * RETAIL_PLANE_STRIDE));
+                assert!(line.starts_with(&format!("1 resource(s) [{o:#x}: {why}]")), "plane {i}: {line}");
+            }
+            // a plane without a resource says so
+            *(planes.as_mut_ptr().add(0x10) as *mut usize) = &0usize as *const usize as usize;
+            assert!(describe_plane(planes.as_ptr()).starts_with("1 resource(s) [none]"));
         }
     }
 
