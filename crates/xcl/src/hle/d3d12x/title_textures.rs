@@ -11,7 +11,7 @@
 //! render command fences ran late): it is pending until the title's next ExecuteCommandLists,
 //! where all pending and rewritten textures go in batches on one list each.
 //!
-//! The copy waits for the GPU on an XCL queue of the device. Memory that is not readable
+//! By default the copy waits for the GPU on an XCL queue of the device. Memory that is not readable
 //! (reserved, not mapped yet) reads as zero. GPU writes into the title's memory (copies to the
 //! address) are not seen; the title's own GPU work on the texture goes to the PC texture.
 //!
@@ -968,12 +968,14 @@ unsafe fn refresh_once(queue: *mut c_void) -> Result<(), texture::UploadError> {
         }
     }
     // the title's own memory: what the CPU wrote goes to its video memory first
-    if let Some(q) = consumer {
+    let sparse_wait = if let Some(q) = consumer {
         DIRTY_BUF.with(|dcell| {
             let dirty = dcell.borrow();
-            super::sparse::before_execute(q, &dirty, page as usize);
-        });
-    }
+            super::sparse::before_execute(q, &dirty, page as usize)
+        })
+    } else {
+        Ok(())
+    };
     // textures in memory that is not write-watched: by content
     let on_mac = crate::util::mac_host();
     if trace_unwatched() {
@@ -984,7 +986,7 @@ unsafe fn refresh_once(queue: *mut c_void) -> Result<(), texture::UploadError> {
     }
     let mut todo = if on_mac { poll_unwatched() } else { Vec::new() };
     if dirty_len == 0 && PENDING.load(Ordering::Relaxed) == 0 {
-        return upload_all(queue as usize, todo);
+        return upload_all(queue as usize, todo, sparse_wait);
     }
     // textures made since the last submit and those with a written page; a reference each
     // while they are uploaded
@@ -1013,7 +1015,7 @@ unsafe fn refresh_once(queue: *mut c_void) -> Result<(), texture::UploadError> {
     // (a texture in both lists goes once)
     todo.retain(|u| !first.iter().any(|f| f.resource.as_raw() == u.resource.as_raw()));
     todo.extend(first);
-    upload_all(queue as usize, todo)
+    upload_all(queue as usize, todo, sparse_wait)
 }
 
 /// texture → `content_hash` of its memory at its last upload
@@ -1363,8 +1365,9 @@ fn batch_fits(count: usize, bytes: usize, device: usize, next_device: usize, nex
 }
 
 /// The uploads `todo`, in bounded batches with one list and one wait each.
-unsafe fn upload_all(calling_queue: usize, todo: Vec<Upload>) -> Result<(), texture::UploadError> {
+unsafe fn upload_all(calling_queue: usize, todo: Vec<Upload>, sparse_wait: Result<(), String>) -> Result<(), texture::UploadError> {
     if todo.is_empty() {
+        sparse_wait?;
         return Ok(());
     }
     // GetWriteWatch already consumed the dirty pages. Keep selected entries pending even
@@ -1374,6 +1377,7 @@ unsafe fn upload_all(calling_queue: usize, todo: Vec<Upload>) -> Result<(), text
         todo.into_iter().partition(|upload| mark_upload_pending(&mut table, upload))
     };
     drop(stale);
+    sparse_wait?;
     let t0 = std::time::Instant::now();
     UPLOAD_BYTES.fetch_add(todo.iter().map(|u| u.tex.size()).sum::<u64>(), Ordering::Relaxed);
     let result = upload_batches(calling_queue, todo);
@@ -1438,10 +1442,11 @@ unsafe fn upload_batches(calling_queue: usize, todo: Vec<Upload>) -> Result<(), 
         }).collect();
         let d = device as *mut c_void;
         let dev = ID3D12Device::from_raw_borrowed(&d).ok_or_else(|| "texture upload device is unavailable".to_owned())?;
-        let queue = upload_queue(dev, device)?;
+        let queue = refresh_upload_queue(dev, calling_queue)?;
         let trace = super::list_x::trace_gpu_stall().then_some(texture::UploadTrace {
             caller: calling_queue,
             pending_mappings: super::list_x::internal_waits_summary,
+            recent_submissions: super::list_x::log_recent_submissions,
         });
         let failed = own_work(|| {
             super::vram::before_execute(&queue)?;
@@ -1575,6 +1580,29 @@ pub unsafe fn probe_gpu_content(res: usize) {
 /// XCL's upload queues made so far.
 pub(super) fn upload_queues() -> Vec<ID3D12CommandQueue> {
     QUEUES.lock().unwrap().values().cloned().collect()
+}
+
+/// Mac diagnostic: order the copy after earlier work on the submitting direct queue.
+unsafe fn refresh_upload_queue(dev: &ID3D12Device, caller: usize) -> Result<ID3D12CommandQueue, String> {
+    static INLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let inline = *INLINE.get_or_init(|| crate::util::mac_host()
+        && std::env::var_os("XCL_TEXTURE_UPLOAD_ON_CALLER").is_some_and(|flag| flag == "1"));
+    if inline {
+        let raw = caller as *mut c_void;
+        if let Some(queue) = ID3D12CommandQueue::from_raw_borrowed(&raw) {
+            let mut owner: Option<ID3D12Device> = None;
+            if queue.GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT
+                && queue.GetDevice(&mut owner).is_ok()
+                && owner.as_ref().is_some_and(|owner| owner.as_raw() == dev.as_raw())
+                && !super::list_x::has_pending_title_wait(caller)
+            {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| crate::xlog_info!("D3D12.X: texture refresh is using submitting graphics queue {caller:#x} (XCL_TEXTURE_UPLOAD_ON_CALLER=1)"));
+                return Ok(queue.clone());
+            }
+        }
+    }
+    upload_queue(dev, dev.as_raw() as usize)
 }
 
 /// XCL's queue for uploads on `dev`.
@@ -2117,13 +2145,19 @@ mod tests {
             let key = texture.as_raw() as usize;
             register(raw_device, texture.as_raw(), va, &console, D3D12_RESOURCE_STATE_COMMON).unwrap();
             let _registered = RegisteredTexture(key);
+            let blocked = Upload::new(texture.clone(), &TEXTURES.lock().unwrap().by_res[&key], crate::util::mac_host());
+            assert!(matches!(upload_all(queue.as_raw() as usize, vec![blocked], Err("test sparse wait rejected".into())), Err(texture::UploadError::Prepare(_))));
+            assert!(TEXTURES.lock().unwrap().by_res[&key].pending);
             let mut bad = Upload::new(texture.clone(), &TEXTURES.lock().unwrap().by_res[&key], crate::util::mac_host());
             bad.states.clear();
-            upload_all(queue.as_raw() as usize, vec![bad]).unwrap();
+            upload_all(queue.as_raw() as usize, vec![bad], Ok(())).unwrap();
             assert!(TEXTURES.lock().unwrap().by_res[&key].pending, "an invalid upload must stay pending");
             for value in [0x3D, 0x9A] {
                 std::ptr::write_bytes(src as *mut u8, value, PAGE);
                 refresh(queue.as_raw()).unwrap();
+                if crate::util::mac_host() && std::env::var_os("XCL_TEXTURE_UPLOAD_ON_CALLER").is_some_and(|v| v == "1") {
+                    assert!(texture::has_upload_queue_for_test(queue.as_raw() as usize), "refresh must use the submitting queue");
+                }
                 assert!(!TEXTURES.lock().unwrap().by_res[&key].pending, "the first upload must leave the pending queue");
                 assert_eq!(read_r8(dev, &queue, &texture), vec![value; 64 * 64], "GPU contents follow CPU writes");
                 assert_eq!(address(key), Some(va), "the title address stays in the GPU view");

@@ -1111,6 +1111,29 @@ struct InternalWait {
 
 static INTERNAL_WAITS: Mutex<Option<HashMap<usize, Vec<InternalWait>>>> = Mutex::new(None);
 
+/// A CPU-blocking upload must avoid queuing behind a known title wait.
+pub(super) unsafe fn has_pending_title_wait(queue: usize) -> bool {
+    let mut g = SYNC_GRAPH.lock().unwrap();
+    let Some(graph) = g.as_mut() else { return false };
+    for cell in graph.cells.values_mut() {
+        if cell.armed_waits.iter().any(|wait| wait.waiting_queue == queue) {
+            prune_completed_waits(cell);
+            if cell.armed_waits.iter().any(|wait| wait.waiting_queue == queue) {
+                return true;
+            }
+        }
+    }
+    for (&fence, state) in &mut graph.title_fences {
+        if state.waits.iter().any(|&(_, waiter, _)| waiter == queue) {
+            prune_title_fence(fence, state);
+            if state.waits.iter().any(|&(_, waiter, _)| waiter == queue) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn trace_gpu_stall() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("XCL_TRACE_GPU_STALL").is_ok_and(|v| v == "1"))
@@ -2263,6 +2286,7 @@ unsafe fn fill(list: *mut c_void, va: u64, size: u64, pat: [u8; 16], unit: u64, 
         return warn(&N, what, format_args!("no pattern buffer for {pat:x?}"));
     };
     note_write(list as usize, va, size);
+    note_stall_work(list, "fill", 0, [va, size, unit]);
     as_copy_dest(list, d, || copy_buffer_region(list, d, off, src, 0, size));
 }
 

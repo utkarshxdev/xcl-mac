@@ -220,6 +220,7 @@ struct Uploader {
 pub(crate) struct UploadTrace {
     pub caller: usize,
     pub pending_mappings: fn() -> String,
+    pub recent_submissions: fn(),
 }
 
 #[derive(Debug)]
@@ -313,6 +314,15 @@ impl Uploader {
                     "texture upload slow: upload queue {key:#x}, calling queue {:#x}, {count} textures, {bytes} staging bytes, fence target {target:#x}, completed {done:#x}, event_timeout={event_timeout}, device={device:?}; pending queue waits: {}",
                     t.caller, (t.pending_mappings)()
                 );
+                for res in batch.destinations.iter().take(4) {
+                    let desc = res.GetDesc();
+                    crate::xlog_info!(
+                        "texture upload pending destination {:p}: {}x{}x{}, {} mips, DXGI format {}",
+                        windows::core::Interface::as_raw(res), desc.Width, desc.Height,
+                        desc.DepthOrArraySize, desc.MipLevels, desc.Format.0
+                    );
+                }
+                (t.recent_submissions)();
                 reported = true;
             }
         };
@@ -414,7 +424,7 @@ pub(crate) unsafe fn upload_batch_traced(
         trace,
     });
     up.value += 1;
-    queue.ExecuteCommandLists(&[Some(list)]);
+    crate::hle::d3d12x::real::execute_upload_list(queue, list);
     let result = up.finish_submitted(dev, queue, UPLOAD_TIMEOUT_MS);
     put_back(key, up);
     result.map(|()| failed).map_err(UploadError::InFlight)
@@ -422,6 +432,22 @@ pub(crate) unsafe fn upload_batch_traced(
 
 fn put_back(key: usize, up: Uploader) {
     UPLOADERS.lock().unwrap().get_or_insert_with(Default::default).insert(key, up);
+}
+
+pub(crate) fn forget_upload_queue(key: usize) {
+    // Leave unconfirmed GPU work in the table until process teardown.
+    let idle = {
+        let mut guard = UPLOADERS.lock().unwrap();
+        guard.as_mut().and_then(|map| {
+            if map.get(&key).is_some_and(|u| u.submitted.is_none()) { map.remove(&key) } else { None }
+        })
+    };
+    drop(idle);
+}
+
+#[cfg(test)]
+pub(crate) fn has_upload_queue_for_test(key: usize) -> bool {
+    UPLOADERS.lock().unwrap().as_ref().is_some_and(|map| map.contains_key(&key))
 }
 
 /// Record the copy of `subs` into `res` on `list` (barriers from `before` and back to `after`);
@@ -882,7 +908,7 @@ mod tests {
                 destinations: vec![destination],
                 bytes: 256,
                 signalled: true,
-                trace: Some(UploadTrace { caller: 0x1234, pending_mappings: || "synthetic mapping wait".into() }),
+                trace: Some(UploadTrace { caller: 0x1234, pending_mappings: || "synthetic mapping wait".into(), recent_submissions: || {} }),
             });
             assert!(up.finish_submitted(&dev, &queue, 1_050).unwrap_err().contains("still pending"));
             let batch = up.submitted.as_ref().expect("timeout keeps the in-flight upload");

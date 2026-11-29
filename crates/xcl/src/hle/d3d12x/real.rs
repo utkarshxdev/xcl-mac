@@ -5570,6 +5570,7 @@ unsafe extern "system" fn q_release(this: *mut c_void) -> u32 {
     let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(orig_fn(this, 2));
     let n = f(this);
     if n == 0 {
+        crate::gpu::texture::forget_upload_queue(this as usize);
         super::list_x::on_queue_release(this as usize);
     }
     n
@@ -5829,6 +5830,18 @@ unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> HRESULT
     let hr = f(this, value);
     super::fence_x::note_cpu_signal(this as usize);
     hr
+}
+
+/// Submit an XCL-owned upload list without running the title submission hooks.
+pub(crate) unsafe fn execute_upload_list(queue: &ID3D12CommandQueue, list: ID3D12CommandList) {
+    let raw = queue.as_raw();
+    if let Some(slot) = try_slot_of(raw, "ExecuteCommandLists") {
+        let exec: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) =
+            std::mem::transmute(orig_fn(raw, slot));
+        exec(raw, 1, &list.as_raw());
+    } else {
+        queue.ExecuteCommandLists(&[Some(list)]);
+    }
 }
 
 unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lists: *const *mut c_void) {

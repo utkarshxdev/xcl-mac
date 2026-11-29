@@ -1601,7 +1601,7 @@ pub fn note_watch(t: std::time::Duration, pages: usize) {
 /// Before the title's ExecuteCommandLists on `queue`: the pages the CPU wrote (`dirty`, 4 KiB
 /// pages from the write-watch, sorted) and the reused tiles are copied asynchronously into video
 /// memory, and `queue` GPU-waits for that and for new tile mappings.
-pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: usize) {
+pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: usize) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     let mut g = STATE.lock().unwrap();
     if crate::util::mac_host() {
@@ -1613,7 +1613,7 @@ pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: 
             free_owned_locked(p, g.as_mut());
         }
     }
-    let Some(s) = g.as_mut() else { return };
+    let Some(s) = g.as_mut() else { return Ok(()) };
     // the title's work sees what was decommitted unmapped, as it was
     if s.flush_parked() {
         s.retire_free_pools();
@@ -1691,11 +1691,15 @@ pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: 
     s.scratch_runs = dirty_runs;
     let q = queue.as_raw() as usize;
     if s.value > 0 && s.waited.get(&q).copied().unwrap_or(0) < s.value {
-        if queue.Wait(&s.fence, s.value).is_ok() && super::list_x::trace_gpu_stall() {
+        queue.Wait(&s.fence, s.value).map_err(|e|
+            format!("sparse upload fence {:#x}: queue {q:#x} could not enqueue wait: {e}", s.value)
+        )?;
+        if super::list_x::trace_gpu_stall() {
             super::list_x::note_internal_wait(q, "sparse uploads", &s.fence, s.value);
         }
         s.waited.insert(q, s.value);
     }
+    Ok(())
 }
 
 /// A buffer the title places at `va` in a sparse window (`bytes` long, `desc` the PC
