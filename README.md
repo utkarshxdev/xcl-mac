@@ -145,6 +145,7 @@ env XCL_TEXTURE_SKIP_UNCHANGED=0 XCL_NETWORK=0 wine64 xcl.exe run "C:\Games\Your
 | `XCL_DSTORAGE_BCPACK_ACCEPT` | Off | — | Set to `1` to complete eligible BCPack requests with solid placeholder blocks. Texture decompression is required for the original pixels. |
 | `XCL_DSTORAGE_AUTO_SUBMIT_DISABLED` | On | On | A DirectStorage queue made with AutoSubmitDisabled waits for the title's Submit. Set to `0` to ignore that option: such a queue then submits by itself at half full, like any other. |
 | `XCL_TRACE_GPU_STALL` | Off | `1` | Logs command lists, recent dispatches and pipeline IDs when a bottom-of-pipe fence stalls |
+| `XCL_MS_IN_AS_SLOT` | On | On | A console mesh shader in a pipeline's AS slot, with no MS subobject, is translated as the mesh shader. Set to `0` to refuse such pipelines instead. |
 | `XCL_PRESENT_PLANE` | Unset | Unset | Unset: two PresentX planes or more are composed, as the console's display does. Set to `n` to show plane `n` alone (plane `0` when the title presents fewer planes or plane `n` has no presentable resource); `0` shows plane 0 alone and turns composition off. The log shows the requested and active planes and whether the resources can be presented. |
 | `XCL_FRAME_DUMP` | `0` | `0` | Dumps every Nth presented frame to disk with luminance telemetry |
 | `XCL_FRAME_DUMP_FROM` | `0` | `0` | Delays frame sampling until frame index N is reached |

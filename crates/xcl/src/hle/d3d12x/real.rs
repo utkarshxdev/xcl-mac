@@ -5905,6 +5905,20 @@ fn mesh_shader_slots<'a>(ms_slot: Option<&'a [u8]>, as_slot: Option<&'a [u8]>) -
     }
 }
 
+/// `XCL_MS_IN_AS_SLOT=0`: a console MS container alone in the AS slot is refused (E_INVALIDARG,
+/// `translated_mesh_stream`), as before upstream 5bff7bd, for a run that compares the two;
+/// otherwise (unset, or anything but "0") it is translated as the mesh shader it is
+/// (`mesh_shader_slots`). Read once.
+fn ms_in_as_slot_translated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ms_in_as_slot_switch(std::env::var("XCL_MS_IN_AS_SLOT").ok().as_deref()))
+}
+
+/// `XCL_MS_IN_AS_SLOT`'s value → whether such a shader is translated: on unless "0".
+fn ms_in_as_slot_switch(v: Option<&str>) -> bool {
+    v.map_or(true, |v| v.trim() != "0")
+}
+
 #[cfg(test)]
 mod mesh_slot_tests {
     use super::{console_ms_in_as_slot, fallback_stream, mesh_shader_slots};
@@ -5995,6 +6009,14 @@ mod mesh_slot_tests {
         // nothing: nothing
         assert!(mesh_shader_slots(None, None) == (None, None));
     }
+
+    /// `XCL_MS_IN_AS_SLOT`: such a shader is translated unless the switch is "0", which refuses
+    /// its pipeline as before upstream 5bff7bd (for a run that compares the two).
+    #[test]
+    fn the_ms_in_as_slot_switch_is_on_unless_0() {
+        assert!(super::ms_in_as_slot_switch(None) && super::ms_in_as_slot_switch(Some("1")) && super::ms_in_as_slot_switch(Some("")));
+        assert!(!super::ms_in_as_slot_switch(Some("0")) && !super::ms_in_as_slot_switch(Some(" 0\n")));
+    }
 }
 
 /// CreatePipelineState with a console MS: Some(hr) when it was a console mesh pipeline
@@ -6011,6 +6033,13 @@ unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *
     let subs = stream_subobjects(std::slice::from_raw_parts(base as *const u8, size))?;
     let as_slot = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0 as u32).and_then(|s| payload_shader(s.1));
     let ms_slot = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32).and_then(|s| payload_shader(s.1));
+    // `XCL_MS_IN_AS_SLOT=0`: refused, as before upstream 5bff7bd (`ms_in_as_slot_translated`)
+    if !ms_in_as_slot_translated() && console_ms_in_as_slot(&subs) {
+        if let Some(a) = as_slot {
+            note_translation_error(format!("mesh pipeline with its MS {:016x} in the AS slot – refused (XCL_MS_IN_AS_SLOT=0)", crate::gpu::shader::fnv64(a)));
+            return Some(E_INVALIDARG);
+        }
+    }
     let (ms, as_slot) = mesh_shader_slots(ms_slot, as_slot);
     let Some(ms) = ms else { return None };
     if !is_console(ms) {
