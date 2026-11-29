@@ -153,6 +153,9 @@ unsafe fn create_list(this: *mut c_void, node: u32, ty: u32, alloc: usize, pso: 
         }
         hr
     };
+    // MacBox observed D3DMetal reporting success with a null command list.
+    // Validation-only calls with no output pointer keep the host result.
+    let hr = command_list_creation_result(hr, ppv);
     if dma && hr >= 0 && !ppv.is_null() {
         real::readopt(*ppv, real::Kind::DmaList);
         if std::env::var_os("XCL_WATCH_DMA").is_some() {
@@ -166,6 +169,12 @@ unsafe fn create_list(this: *mut c_void, node: u32, ty: u32, alloc: usize, pso: 
         *ppv = super::title_list::wrap(*ppv);
     }
     hr
+}
+
+// Adapted 2026-11-29 from AyhanSh's MacBox change
+// https://github.com/aykhanium/MacBox/commit/5c1fbc3 (see THIRD_PARTY.md).
+unsafe fn command_list_creation_result(hr: HRESULT, ppv: *mut *mut c_void) -> HRESULT {
+    if hr >= 0 && !ppv.is_null() && (*ppv).is_null() { E_FAIL } else { hr }
 }
 
 /// device #12 CreateCommandList(node mask, type, allocator, initial pipeline, riid, list):
@@ -1212,6 +1221,18 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_list_creation_rejects_success_with_missing_output() {
+        let mut out = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(command_list_creation_result(S_OK, &mut out), E_FAIL);
+            assert_eq!(command_list_creation_result(E_INVALIDARG, &mut out), E_INVALIDARG);
+            assert_eq!(command_list_creation_result(crate::util::S_FALSE, std::ptr::null_mut()), crate::util::S_FALSE);
+            out = std::ptr::dangling_mut::<u8>().cast();
+            assert_eq!(command_list_creation_result(S_OK, &mut out), S_OK);
+        }
+    }
 
     #[test]
     fn slot_73_preserves_a_null_initial_pipeline_for_command_lists() {

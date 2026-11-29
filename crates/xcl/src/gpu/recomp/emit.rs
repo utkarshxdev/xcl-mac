@@ -2041,7 +2041,8 @@ impl Em {
     /// (UAV at +1); FORMAT (word 1 [28:20]) selects the typed view (float/uint/sint).
     /// Sampler descriptors (S#, 4 dwords) hold the sampler heap index in BORDER_COLOR_PTR
     /// (word 3 [11:0]). Address layout with A16 (16-bit bias/coordinates/lod, 32-bit offset,
-    /// compare and gradients) as in AnyPS5's `componentShape` (GPL-2.0, ported 2026-11-20).
+    /// compare and gradients) as AnyPS5's `componentShape` describes it (read
+    /// as a reference for the hardware behaviour; no code taken).
     /// `float3 {t}_o{sfx}`: an MIMG texel offset (`o`, three 6-bit signed fields) in the texture
     /// coordinates of mip `level` – offset / that level's size (array layers do not move).
     fn texel_offset(&mut self, t: &str, dim: u64, o: &str, level: &str, sfx: &str) {
@@ -2414,14 +2415,16 @@ impl Em {
         }
 
         if base == "get_resinfo" {
+            // Unused extents are zero. Adapted 2026-11-29 from Dathinel's Halfwave
+            // port (GPL-3.0-or-later), https://github.com/halfwave50/VIctory-macOS-halfwave50/commit/4ac1eac.
             let mipv = compu(self, 0);
             let (ty, call) = match dim {
-                0 => ("Texture1D", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_n); {t}_h = 1u; {t}_d = 1u;")),
-                1 => ("Texture2D", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_h, {t}_n); {t}_d = 1u;")),
+                0 => ("Texture1D", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_n); {t}_h = 0u; {t}_d = 0u;")),
+                1 => ("Texture2D", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_h, {t}_n); {t}_d = 0u;")),
                 2 => ("Texture3D", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_h, {t}_d, {t}_n);")),
                 // the hardware returns the layers (6 per cube), as for a 2D array
                 3 => ("TextureCubeArray", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_h, {t}_d, {t}_n); {t}_d *= 6u;")),
-                4 => ("Texture1DArray", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_d, {t}_n); {t}_h = 1u;")),
+                4 => ("Texture1DArray", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_d, {t}_n); {t}_h = 0u;")),
                 5 => ("Texture2DArray", format!("{t}_T.GetDimensions({mipv}, {t}_w, {t}_h, {t}_d, {t}_n);")),
                 _ => return Err("get_resinfo dim"),
             };
@@ -2927,7 +2930,7 @@ impl Em {
 
     /// 16-bit VALU (f16 / u16 / i16 / b16): sources are the low halves (VOP3 op_sel picks the
     /// high half per source), results go to the low half (op_sel[3]: high half) and the other
-    /// half is preserved – AnyPS5 `write16Bits` (GPL-2.0, ported 2026-11-20).
+    /// half is preserved, as AnyPS5's `write16Bits` describes it (reference only; no code taken).
     fn valu16(&mut self, d: &Decoded, name: &str) -> Result<(), &'static str> {
         let (outs, ins) = Self::ops(d);
         let m = Self::mods(d);

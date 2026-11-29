@@ -6,6 +6,9 @@
 //! offset is linear over GF(2): `offset(x, y, z) = ox[x] ^ oy[y] ^ oz[z]`, small tables per
 //! layout. Blocks (256 B / 4 KB / 64 KB) are laid out row-major; `Chain` lays out the mips.
 
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
+
 use super::tiling_tables::{NIBBLE01, NIBBLE2, NIBBLE3, NIBBLE4, PATTERNS, PATTERNS_3D};
 
 /// The part of GB_ADDR_CONFIG the XOR modes depend on (number of pipes and packers, log2).
@@ -18,7 +21,7 @@ pub struct PipeConfig {
 impl PipeConfig {
     /// row group in the RB+ tables (addrlib Gfx10Lib::HwlInitGlobalParams, m_colorBaseIndex)
     fn group(self) -> usize {
-        (self.pipes_log2 + if self.pkrs_log2 >= 2 { 2 * self.pkrs_log2 - 2 } else { 0 }) as usize
+        self.pipes_log2 as usize + self.pkrs_log2.saturating_sub(1) as usize * 2
     }
 }
 
@@ -63,6 +66,11 @@ pub struct Layout {
     /// XORed into every in-block byte offset: the pipe / bank swizzle a T# base address carries
     /// in its low bits (`base & (block_bytes - 1)`), 0 otherwise
     pub base_xor: usize,
+    offsets: Arc<Offsets>,
+}
+
+#[derive(Debug)]
+struct Offsets {
     ox: Vec<u32>,
     oy: Vec<u32>,
     oz: Vec<u32>,
@@ -73,6 +81,25 @@ pub struct Layout {
     hz: Vec<u32>,
 }
 
+// Immutable layout reuse adapted 2026-11-29 from XCL #1048 via MacBox:
+// https://github.com/aykhanium/MacBox/commit/c64e5ee (see THIRD_PARTY.md).
+// The keys use actual pattern row groups. Only successful, finite table lookups are cached.
+type LayoutKey = (bool, u32, u32, usize);
+static LAYOUTS: OnceLock<RwLock<HashMap<LayoutKey, Layout>>> = OnceLock::new();
+
+fn cached_layout(thick: bool, mode: u32, elem_log2: u32, cfg: PipeConfig, build: impl FnOnce() -> Option<Layout>) -> Option<Layout> {
+    let group = if is_xor(mode) { cfg.group() } else { 0 };
+    let key = (thick, mode, elem_log2, group);
+    let cache = LAYOUTS.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(layout) = cache.read().unwrap().get(&key) {
+        return Some(layout.clone());
+    }
+    // Build outside the cache lock. Racing misses may build twice, but share the
+    // same tables once the first result has been inserted.
+    let layout = build()?;
+    Some(cache.write().unwrap().entry(key).or_insert(layout).clone())
+}
+
 impl Layout {
     /// A 2D surface (or one slice of an array). `None` for unknown / reserved modes and
     /// elements over 16 B. Linear (0): rows padded to 256 bytes (addrlib
@@ -81,17 +108,20 @@ impl Layout {
         if elem_log2 > 4 {
             return None;
         }
-        if mode == 0 {
-            let bw = 256 >> elem_log2;
-            let ox = (0..bw as u32).map(|x| x << elem_log2).collect();
-            return Some(Layout { mode, elem_log2, block_w: bw, block_h: 1, block_d: 1, block_bytes: 256, base_xor: 0, ox, oy: vec![0], oz: vec![0], hx: vec![0], hy: vec![0], hz: vec![0] });
-        }
-        let blk = block_log2(mode)?;
-        let bits = pattern_bits(PATTERNS, mode, elem_log2, cfg)?;
-        // block size in elements: 256 B micro block, grown evenly in both directions
-        let (w256, h256) = [(4, 4), (4, 3), (3, 3), (3, 2), (2, 2)][elem_log2 as usize];
-        let amp = blk - 8;
-        Some(Self::from_bits(mode, elem_log2, blk, &bits, (w256 + amp / 2, h256 + amp - amp / 2, 0)))
+        cached_layout(false, mode, elem_log2, cfg, || {
+            if mode == 0 {
+                let bw = 256 >> elem_log2;
+                let ox = (0..bw as u32).map(|x| x << elem_log2).collect();
+                let offsets = Arc::new(Offsets { ox, oy: vec![0], oz: vec![0], hx: vec![0], hy: vec![0], hz: vec![0] });
+                return Some(Layout { mode, elem_log2, block_w: bw, block_h: 1, block_d: 1, block_bytes: 256, base_xor: 0, offsets });
+            }
+            let blk = block_log2(mode)?;
+            let bits = pattern_bits(PATTERNS, mode, elem_log2, cfg)?;
+            // block size in elements: 256 B micro block, grown evenly in both directions
+            let (w256, h256) = [(4, 4), (4, 3), (3, 3), (3, 2), (2, 2)][elem_log2 as usize];
+            let amp = blk - 8;
+            Some(Self::from_bits(mode, elem_log2, blk, &bits, (w256 + amp / 2, h256 + amp - amp / 2, 0)))
+        })
     }
 
     /// A 3D texture: the thick modes (4KB_S, 64KB_S / S_T, 4KB_S_X, 64KB_S_X, 64KB_D_X) tile
@@ -101,7 +131,7 @@ impl Layout {
     pub fn new_3d(mode: u32, elem_log2: u32, cfg: PipeConfig) -> Option<Layout> {
         match mode {
             0 | 24 | 27 => Self::new(mode, elem_log2, cfg),
-            5 | 9 | 17 | 21 | 25 | 26 if elem_log2 <= 4 => {
+            5 | 9 | 17 | 21 | 25 | 26 if elem_log2 <= 4 => cached_layout(true, mode, elem_log2, cfg, || {
                 let blk = block_log2(mode)?;
                 let bits = pattern_bits(PATTERNS_3D, mode, elem_log2, cfg)?;
                 // a 1 KB micro block (addrlib Block1K_3d), grown evenly in w, h, d
@@ -109,7 +139,7 @@ impl Layout {
                 let (w1k, h1k, d1k) = [(4, 3, 3), (3, 3, 3), (3, 3, 2), (3, 2, 2), (2, 2, 2)][elem_log2 as usize];
                 let (avg, rest) = ((blk - 10) / 3, (blk - 10) % 3);
                 Some(Self::from_bits(mode, elem_log2, blk, &bits, (w1k + avg, h1k + avg + rest / 2, d1k + avg + u32::from(rest != 0))))
-            }
+            }),
             _ => None,
         }
     }
@@ -143,12 +173,14 @@ impl Layout {
             block_d: bd,
             block_bytes: 1 << blk,
             base_xor: 0,
-            ox: table(bw, 0, 0),
-            oy: table(bh, 16, 0),
-            oz: table(bd, 32, 0),
-            hx: high(wl, 0),
-            hy: high(hl, 16),
-            hz: high(dl, 32),
+            offsets: Arc::new(Offsets {
+                ox: table(bw, 0, 0),
+                oy: table(bh, 16, 0),
+                oz: table(bd, 32, 0),
+                hx: high(wl, 0),
+                hy: high(hl, 16),
+                hz: high(dl, 32),
+            }),
         }
     }
 
@@ -174,7 +206,7 @@ impl Layout {
         let pitch_blocks = w.div_ceil(self.block_w);
         let block = (y / self.block_h) * pitch_blocks + x / self.block_w;
         let hi = |t: &[u32], c: usize, b: usize| t[(c / b) % t.len()];
-        let xor = self.ox[x % self.block_w] ^ self.oy[y % self.block_h] ^ self.oz[z % self.block_d] ^ hi(&self.hx, x, self.block_w) ^ hi(&self.hy, y, self.block_h) ^ hi(&self.hz, z, self.block_d);
+        let xor = self.offsets.ox[x % self.block_w] ^ self.offsets.oy[y % self.block_h] ^ self.offsets.oz[z % self.block_d] ^ hi(&self.offsets.hx, x, self.block_w) ^ hi(&self.offsets.hy, y, self.block_h) ^ hi(&self.offsets.hz, z, self.block_d);
         block * self.block_bytes + (xor as usize ^ self.base_xor)
     }
 
@@ -424,14 +456,14 @@ impl Chain {
         let columns: Vec<(usize, u32)> = (0..l.width)
             .map(|x| {
                 let x = x + l.origin.0;
-                (x / t.block_w, t.ox[x % t.block_w] ^ hi(&t.hx, x, t.block_w))
+                (x / t.block_w, t.offsets.ox[x % t.block_w] ^ hi(&t.offsets.hx, x, t.block_w))
             })
             .collect();
-        let z = t.oz[slice % t.block_d] ^ hi(&t.hz, slice, t.block_d);
+        let z = t.offsets.oz[slice % t.block_d] ^ hi(&t.offsets.hz, slice, t.block_d);
         for (y, row) in out.chunks_exact_mut(l.width * e).enumerate() {
             let y = y + l.origin.1;
             let row_blocks = (y / t.block_h) * pitch_blocks;
-            let yz = t.oy[y % t.block_h] ^ hi(&t.hy, y, t.block_h) ^ z;
+            let yz = t.offsets.oy[y % t.block_h] ^ hi(&t.offsets.hy, y, t.block_h) ^ z;
             for (&(block_x, x), dst) in columns.iter().zip(row.chunks_exact_mut(e)) {
                 let o = l.offset + (row_blocks + block_x) * t.block_bytes + ((x ^ yz) as usize ^ t.base_xor);
                 if let Some(s) = src.get(o..o + e) {
@@ -585,14 +617,14 @@ mod tests {
         };
         let check = |l: &Layout, bits: &[u64; 20], what: &str| {
             let blk = l.block_bytes.trailing_zeros();
-            for (t, b, shift) in [(&l.hx, l.block_w, 0), (&l.hy, l.block_h, 16), (&l.hz, l.block_d, 32)] {
+            for (t, b, shift) in [(&l.offsets.hx, l.block_w, 0), (&l.offsets.hy, l.block_h, 16), (&l.offsets.hz, l.block_d, 32)] {
                 let want = full(bits, blk, b.trailing_zeros(), shift);
                 assert!(t.len().is_power_of_two() && t.len() <= want.len(), "{what}: table of {} for {}", t.len(), want.len());
                 for c in (0..1usize << 18).step_by(3).chain([u32::MAX as usize, (1 << 40) + 5]) {
                     assert_eq!(t[c % t.len()], want[c % want.len()], "{what}: shift {shift} coordinate block {c}");
                 }
             }
-            assert!(l.hz.len() <= 64, "{what}: {} z entries", l.hz.len());
+            assert!(l.offsets.hz.len() <= 64, "{what}: {} z entries", l.offsets.hz.len());
         };
         for cfg in configs() {
             for e in 0..5 {
@@ -745,6 +777,23 @@ mod tests {
     }
 
     #[test]
+    fn layouts_share_tables_but_keep_the_address_swizzle_per_surface() {
+        let cfg = PipeConfig { pipes_log2: 2, pkrs_log2: 1 };
+        let mut a = Layout::new(24, 2, cfg).unwrap();
+        let b = Layout::new(24, 2, cfg).unwrap();
+        assert!(Arc::ptr_eq(&a.offsets, &b.offsets));
+        a.base_xor = 256;
+        assert_eq!(a.offset(0, 0, 128), b.offset(0, 0, 128) ^ 256);
+        let thick = Layout::new_3d(25, 2, cfg).unwrap();
+        let flat = Layout::new(25, 2, cfg).unwrap();
+        assert!(thick.block_d > flat.block_d);
+        assert!(!Arc::ptr_eq(&thick.offsets, &flat.offsets));
+
+        let bad = PipeConfig { pipes_log2: u32::MAX, pkrs_log2: u32::MAX };
+        assert!(Layout::new(24, 2, bad).is_none());
+    }
+
+    #[test]
     fn t_sharp_bc7_layout() {
         let t = crate::gpu::desc::Image {
             address: 0x1_2345_0000 | 0x300,
@@ -800,9 +849,9 @@ mod tests {
             let got: String = (0..want.len())
                 .map(|i| {
                     let bit = 1u32 << (i as u32 + e);
-                    if l.ox.iter().any(|&o| o == bit) {
+                    if l.offsets.ox.iter().any(|&o| o == bit) {
                         'x'
-                    } else if l.oy.iter().any(|&o| o == bit) {
+                    } else if l.offsets.oy.iter().any(|&o| o == bit) {
                         'y'
                     } else {
                         '?'

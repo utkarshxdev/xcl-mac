@@ -549,10 +549,11 @@ unsafe extern "system" fn cl_copy_texture_region(this: *mut c_void, dst: *const 
 unsafe extern "system" fn cl_barrier(this: *mut c_void, _n: u32, _barriers: *const c_void) {
     push(this as usize, &[BARRIER_MARKER]);
 }
-unsafe extern "system" fn cl_allocate_upload_memory(this: *mut c_void, size: usize, align: usize) -> *mut u8 {
+// Same 32-bit console arguments as bind::allocate_upload_memory_x.
+unsafe extern "system" fn cl_allocate_upload_memory(this: *mut c_void, size: u32, align: u32) -> *mut u8 {
     let Some(u) = crate::gpu::uma::get() else { return std::ptr::null_mut() };
-    let size = size.max(16);
-    let align = align.max(16);
+    let size = (size as usize).max(16);
+    let align = (align as usize).max(16);
     if size <= crate::gpu::uma::ARENA_BLOCK / 2 {
         if let Some(p) = with_list(this as usize, |st| st.arena.take(u, size, align, &mut st.uma)).flatten() {
             return p;

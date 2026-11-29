@@ -28,6 +28,10 @@
 //! blocks of the mode), a status entry gets the first failure of the requests since the
 //! previous one, a signal sets the fence from the CPU. Methods not listed are logged and
 //! answer E_NOTIMPL; BCPack BC2 and modes above 7, and the hardware swizzle, are refused.
+//!
+//! Native fence probing informed by XCL #1813 and MacBox, 2026-11-29.
+//! Original patch by us3r40456, adapted by MacBox:
+//! https://github.com/aykhanium/MacBox/commit/5fd9203 (see THIRD_PARTY.md).
 
 #![allow(non_snake_case)]
 
@@ -1604,14 +1608,20 @@ unsafe extern "system" fn queue_enqueue_status(p: *mut c_void, array: *mut c_voi
 
 unsafe extern "system" fn queue_enqueue_signal(p: *mut c_void, fence: *mut c_void, value: u64) {
     let q = queue(p);
-    if q.closed.load(Ordering::Acquire) || fence.is_null() || !crate::gpu::shader::readable(fence as usize, std::mem::size_of::<usize>()) {
+    if q.closed.load(Ordering::Acquire) {
         return;
     }
-    let vt = *(fence as *const *const usize);
-    if vt.is_null() || !crate::gpu::shader::readable(vt as usize, (FENCE_SIGNAL + 1) * std::mem::size_of::<usize>()) {
+    // Native D3DMetal COM memory can be readable even when Wine's VirtualQuery
+    // reports it unmapped. Use the existing checked read used for page arrays.
+    let mut vtable = 0usize;
+    let mut methods = [0usize; FENCE_SIGNAL + 1];
+    if !read_own(fence as usize, std::ptr::addr_of_mut!(vtable).cast(), std::mem::size_of::<usize>())
+        || !read_own(vtable, methods.as_mut_ptr().cast(), std::mem::size_of_val(&methods))
+        || [methods[1], methods[2], methods[FENCE_SIGNAL]].contains(&0)
+    {
         return;
     }
-    let add: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(1));
+    let add: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(methods[1]);
     add(fence);
     q.enqueue(Entry::Signal(FenceRef(fence as usize), value));
 }
@@ -2199,6 +2209,37 @@ mod tests {
     }
 
     #[test]
+    fn directstorage_signals_a_native_d3d12_fence() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, D3D12_FENCE_FLAG_NONE, ID3D12Device, ID3D12Fence};
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                crate::gpu::recomp::runner::skip_test("no native D3D12 device");
+                return;
+            }
+            let fence: ID3D12Fence = device.unwrap().CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut desc = [0u8; 0x18];
+            desc[0] = 1; // memory source
+            desc[8] = 8; // capacity
+            desc[10] = 2; // high priority
+            let mut q = std::ptr::null_mut();
+            assert_eq!(factory_create_queue(std::ptr::null_mut(), desc.as_ptr(), &IID_QUEUE, &mut q), S_OK);
+            queue_enqueue_signal(q, fence.as_raw(), 7);
+            let pending = queue(q).pending.lock().unwrap().entries.len();
+            queue_submit(q);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while fence.GetCompletedValue() < 7 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            queue_release(q);
+            assert_eq!(pending, 1, "native fence was rejected");
+            assert_eq!(fence.GetCompletedValue(), 7);
+        }
+    }
+
+    #[test]
     fn queue_validates_status_and_fence_pointers_and_closed_rejects_work() {
         unsafe {
             let mut f = std::ptr::null_mut();
@@ -2222,6 +2263,9 @@ mod tests {
             // Null-vtable fence must be ignored safely by EnqueueSignal.
             let mut null_vtbl_fence: [*const usize; 1] = [std::ptr::null()];
             queue_enqueue_signal(q, null_vtbl_fence.as_mut_ptr() as *mut c_void, 1);
+            let empty_vtbl = [0usize; FENCE_SIGNAL + 1];
+            let mut empty_fence = empty_vtbl.as_ptr();
+            queue_enqueue_signal(q, std::ptr::addr_of_mut!(empty_fence).cast(), 1);
             assert!(queue(q).pending.lock().unwrap().entries.is_empty());
 
             // Pending status fails with E_QUEUE_CLOSED on Close().

@@ -1433,7 +1433,14 @@ unsafe fn trace_fullscreen(this: *mut c_void, pso: usize, groups: [u32; 3]) {
 /// #148 AllocateUploadMemory(size, alignment) → CPU/GPU pointer in unified memory (used by
 /// `XboxBvhBuilder.dll` and other console middleware on default title command lists).
 /// Freed automatically when the list's command allocator is reset.
-pub(super) unsafe extern "system" fn allocate_upload_memory(this: *mut c_void, size: usize, align: usize) -> *mut u8 {
+// Console ABI width from maxdp66's Halfwave fix (GPL-3.0-or-later), adapted 2026-11-29:
+// https://github.com/halfwave50/VIctory-macOS-halfwave50/commit/9651367
+pub(super) unsafe extern "system" fn allocate_upload_memory_x(this: *mut c_void, size: u32, align: u32) -> *mut u8 {
+    allocate_upload_memory(this, size as usize, align as usize)
+}
+
+/// The host-side path also serves callers with pointer-sized byte counts.
+pub(super) unsafe fn allocate_upload_memory(this: *mut c_void, size: usize, align: usize) -> *mut u8 {
     let Some(u) = crate::gpu::uma::get() else {
         return std::ptr::null_mut();
     };

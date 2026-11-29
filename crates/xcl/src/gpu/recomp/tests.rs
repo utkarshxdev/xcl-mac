@@ -2307,6 +2307,21 @@ fn gpu_cube_array_slices() {
 }
 
 #[test]
+fn image_resinfo_reports_zero_for_unused_non_cube_extents() {
+    for (dim, zero_height, zero_depth) in [(0, true, true), (1, false, true), (2, false, false), (3, false, false), (4, true, false), (5, false, false)] {
+        let code = prog(&[("IMAGE_GET_RESINFO", "ENC_MIMG", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("DMASK", 15), ("DIM", dim)], None)]);
+        let translation = translate(&code, &Options::default()).unwrap();
+        assert!(translation.complete(), "{:?}", translation.unsupported_why);
+        let query = translation.hlsl.lines().find(|line| line.contains(".GetDimensions(")).unwrap();
+        assert_eq!(query.contains("_h = 0u;"), zero_height, "DIM={dim}: {query}");
+        assert_eq!(query.contains("_d = 0u;"), zero_depth, "DIM={dim}: {query}");
+        if dim == 3 {
+            assert!(query.contains("_d *= 6u;"), "cube array counts the faces: {query}");
+        }
+    }
+}
+
+#[test]
 fn gpu_images_sample_load_store_atomic() {
     if !gpu_ready() {
         return;
@@ -2384,7 +2399,7 @@ fn gpu_images_sample_load_store_atomic() {
         assert_eq!([fl(20), fl(21), fl(22), fl(23)], [1.5, 0.0, 1.5, 1.0], "lane {l} sample_l linear");
         assert_eq!([fl(40), fl(41), fl(42), fl(43)], [1.0, 2.0, 2.0, 1.0], "lane {l} gather4 red");
         assert_eq!([fl(14), fl(15)], [x, x + 4.0 * y], "lane {l} image_load dmask x,z");
-        assert_eq!(&v[50..54], &[4, 4, 1, 1], "lane {l} get_resinfo");
+        assert_eq!(&v[50..54], &[4, 4, 0, 1], "lane {l} get_resinfo");
     }
     let t1: Vec<u32> = r.textures[0].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     for i in 0..16 {

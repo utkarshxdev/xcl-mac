@@ -3,7 +3,7 @@
 [![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/dYuNEsQMQ)
 [![Mac cross-build](https://github.com/utkarshxdev/xcl-mac/actions/workflows/mac-cross.yml/badge.svg?branch=main)](https://github.com/utkarshxdev/xcl-mac/actions/workflows/mac-cross.yml?query=branch%3Amain)
 [![Stage 6: Ingame 3D Rendering](https://img.shields.io/badge/Status-Stage%206%20(Ingame%203D)-success?logo=apple&color=34D399)](https://github.com/utkarshxdev/xcl-mac)
-[![License: GPL-2.0](https://img.shields.io/badge/License-GPL%202.0-blue.svg)](LICENSE)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Platform: macOS](https://img.shields.io/badge/Platform-macOS%20%7C%20Apple%20Silicon-black?logo=apple)](https://github.com/utkarshxdev/xcl-mac)
 
 **XCL Mac Native** (`utkarshxdev/xcl-mac`) is the dedicated, production-ready macOS and Apple Silicon distribution of [XCL](https://github.com/ivall/xcl) — the Xbox Series X|S (GDK) compatibility layer. 
@@ -68,6 +68,9 @@ All Mac-specific subsystems are strictly gated behind `crate::util::mac_host()` 
 - **Texture Uploads on Mac:** Keep `XCL_TEXTURE_SKIP_UNCHANGED=0` or leave it unset. Enabling the shortcut has produced blank frames on D3DMetal.
 
 ### 4. Wine & CrossOver Stability
+
+- **DirectStorage fences:** Check native D3DMetal fence objects by reading their COM table so queued CPU signals can reach fences outside Wine's virtual memory map.
+- **Texture layout reuse:** Share immutable swizzle tables between surfaces with the same layout. Each surface keeps its own address swizzle.
 - **XGameRuntime fallback** uses XCL's built-in async and accessibility APIs if the host runtime cannot initialize or provide its XAsync interface. That backend choice stays in place for the lifetime of the process.
 - **Isolated DXC Thread Heaps (`own_heaps`):** Allocates private heap spaces for parallel DXC shader compilation threads, eliminating concurrency crashes in Wine's memory manager.
 - **DirectStorage:** Decodes BC1, BC3, BC4, BC5, BC6H, and BC7 requests using the upstream XCL decoder. Queues created with `AutoSubmitDisabled` wait for the title to submit their requests and block producers when the queue is full.
@@ -206,5 +209,5 @@ Status: Verification SUCCESSFUL! All Mac host subsystems present.
 
 - **Upstream Project:** [XCL](https://github.com/ivall/xcl) by `ivall`.
 - **Mac Research & Patches:** Ahmet Dedeler ([@Ahmet-Dedeler](https://github.com/Ahmet-Dedeler)), Michael McCrimmons ([@mikebuckets171](https://github.com/mikebuckets171)), and community contributors.
-- **License:** **GPL-2.0-only** (`LICENSE`). See `THIRD_PARTY.md` for third-party acknowledgments.
+- **License:** **GPL-3.0-or-later** (`LICENSE`). See `THIRD_PARTY.md` for third-party acknowledgments.
 - **Notice:** XCL is an independent compatibility layer and contains no proprietary code, SDK binaries, or keys. It operates exclusively on unpacked game files that you legally own.
