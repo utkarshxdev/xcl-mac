@@ -874,18 +874,9 @@ pub(super) unsafe fn refresh(queue: *mut c_void) -> Result<(), texture::UploadEr
 }
 
 pub(super) fn stop_blocked_submission(queue: *mut c_void, error: &texture::UploadError) -> ! {
-    super::real::stop_if_device_removed();
     // The title's submission API returns void. Letting it signal past a dropped list would
     // report completion of work that never ran and allow resources to be overwritten.
-    let message = format!("D3D12.X: queue {queue:p} submission blocked by texture refresh: {error}");
-    crate::xlog_error!("{message}");
-    crate::report::write_final(Some(message));
-    crate::log::flush();
-    unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-        TerminateProcess(GetCurrentProcess(), windows::Win32::Foundation::E_FAIL.0 as u32);
-    }
-    std::process::abort();
+    super::real::stop_failed_submission(format!("D3D12.X: queue {queue:p} submission blocked by texture refresh: {error}"));
 }
 
 /// The pages of `[base, base + size)` written since the last look, added to `dirty` and reset
@@ -1365,7 +1356,7 @@ fn batch_fits(count: usize, bytes: usize, device: usize, next_device: usize, nex
 }
 
 /// The uploads `todo`, in bounded batches with one list and one wait each.
-unsafe fn upload_all(calling_queue: usize, todo: Vec<Upload>, sparse_wait: Result<(), String>) -> Result<(), texture::UploadError> {
+unsafe fn upload_all(calling_queue: usize, todo: Vec<Upload>, sparse_wait: Result<(), texture::UploadError>) -> Result<(), texture::UploadError> {
     if todo.is_empty() {
         sparse_wait?;
         return Ok(());
@@ -2146,7 +2137,8 @@ mod tests {
             register(raw_device, texture.as_raw(), va, &console, D3D12_RESOURCE_STATE_COMMON).unwrap();
             let _registered = RegisteredTexture(key);
             let blocked = Upload::new(texture.clone(), &TEXTURES.lock().unwrap().by_res[&key], crate::util::mac_host());
-            assert!(matches!(upload_all(queue.as_raw() as usize, vec![blocked], Err("test sparse wait rejected".into())), Err(texture::UploadError::Prepare(_))));
+            let failed_wait = Err(texture::UploadError::InFlight("test sparse wait rejected".into()));
+            assert!(matches!(upload_all(queue.as_raw() as usize, vec![blocked], failed_wait), Err(texture::UploadError::InFlight(_))));
             assert!(TEXTURES.lock().unwrap().by_res[&key].pending);
             let mut bad = Upload::new(texture.clone(), &TEXTURES.lock().unwrap().by_res[&key], crate::util::mac_host());
             bad.states.clear();

@@ -1628,11 +1628,15 @@ unsafe extern "system" fn res_map(this: *mut c_void, sub: u32, range: *const c_v
                     let begin = r.Begin.min(bytes);
                     let end = r.End.min(bytes);
                     if end > begin {
-                        super::sparse::readback_now(p + begin, end - begin);
+                        if let Err(error) = super::sparse::readback_now(p + begin, end - begin) {
+                            stop_failed_submission(format!("D3D12.X: sparse readback during Map: {error}"));
+                        }
                     }
                 }
             } else if SPARSE_READBACK.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(this as usize))) {
-                super::sparse::readback_now(p, bytes);
+                if let Err(error) = super::sparse::readback_now(p, bytes) {
+                    stop_failed_submission(format!("D3D12.X: sparse readback during Map: {error}"));
+                }
             }
         }
         if !data.is_null() {
@@ -5882,6 +5886,18 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     super::title_textures::submitted(&mapped);
     super::present::note_execute(this, &mapped);
     stop_if_device_removed();
+}
+
+pub(super) fn stop_failed_submission(message: String) -> ! {
+    stop_if_device_removed();
+    crate::xlog_error!("{message}");
+    crate::report::write_final(Some(message));
+    crate::log::flush();
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), windows::Win32::Foundation::E_FAIL.0 as u32);
+    }
+    std::process::abort();
 }
 
 /// Wait (up to 10 s) until the GPU has finished the work submitted to the queues console code

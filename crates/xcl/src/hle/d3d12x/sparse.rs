@@ -31,6 +31,8 @@ use windows_sys::Win32::System::Memory::{
     PAGE_NOACCESS, PAGE_READWRITE,
 };
 
+use crate::gpu::{fence, texture::UploadError};
+
 const TILE: usize = 0x1_0000;
 /// tiles of a video-memory pool heap (64 MiB)
 const POOL_TILES: u32 = 1024;
@@ -47,6 +49,7 @@ const UPLOAD_SLOTS: usize = 16;
 const ZERO_BUF: usize = 1 << 20;
 /// bytes of the GPU→CPU readback staging buffer
 const READBACK_STAGING: usize = 16 << 20;
+const SPARSE_WAIT_MS: u32 = 10_000;
 
 const PAGE: usize = 0x1000;
 const PAGES_PER_TILE: usize = TILE / PAGE;
@@ -205,6 +208,7 @@ struct State {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     value: u64,
+    signalled: u64,
     /// reusable auto-reset Win32 event for fence waits (no per-wait CreateEventW/CloseHandle)
     event: HANDLE,
     /// fence signalled on title queues so `queue` waits before copying GPU writes back to CPU
@@ -506,6 +510,7 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         queue,
         fence,
         value: 0,
+        signalled: 0,
         event,
         rb_fence,
         rb_value: 0,
@@ -616,6 +621,7 @@ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
             queue,
             fence,
             value: 0,
+            signalled: 0,
             event,
             rb_fence,
             rb_value: 0,
@@ -720,11 +726,13 @@ impl State {
 
     /// Pools whose every tile is free again go (64 MB of video memory each – and as much of the
     /// system's commit: a retail game's homes of physical pages left 0.75 GB of pools for
-    /// 0.29 GB of tiles in use). Call after their tiles are unmapped and signalled.
+    /// 0.29 GB of tiles in use). The reserved fence point covers the unmapping before release.
     fn retire_free_pools(&mut self) {
         let now = std::time::Instant::now();
         let done = unsafe { self.fence.GetCompletedValue() };
-        self.retired.retain(|(_, v, at)| !(done >= *v && now.duration_since(*at).as_secs() >= 2));
+        if done != u64::MAX {
+            self.retired.retain(|(_, v, at)| !(done >= *v && now.duration_since(*at).as_secs() >= 2));
+        }
         if self.free.len() < POOL_TILES as usize {
             return;
         }
@@ -884,25 +892,35 @@ impl State {
             let (b, r) = (self.windows[wi].0, self.windows[wi].1.clone());
             self.map_tiles(&r, b, &tiles);
         }
-        self.signal();
+        self.mark_work();
     }
 
-    #[inline]
-    unsafe fn signal(&mut self) {
-        self.value += 1;
-        let _ = self.queue.Signal(&self.fence, self.value);
+    /// Reserve a single fence point for all mappings until a queue needs to consume them.
+    fn mark_work(&mut self) {
+        if self.value == self.signalled {
+            self.value += 1;
+        }
     }
 
-    #[inline]
-    unsafe fn wait_for(&self, target: u64) {
-        if target == 0 || self.fence.GetCompletedValue() >= target {
-            return;
+    unsafe fn flush_fence(&mut self) -> Result<(), String> {
+        if self.value > self.signalled {
+            self.queue.Signal(&self.fence, self.value)
+                .map_err(|e| format!("sparse queue signal {:#x}: {}", self.value, fence::api_error(&self.dev, "Signal", e)))?;
+            self.signalled = self.value;
         }
-        let _ = self.fence.SetEventOnCompletion(target, self.event);
-        windows::Win32::System::Threading::WaitForSingleObject(self.event, 5000);
-        if self.fence.GetCompletedValue() < target {
-            crate::xlog_warn!("sparse: the queue has not reached fence value {target} after 5 s (at {})", self.fence.GetCompletedValue());
-        }
+        Ok(())
+    }
+
+    unsafe fn wait_for(&self, target: u64, timeout_ms: u32) -> Result<(), String> {
+        let mut progress = |done, _| crate::xlog_info!(
+            "GPU progress: sparse queue {:#x}, fence {done:#x} of {target:#x}, staging {} of {STAGING} bytes, {} batches in flight",
+            self.queue.as_raw() as usize, self.ring_write.saturating_sub(self.ring_free), self.inflight.len()
+        );
+        let observe = super::list_x::trace_gpu_stall().then_some(&mut progress as &mut dyn FnMut(u64, bool));
+        fence::wait_observed(&self.fence, target, &self.dev, Some(self.event), timeout_ms, observe)
+            .map_err(|e| format!("sparse queue {:#x}, fence {target:#x}, completed {:#x}, staging {} of {STAGING} bytes, {} batches in flight: {e}",
+                self.queue.as_raw() as usize, self.fence.GetCompletedValue(),
+                self.ring_write.saturating_sub(self.ring_free), self.inflight.len()))
     }
 
     #[inline]
@@ -911,6 +929,9 @@ impl State {
             return;
         }
         let completed = self.fence.GetCompletedValue();
+        if completed == u64::MAX {
+            return;
+        }
         while let Some(&(fv, end_pos)) = self.inflight.front() {
             if fv <= completed {
                 self.ring_free = end_pos;
@@ -923,37 +944,31 @@ impl State {
 
     /// Acquire the next upload command slot, waiting only if that slot's previous submission is
     /// still executing on the GPU, then reset its allocator and list.
-    unsafe fn begin_slot(&mut self) -> usize {
+    unsafe fn begin_slot(&mut self, timeout_ms: u32) -> Result<usize, String> {
         let idx = self.next_slot;
-        self.next_slot = (self.next_slot + 1) % self.slots.len();
-        let fv = self.slots[idx].fence_val;
-        if fv > 0 && self.fence.GetCompletedValue() < fv {
-            self.wait_for(fv);
-            self.reclaim_ring();
-        }
+        self.wait_for(self.slots[idx].fence_val, timeout_ms)?;
+        self.reclaim_ring();
         let slot = &self.slots[idx];
-        let _ = slot.alloc.Reset();
-        let _ = slot.list.Reset(&slot.alloc, None);
-        idx
+        slot.alloc.Reset().map_err(|e| format!("sparse upload allocator reset: {e}"))?;
+        slot.list.Reset(&slot.alloc, None).map_err(|e| format!("sparse upload list reset: {e}"))?;
+        self.next_slot = (idx + 1) % self.slots.len();
+        Ok(idx)
     }
 
     /// Close and submit upload slot `idx` asynchronously (NO CPU wait — callers order GPU work
     /// via `queue.Wait(&self.fence, self.value)`).
-    unsafe fn submit_slot(&mut self, idx: usize) {
-        let closed = self.slots[idx].list.Close().is_ok();
-        if closed {
-            if let Ok(l) = self.slots[idx].list.cast::<ID3D12CommandList>() {
-                super::title_textures::own_work(|| {
-                    self.queue.ExecuteCommandLists(&[Some(l)]);
-                });
-            }
-        }
-        self.signal();
+    unsafe fn submit_slot(&mut self, idx: usize) -> Result<(), String> {
+        self.slots[idx].list.Close().map_err(|e| format!("sparse upload list close: {e}"))?;
+        let list = self.slots[idx].list.cast::<ID3D12CommandList>().map_err(|e| e.to_string())?;
+        super::title_textures::own_work(|| self.queue.ExecuteCommandLists(&[Some(list)]));
+        self.mark_work();
+        // Record ownership as soon as work goes to the queue. Signal can fail after Execute.
         self.slots[idx].fence_val = self.value;
         if self.ring_write > self.ring_submitted {
             self.inflight.push_back((self.value, self.ring_write));
             self.ring_submitted = self.ring_write;
         }
+        self.flush_fence()
     }
 
     unsafe fn staging_ptr(&mut self) -> Option<*mut u8> {
@@ -1084,24 +1099,21 @@ impl State {
 
     /// Copy `ranges` (address, bytes) from sparse VRAM back into the CPU view and refresh
     /// `sent` hashes. Caller has already ordered `self.queue` after any GPU writes if needed.
-    unsafe fn readback_ranges(&mut self, ranges: &[(usize, usize)]) {
-        let Some((rb, p)) = self.readback_buf() else { return };
+    unsafe fn readback_ranges(&mut self, ranges: &[(usize, usize)]) -> Result<(), String> {
+        let (rb, p) = self.readback_buf().ok_or("could not allocate sparse readback buffer")?;
         let mut pending: Vec<(usize, usize, usize)> = Vec::new(); // (va, rb_off, chunk)
         let mut used = 0usize;
         let mut open = false;
-        let flush_and_copy = |s: &mut State, open: &mut bool, pending: &mut Vec<(usize, usize, usize)>, used: &mut usize, p: *mut u8| {
+        let flush_and_copy = |s: &mut State, open: &mut bool, pending: &mut Vec<(usize, usize, usize)>, used: &mut usize, p: *mut u8| -> Result<(), String> {
             if *open {
                 *open = false;
-                if s.rb_list.Close().is_ok() {
-                    if let Ok(l) = s.rb_list.cast::<ID3D12CommandList>() {
-                        super::title_textures::own_work(|| {
-                            s.queue.ExecuteCommandLists(&[Some(l)]);
-                        });
-                    }
-                }
-                s.signal();
+                s.rb_list.Close().map_err(|e| format!("sparse readback list close: {e}"))?;
+                let list = s.rb_list.cast::<ID3D12CommandList>().map_err(|e| e.to_string())?;
+                super::title_textures::own_work(|| s.queue.ExecuteCommandLists(&[Some(list)]));
+                s.mark_work();
                 s.rb_last_fence = s.value;
-                s.wait_for(s.value);
+                s.flush_fence()?;
+                s.wait_for(s.value, SPARSE_WAIT_MS)?;
                 s.reclaim_ring();
             }
             for &(dst, off, len) in pending.iter() {
@@ -1124,6 +1136,7 @@ impl State {
             }
             pending.clear();
             *used = 0;
+            Ok(())
         };
         for &(a, n) in ranges {
             if n == 0 {
@@ -1141,14 +1154,14 @@ impl State {
                     continue;
                 }
                 if used == READBACK_STAGING {
-                    flush_and_copy(self, &mut open, &mut pending, &mut used, p);
+                    flush_and_copy(self, &mut open, &mut pending, &mut used, p)?;
                 }
                 let to_win_end = (b + crate::gpu::uma::WINDOW) - cur;
                 let chunk = (n - done).min(READBACK_STAGING - used).min(to_tile_end).min(to_win_end);
                 if !open {
-                    self.wait_for(self.rb_last_fence);
-                    let _ = self.rb_alloc.Reset();
-                    let _ = self.rb_list.Reset(&self.rb_alloc, None);
+                    self.wait_for(self.rb_last_fence, SPARSE_WAIT_MS)?;
+                    self.rb_alloc.Reset().map_err(|e| format!("sparse readback allocator reset: {e}"))?;
+                    self.rb_list.Reset(&self.rb_alloc, None).map_err(|e| format!("sparse readback list reset: {e}"))?;
                     open = true;
                 }
                 self.rb_list.CopyBufferRegion(&rb, used as u64, &self.windows[wi].1, (cur - b) as u64, chunk as u64);
@@ -1158,17 +1171,21 @@ impl State {
             }
         }
         if open {
-            flush_and_copy(self, &mut open, &mut pending, &mut used, p);
+            flush_and_copy(self, &mut open, &mut pending, &mut used, p)?;
         }
+        Ok(())
     }
 
     /// Asynchronously zero `runs` (address, bytes) in sparse VRAM using the pre-zeroed `zero_buf`
     /// (zero staging ring bytes consumed, zero CPU stall).
-    unsafe fn upload_zeros(&mut self, runs: &[(usize, usize)]) {
-        if runs.is_empty() || !self.ensure_zero_buf() {
-            return;
+    unsafe fn upload_zeros(&mut self, runs: &[(usize, usize)]) -> Result<(), String> {
+        if runs.is_empty() {
+            return Ok(());
         }
-        let slot_idx = self.begin_slot();
+        if !self.ensure_zero_buf() {
+            return Err("could not allocate sparse zero buffer".into());
+        }
+        let slot_idx = self.begin_slot(SPARSE_WAIT_MS)?;
         let mut last_wi: Option<usize> = None;
         let zero_buf = self.zero_buf.as_ref().unwrap();
         let list = &self.slots[slot_idx].list;
@@ -1193,16 +1210,16 @@ impl State {
                 done += chunk;
             }
         }
-        self.submit_slot(slot_idx);
+        self.submit_slot(slot_idx)
     }
 
     /// Asynchronously copy `runs` (address, bytes) from the CPU view into sparse VRAM tiles via
     /// the 64 MiB ring staging buffer (zero CPU stall on the common path).
-    unsafe fn upload_dirty(&mut self, runs: &[(usize, usize)]) {
+    unsafe fn upload_dirty(&mut self, runs: &[(usize, usize)]) -> Result<(), String> {
         if runs.is_empty() {
-            return;
+            return Ok(());
         }
-        let Some(p) = self.staging_ptr() else { return };
+        let p = self.staging_ptr().ok_or("could not allocate sparse upload staging")?;
         let mut open_slot: Option<usize> = None;
         let mut last_wi: Option<usize> = None;
         for &(a, n) in runs {
@@ -1226,20 +1243,25 @@ impl State {
                     self.reclaim_ring();
                     if (aligned + chunk as u64).saturating_sub(self.ring_free) > STAGING as u64 {
                         if let Some(slot_idx) = open_slot.take() {
-                            self.submit_slot(slot_idx);
+                            self.submit_slot(slot_idx)?;
                             self.reclaim_ring();
                         }
-                        while (aligned + chunk as u64).saturating_sub(self.ring_free) > STAGING as u64 {
-                            let Some(&(fv, _)) = self.inflight.front() else { break };
-                            self.wait_for(fv);
+                        let required = (aligned + chunk as u64).saturating_sub(STAGING as u64);
+                        if self.ring_free < required {
+                            let (fv, _) = self.inflight.iter().find(|&&(_, end)| end >= required)
+                                .ok_or("sparse upload ring has no fence for the required space")?;
+                            self.wait_for(*fv, SPARSE_WAIT_MS)?;
                             self.reclaim_ring();
+                        }
+                        if self.ring_free < required {
+                            return Err("sparse upload fence completed without freeing the required ring space".into());
                         }
                     }
                 }
                 let slot_idx = match open_slot {
                     Some(idx) => idx,
                     None => {
-                        let idx = self.begin_slot();
+                        let idx = self.begin_slot(SPARSE_WAIT_MS)?;
                         open_slot = Some(idx);
                         idx
                     }
@@ -1253,8 +1275,9 @@ impl State {
             }
         }
         if let Some(slot_idx) = open_slot {
-            self.submit_slot(slot_idx);
+            self.submit_slot(slot_idx)?;
         }
+        Ok(())
     }
 }
 
@@ -1348,15 +1371,15 @@ pub(super) fn try_queue() -> Result<Option<ID3D12CommandQueue>, ()> {
     Ok(state.as_ref().map(|s| s.queue.clone()))
 }
 
-pub unsafe fn readback_after_execute(queue: &ID3D12CommandQueue, ranges: &[(usize, usize)]) {
+pub unsafe fn readback_after_execute(queue: &ID3D12CommandQueue, ranges: &[(usize, usize)]) -> Result<(), String> {
     if ranges.is_empty() {
-        return;
+        return Ok(());
     }
     let mut g = STATE.lock().unwrap();
-    let Some(s) = g.as_mut() else { return };
+    let Some(s) = g.as_mut() else { return Ok(()) };
     let mut filtered: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, n)| n > 0 && s.window_index(a).is_some()).collect();
     if filtered.is_empty() {
-        return;
+        return Ok(());
     }
     filtered.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(filtered.len());
@@ -1371,31 +1394,35 @@ pub unsafe fn readback_after_execute(queue: &ID3D12CommandQueue, ranges: &[(usiz
     }
     s.rb_value += 1;
     let v = s.rb_value;
-    if queue.Signal(&s.rb_fence, v).is_ok() && s.queue.Wait(&s.rb_fence, v).is_ok() && super::list_x::trace_gpu_stall() {
-        super::list_x::note_internal_wait(s.queue.as_raw() as usize, "sparse readback", &s.rb_fence, v);
+    if queue.as_raw() != s.queue.as_raw() {
+        queue.Signal(&s.rb_fence, v).map_err(|e| format!("sparse readback producer signal {v:#x}: {e}"))?;
+        s.queue.Wait(&s.rb_fence, v).map_err(|e| format!("sparse readback consumer wait {v:#x}: {e}"))?;
+        if super::list_x::trace_gpu_stall() {
+            super::list_x::note_internal_wait(s.queue.as_raw() as usize, "sparse readback", &s.rb_fence, v);
+        }
     }
-    s.readback_ranges(&merged);
+    s.readback_ranges(&merged)
 }
 
 /// Synchronize `[va, va + len)` in a sparse window for a CPU read (`ID3D12Resource::Map` with
 /// a non-empty read range, or `Map(0, NULL)` on a sparse readback resource): flushes pending
 /// tile clears and unsubmitted CPU-changed chunks first so CPU writes are preserved, then
 /// copies the range back from VRAM into CPU memory.
-pub unsafe fn readback_now(va: usize, len: usize) {
+pub unsafe fn readback_now(va: usize, len: usize) -> Result<(), String> {
     if len == 0 {
-        return;
+        return Ok(());
     }
     let mut g = STATE.lock().unwrap();
-    let Some(s) = g.as_mut() else { return };
+    let Some(s) = g.as_mut() else { return Ok(()) };
     if s.window_index(va).is_none() {
-        return;
+        return Ok(());
     }
     let zeroed = s.live_zero_runs();
     if !zeroed.is_empty() {
         for &(a, n) in &zeroed {
             s.clear_sent_range(a, n);
         }
-        s.upload_zeros(&zeroed);
+        s.upload_zeros(&zeroed)?;
     }
     // Preserve any unsubmitted CPU writes on pages overlapping `[va, va + len)`
     let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
@@ -1418,9 +1445,9 @@ pub unsafe fn readback_now(va: usize, len: usize) {
         pg = tile_end;
     }
     if !dirty_runs.is_empty() {
-        s.upload_dirty(&dirty_runs);
+        s.upload_dirty(&dirty_runs)?;
     }
-    s.readback_ranges(&[(va, len)]);
+    s.readback_ranges(&[(va, len)])
 }
 
 /// The title committed `[a, a + n)` in a sparse window. The pages of tiles mapped for it that
@@ -1563,7 +1590,7 @@ impl State {
             let (b, r) = (self.windows[wi].0, self.windows[wi].1.clone());
             self.unmap_tiles(&r, b, &ts);
         }
-        self.signal();
+        self.mark_work();
         true
     }
 }
@@ -1601,7 +1628,7 @@ pub fn note_watch(t: std::time::Duration, pages: usize) {
 /// Before the title's ExecuteCommandLists on `queue`: the pages the CPU wrote (`dirty`, 4 KiB
 /// pages from the write-watch, sorted) and the reused tiles are copied asynchronously into video
 /// memory, and `queue` GPU-waits for that and for new tile mappings.
-pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: usize) -> Result<(), String> {
+pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: usize) -> Result<(), UploadError> {
     let t0 = std::time::Instant::now();
     let mut g = STATE.lock().unwrap();
     if crate::util::mac_host() {
@@ -1659,10 +1686,10 @@ pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: 
     PHASES[3].fetch_add((zero_runs.len() + dirty_runs.len()) as u64, Ordering::Relaxed);
     // Submit tile clears before CPU writes so overlapping CopyBufferRegion destinations have no WAW hazard.
     if !zero_runs.is_empty() {
-        s.upload_zeros(&zero_runs);
+        s.upload_zeros(&zero_runs).map_err(UploadError::InFlight)?;
     }
     if !dirty_runs.is_empty() {
-        s.upload_dirty(&dirty_runs);
+        s.upload_dirty(&dirty_runs).map_err(UploadError::InFlight)?;
     }
     PHASES[2].fetch_add(t_scanned.elapsed().as_micros() as u64, Ordering::Relaxed);
     {
@@ -1689,11 +1716,12 @@ pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: 
     }
     dirty_runs.clear();
     s.scratch_runs = dirty_runs;
+    s.flush_fence().map_err(UploadError::InFlight)?;
     let q = queue.as_raw() as usize;
-    if s.value > 0 && s.waited.get(&q).copied().unwrap_or(0) < s.value {
-        queue.Wait(&s.fence, s.value).map_err(|e|
+    if q != s.queue.as_raw() as usize && s.value > 0 && s.waited.get(&q).copied().unwrap_or(0) < s.value {
+        queue.Wait(&s.fence, s.value).map_err(|e| UploadError::InFlight(
             format!("sparse upload fence {:#x}: queue {q:#x} could not enqueue wait: {e}", s.value)
-        )?;
+        ))?;
         if super::list_x::trace_gpu_stall() {
             super::list_x::note_internal_wait(q, "sparse uploads", &s.fence, s.value);
         }
@@ -1743,7 +1771,7 @@ pub unsafe fn place_buffer(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_D
         s.forget_gone();
     }
     s.buffers.insert(raw as usize, tiles.iter().map(|x| x.1).collect());
-    s.signal();
+    s.mark_work();
     Some((hr, delta))
 }
 
@@ -1821,6 +1849,46 @@ mod tests {
         assert!(try_queue().is_err());
     }
 
+    #[test]
+    fn gpu_sparse_upload_timeout_keeps_the_slot_and_staging_in_flight() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            }
+            let dev = dev.unwrap();
+            let mut s = new_state(&dev, Vec::new()).unwrap();
+            let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let idx = s.begin_slot(0).unwrap();
+            s.ring_write = CHUNK as u64;
+            s.queue.Wait(&gate, 1).unwrap();
+            for _ in 0..128 {
+                s.mark_work();
+            }
+            s.submit_slot(idx).unwrap();
+
+            s.next_slot = idx;
+            let result = s.begin_slot(0);
+            let next_slot = s.next_slot;
+            let ring_free = s.ring_free;
+            let inflight = s.inflight.front().copied();
+
+            gate.Signal(1).unwrap();
+            s.wait_for(1, SPARSE_WAIT_MS).unwrap();
+            assert!(result.unwrap_err().contains("still pending"));
+            assert_eq!(next_slot, idx);
+            assert_eq!(ring_free, 0);
+            assert_eq!(inflight, Some((1, CHUNK as u64)));
+            assert_eq!(s.begin_slot(0).unwrap(), idx);
+            assert_eq!(s.ring_free, CHUNK as u64);
+            assert!(s.inflight.is_empty());
+            s.slots[idx].list.Close().unwrap();
+        }
+    }
+
     /// A block freed on one thread while another allocates: its address goes back to the
     /// windows only once it is decommitted (released first, the decommit came after another
     /// thread had the same address again: that thread's writes faulted).
@@ -1874,6 +1942,7 @@ mod tests {
                 queue,
                 fence,
                 value: 0,
+                signalled: 0,
                 event,
                 rb_fence,
                 rb_value: 0,
@@ -2080,6 +2149,7 @@ mod tests {
                 queue,
                 fence,
                 value: 0,
+                signalled: 0,
                 event,
                 rb_fence,
                 rb_value: 0,
@@ -2115,7 +2185,7 @@ mod tests {
             assert_eq!(s.mapped[&(base + TILE)].holes, 0xFFFF, "fully reserved tile must have all 16 holes set");
 
             // Reading back the full 2-tile span must not fault on uncommitted pages.
-            s.readback_ranges(&[(base, 2 * TILE)]);
+            s.readback_ranges(&[(base, 2 * TILE)]).unwrap();
 
             // Now incrementally commit [base, base + 4*PAGE) and clear its hole bits (as `committed` does).
             assert!(!VirtualAlloc(base as *const c_void, 4 * PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
@@ -2132,7 +2202,8 @@ mod tests {
             scan_page(page0, base, &mut entry.sent[0], &mut dirty);
             assert_eq!(dirty, vec![(base, CHUNK)]);
 
-            s.wait_for(s.value);
+            s.flush_fence().unwrap();
+            s.wait_for(s.value, SPARSE_WAIT_MS).unwrap();
             drop(s);
             assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
         }
@@ -2175,6 +2246,7 @@ mod tests {
                 queue,
                 fence,
                 value: 0,
+                signalled: 0,
                 event,
                 rb_fence,
                 rb_value: 0,
@@ -2204,10 +2276,15 @@ mod tests {
                 scratch_runs: Vec::new(),
             };
 
-            s.commit_range(base, TILE);
+            for page in 0..16 {
+                s.commit_range(base + page * PAGE, PAGE);
+            }
             let tile = s.mapped[&base].pool;
             let v = s.value;
-            assert!(v > 0, "a new tile is mapped");
+            assert_eq!(v, 1, "the mapping reserves its fence point");
+            assert_eq!(s.signalled, 0, "mapping does not immediately enqueue a signal");
+            s.flush_fence().unwrap();
+            assert_eq!(s.signalled, v);
 
             // decommitted: parked, still mapped, nothing sent to the GPU
             s.decommit_range(base, TILE);
@@ -2246,8 +2323,11 @@ mod tests {
             assert!(s.parked.is_empty());
             assert_eq!(s.mapped[&(base + TILE)].pool, tile);
             assert!(!s.mapped.contains_key(&base));
+            assert_eq!(s.value, v + 1, "unmap and remap share the next fence point");
+            assert_eq!(s.signalled, v, "there is no signal until the next flush");
 
-            s.wait_for(s.value);
+            s.flush_fence().unwrap();
+            s.wait_for(s.value, SPARSE_WAIT_MS).unwrap();
             drop(s);
             assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
         }

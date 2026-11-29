@@ -26,7 +26,7 @@ fn the_sparse_state_is_replaced_outside_its_lock() {
         // the state's own)
         let (va, len) = sparse::alloc(0x1_0000, 0x1_0000).expect("a sparse block");
         std::ptr::write_bytes(va as *mut u8, 0x5A, len);
-        sparse::readback_now(va, len);
+        sparse::readback_now(va, len).unwrap();
         // set up again, as two first `real::init` calls at once do
         let dev = real::device_raw() as usize;
         let (done, wait) = std::sync::mpsc::channel();

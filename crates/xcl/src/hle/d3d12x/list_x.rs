@@ -1977,7 +1977,9 @@ pub(super) unsafe fn readback_sparse_writes(queue: *mut c_void, lists: &[*mut c_
         return;
     }
     if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
-        super::sparse::readback_after_execute(q, &ranges);
+        if let Err(error) = super::sparse::readback_after_execute(q, &ranges) {
+            real::stop_failed_submission(format!("D3D12.X: sparse readback after queue {queue:p} submitted: {error}"));
+        }
     }
 }
 
@@ -3047,7 +3049,9 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     super::title_textures::list_reset(this as usize);
     if !sparse_writes.is_empty() {
         if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&q_raw) {
-            super::sparse::readback_after_execute(q, &sparse_writes);
+            if let Err(error) = super::sparse::readback_after_execute(q, &sparse_writes) {
+                real::stop_failed_submission(format!("D3D12.X: sparse readback after queue {q_raw:p} submitted: {error}"));
+            }
         }
     }
     if !cpu_writes.is_empty() {

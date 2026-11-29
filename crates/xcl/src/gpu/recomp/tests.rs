@@ -3616,7 +3616,7 @@ fn gpu_sparse_vram_descriptors_buffers_and_xmem() {
         // a window the GPU has a copy of: what the shader stored comes back on request
         let gpu_wrote = || {
             if u.shadowed() {
-                crate::hle::d3d12x::sparse::readback_now(out_buf, 256);
+                crate::hle::d3d12x::sparse::readback_now(out_buf, 256).unwrap();
             }
         };
         gpu_wrote();
