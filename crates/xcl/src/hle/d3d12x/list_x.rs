@@ -17,7 +17,7 @@
 //! go to that window's buffer (`real::uma_window_buffer`), which is in COMMON between them.
 //! An index buffer at such an address is given to the PC as the window buffer's GPU address.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{transmute_copy, ManuallyDrop};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -89,7 +89,13 @@ unsafe fn list_type(list: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
     pc::<unsafe extern "system" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE>(list, PC_GET_TYPE)(list)
 }
 
-unsafe fn transition(list: *mut c_void, res: usize, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+/// The type of a list XCL keeps state for (`on_create`), without a call to the list; None for
+/// any other
+pub(super) fn tracked_list_type(list: *mut c_void) -> Option<D3D12_COMMAND_LIST_TYPE> {
+    LISTS.lock().unwrap().as_ref()?.get(&(list as usize))?.list_type
+}
+
+pub(super) unsafe fn transition(list: *mut c_void, res: usize, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
     let b = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -578,6 +584,7 @@ struct ListState {
     pending_waits: Vec<PendingWait>,
     /// bottom-of-pipe writes into memory the GPU does not see (`cpu_writes`)
     cpu_writes: Vec<super::cpu_writes::Write>,
+    stall_work: VecDeque<StallWork>,
     /// Dedicated 256-byte buffer holding the current predicate value (created lazily in COMMON state).
     pred_buf: Option<ID3D12Resource>,
     /// True while `pred_buf` is in `D3D12_RESOURCE_STATE_PREDICATION` on this open recording.
@@ -791,6 +798,7 @@ pub(super) fn clear_segment_state(list: usize) {
         s.clear_write64_signals();
         s.clear_waits();
         s.cpu_writes.clear();
+        s.stall_work.clear();
         s.predication = None;
         s.pred_in_state = false;
         s.bindings = Bindings::default();
@@ -1092,6 +1100,49 @@ static SYNC_GRAPH: Mutex<Option<SyncGraph>> = Mutex::new(None);
 static ARMED_GPU_WAITS: AtomicUsize = AtomicUsize::new(0);
 static SYNC_WATCHDOG_WAKE: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
 static QUEUE_IDS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+// Based on upstream xcl-dev/xcl#1983 (c4396e23). Also sampled when a bottom-of-pipe fence stalls.
+#[derive(Clone)]
+struct InternalWait {
+    what: &'static str,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+static INTERNAL_WAITS: Mutex<Option<HashMap<usize, Vec<InternalWait>>>> = Mutex::new(None);
+
+pub(super) fn trace_gpu_stall() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XCL_TRACE_GPU_STALL").is_ok_and(|v| v == "1"))
+}
+
+pub(super) fn note_internal_wait(queue: usize, what: &'static str, fence: &ID3D12Fence, value: u64) {
+    let mut tracked = INTERNAL_WAITS.lock().unwrap();
+    let waits = tracked.get_or_insert_with(HashMap::new).entry(queue).or_default();
+    waits.retain(|w| unsafe { w.fence.GetCompletedValue() } < w.value);
+    if unsafe { fence.GetCompletedValue() } < value {
+        waits.push(InternalWait { what, fence: fence.clone(), value });
+    }
+}
+
+fn internal_waits_summary() -> String {
+    let snapshot = INTERNAL_WAITS.lock().unwrap().clone().unwrap_or_default();
+    let mut parts = Vec::new();
+    for (queue, waits) in snapshot {
+        for wait in waits {
+            let done = unsafe { wait.fence.GetCompletedValue() };
+            if done < wait.value {
+                parts.push(format!("q{} ({queue:#x}): {} fence {:p} needs {:#x}, done {done:#x}", queue_id(queue), wait.what, wait.fence.as_raw(), wait.value));
+            }
+        }
+    }
+    if parts.is_empty() { "none".into() } else { parts.join(", ") }
+}
+
+pub(super) fn log_gpu_stall(queue: usize) {
+    crate::xlog_warn!("D3D12.X: bottom-of-pipe producer q{} ({queue:#x}) stalled; XCL queue waits: {}", queue_id(queue), internal_waits_summary());
+    crate::xlog_warn!("D3D12.X: pending title fences during bottom-of-pipe stall: {}", super::fence_x::pending_summary());
+}
 
 fn queue_id(q: usize) -> usize {
     let mut g = QUEUE_IDS.lock().unwrap();
@@ -1454,6 +1505,9 @@ fn wake_sync_watchdog() {
             }
             if had_expired {
                 crate::xlog_warn!("D3D12.X: pending title ID3D12Fences during GPU wait timeout: {}", super::fence_x::pending_summary());
+                if trace_gpu_stall() {
+                    crate::xlog_warn!("D3D12.X: XCL queue waits during GPU wait timeout: {}", internal_waits_summary());
+                }
             }
         });
         pair
@@ -1904,6 +1958,45 @@ pub(super) unsafe fn readback_sparse_writes(queue: *mut c_void, lists: &[*mut c_
     }
 }
 
+#[derive(Debug)]
+struct StallWork {
+    kind: &'static str,
+    pso: usize,
+    parameters: [u64; 3],
+}
+
+/// Keep recent recorded operations per list; the submission takes a snapshot before list reuse.
+pub(super) fn note_stall_work(list: *mut c_void, kind: &'static str, pso: usize, parameters: [u64; 3]) {
+    if !trace_gpu_stall() {
+        return;
+    }
+    if let Some(state) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+        if state.stall_work.len() == 16 {
+            state.stall_work.pop_front();
+        }
+        state.stall_work.push_back(StallWork { kind, pso, parameters });
+    }
+}
+
+fn stall_lists(lists: &[*mut c_void]) -> Vec<String> {
+    if !trace_gpu_stall() {
+        return Vec::new();
+    }
+    let g = LISTS.lock().unwrap();
+    let mut trace = Vec::new();
+    for &list in lists.iter().rev().take(24).rev() {
+        let Some(state) = g.as_ref().and_then(|m| m.get(&(list as usize))) else {
+            trace.push(format!("list {list:p} (untracked)"));
+            continue;
+        };
+        let work: Vec<_> = state.stall_work.iter().map(|w| {
+            format!("{} pso={:#x} params={:x?}", w.kind, w.pso, w.parameters)
+        }).collect();
+        trace.push(format!("list {list:p} type={:?} last PSO={:#x}; {}", state.list_type, state.bound_pso, work.join(", ")));
+    }
+    trace
+}
+
 /// After `lists` went to `queue`: their writes into memory the GPU does not see (`cpu_writes`).
 pub(super) unsafe fn cpu_writes_after(queue: *mut c_void, lists: &[*mut c_void]) {
     let writes: Vec<super::cpu_writes::Write> = {
@@ -1911,7 +2004,9 @@ pub(super) unsafe fn cpu_writes_after(queue: *mut c_void, lists: &[*mut c_void])
         let Some(m) = g.as_ref() else { return };
         lists.iter().filter_map(|&l| m.get(&(l as usize))).flat_map(|s| s.cpu_writes.iter().cloned()).collect()
     };
-    super::cpu_writes::after(queue, writes);
+    if !writes.is_empty() {
+        super::cpu_writes::after(queue, writes, stall_lists(lists));
+    }
 }
 
 /// Submit `lists` through `submit`, splitting the batch before any list whose `Wait32/64BitValueX`
@@ -3085,7 +3180,9 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             super::sparse::readback_after_execute(q, &sparse_writes);
         }
     }
-    super::cpu_writes::after(q_raw, cpu_writes);
+    if !cpu_writes.is_empty() {
+        super::cpu_writes::after(q_raw, cpu_writes, stall_lists(&one));
+    }
 
     let target = if let Some((primary, _, reclaimed)) = kickoff_split {
         let (ended_early, pred_buf_obj, bindings_copy) = {
@@ -3116,6 +3213,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             s.clear_write64_signals();
             s.clear_waits();
             s.cpu_writes.clear();
+            s.stall_work.clear();
             s.bindings = bindings_copy;
         }
         primary
@@ -3700,15 +3798,17 @@ const PC_IA_SET_VERTEX_BUFFERS: usize = 44;
 /// the title's (its memory: the GPU address of that memory for the PC)
 pub(super) unsafe extern "system" fn ia_set_vertex_buffers_x(this: *mut c_void, start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
     let f = pc::<unsafe extern "system" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(this, PC_IA_SET_VERTEX_BUFFERS);
-    if views.is_null() || n == 0 {
-        if views.is_null() && n != 0 {
-            with_bindings(this, |b| {
-                for slot in start..start + n {
-                    b.vertex_buffers.remove(&slot);
-                    b.vertex_titles.remove(&slot);
-                }
-            });
-        }
+    if n == 0 {
+        return f(this, start, n, views);
+    }
+    let Some(end) = start.checked_add(n).filter(|&end| end <= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) else { return };
+    if views.is_null() {
+        with_bindings(this, |b| {
+            for slot in start..end {
+                b.vertex_buffers.remove(&slot);
+                b.vertex_titles.remove(&slot);
+            }
+        });
         return f(this, start, n, views);
     }
     let v: Vec<D3D12_VERTEX_BUFFER_VIEW> = (0..n as usize)
@@ -3861,6 +3961,7 @@ pub unsafe extern "system" fn reset_x(this: *mut c_void, alloc: usize, pso: usiz
         s.clear_write64_signals();
         s.clear_waits();
         s.cpu_writes.clear();
+        s.stall_work.clear();
         s.predication = None;
         s.pred_in_state = false;
         s.bindings = Bindings::default();
@@ -4330,6 +4431,33 @@ pub(super) unsafe extern "system" fn resolve_query_data_x(this: *mut c_void, hea
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn stalled_queue_summary_only_lists_incomplete_internal_waits() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            }
+            let fence: ID3D12Fence = dev.unwrap().CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let queue = fence.as_raw() as usize;
+            note_internal_wait(queue, "test mapping", &fence, 3);
+            note_internal_wait(queue, "test upload", &fence, 4);
+            let summary = internal_waits_summary();
+            assert!(summary.contains("test mapping") && summary.contains("test upload"), "{summary}");
+
+            fence.Signal(3).unwrap();
+            let summary = internal_waits_summary();
+            assert!(!summary.contains("test mapping") && summary.contains("test upload"), "{summary}");
+
+            fence.Signal(4).unwrap();
+            assert!(!internal_waits_summary().contains("test upload"));
+            INTERNAL_WAITS.lock().unwrap().as_mut().unwrap().remove(&queue);
+        }
+    }
 
     static RESET_TEST_HR: AtomicU32 = AtomicU32::new(0);
     static RESET_TEST_REPLACEMENT_VT: AtomicU64 = AtomicU64::new(0);

@@ -1,10 +1,29 @@
 # XCL Mac Native — Apple Silicon & macOS Compatibility Layer for Xbox Series X|S
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/dYuNEsQMQ)
+[![Latest Release](https://img.shields.io/badge/Release-Stage%206.4%20(Menu%20%26%20Intro)-blue?logo=github)](https://github.com/utkarshxdev/xcl-mac/releases/tag/v0.1.0-stage6.4-menu)
 [![Mac cross-build](https://github.com/utkarshxdev/xcl-mac/actions/workflows/mac-cross.yml/badge.svg?branch=main)](https://github.com/utkarshxdev/xcl-mac/actions/workflows/mac-cross.yml?query=branch%3Amain)
-[![Stage 6: Ingame 3D Rendering](https://img.shields.io/badge/Status-Stage%206%20(Ingame%203D)-success?logo=apple&color=34D399)](https://github.com/utkarshxdev/xcl-mac)
+[![Stage 6: Ingame 3D Rendering](https://img.shields.io/badge/Status-Stage%206%20(In--Game%20Presentation)-success?logo=apple&color=34D399)](https://github.com/utkarshxdev/xcl-mac)
 [![License: GPL-2.0](https://img.shields.io/badge/License-GPL%202.0-blue.svg)](LICENSE)
 [![Platform: macOS](https://img.shields.io/badge/Platform-macOS%20%7C%20Apple%20Silicon-black?logo=apple)](https://github.com/utkarshxdev/xcl-mac)
+
+<p align="center">
+  <img src="docs/media/gtavi_intro_preview.gif" alt="Grand Theft Auto VI running on Apple Silicon via XCL Mac Native" width="720">
+</p>
+<p align="center">
+  <b>Grand Theft Auto VI</b> running natively on Apple Silicon via <b>XCL Mac Native</b> under CrossOver & Apple D3DMetal (30.0 FPS locked presentation & intro sequence).
+</p>
+
+<p align="center">
+  <img src="docs/media/gtavi_splash_mural.jpg" width="32%" alt="GTA VI Splash Mural in XCL Window">
+  <img src="docs/media/gtavi_finish_setup.jpg" width="32%" alt="GTA VI Finish Setup UI at 30 FPS">
+  <img src="docs/media/gtavi_legal_policies.jpg" width="32%" alt="GTA VI Legal Terms & Policies Screen">
+</p>
+<p align="center">
+  🎬 <b><a href="docs/media/gtavi_on_mac_demo.mp4">Watch Full 70-Second High-Resolution Gameplay Capture (MP4)</a></b>
+</p>
+
+---
 
 **XCL Mac Native** (`utkarshxdev/xcl-mac`) is the dedicated, production-ready macOS and Apple Silicon distribution of [XCL](https://github.com/ivall/xcl) — the Xbox Series X|S (GDK) compatibility layer. 
 
@@ -55,17 +74,22 @@ All Mac-specific subsystems are strictly gated behind `crate::util::mac_host()` 
 ### 2. Apple D3DMetal & MetalFX Integration
 - **COM Vtable Prefix Mirroring (`PREFIX = 16`):** D3DMetal retrieves internal Metal encoders at negative offsets (`ext - 16`). Extended COM vtables mirror 16 prefix header words to guarantee reliable dispatch without memory corruption.
 - **Dual-Source Blending Stand-Ins:** Implements `SV_Target0` + `SV_Target1` stand-in pixel shaders (PR [#666](https://github.com/ivall/xcl/pull/666)), preventing D3DMetal pipeline creation rejections.
+- **Command-List Creation:** Device slot 73 distinguishes shader-cache sessions by their explicit interface IDs. On Mac hosts, console-only command-list IDs are translated to the standard PC graphics command-list interface.
 - **Depth-Only Format Mapping:** Automatically converts unsupported D3D12 depth-stencil views into compliant depth-only formats under D3DMetal.
+- **Mesh Shader Pipelines:** XCL translates console mesh shaders supplied in the amplification slot and splits large mesh outputs to fit D3D12 limits.
+- **Ray Traversal:** Rays miss when the acceleration-structure descriptor is empty.
 - **Compute Blob Memory Budget Charging:** Eliminates redundant cache eviction churn in `keep_compute_blob`, charging budget only on vacant entries.
 
 ### 3. Unified Memory Architecture (UMA) Fast Paths
 - **UMA Video Memory Shadowing (`Uma::shadowed`):** Emulates console shared memory without requiring `OpenExistingHeapFromAddress` (unsupported by Wine), enabling high-speed zero-copy CPU-to-GPU data flow.
 - **Command Queue #31 GPU View Page Mappings:** Routes console GPU view page tables directly into host memory.
-- **Content-Based Texture Polling (`poll_unwatched`):** Evaluates texture content changes via fast 64-bit hashing when write-watch is unavailable.
-- **Unchanged Texture Upload Skip (`XCL_TEXTURE_SKIP_UNCHANGED=1`):** Skips redundant GPU buffer re-uploads, saving precious PCIe/UMA bandwidth.
+- **Content-Based Texture Polling (`poll_unwatched`):** Detects CPU texture changes when write-watch is unavailable. Polling and overlap handling validate Mac texture references under the release guard, including resources outside Wine's memory map.
+- **Texture Uploads on Mac:** Keep `XCL_TEXTURE_SKIP_UNCHANGED=0` or leave it unset. Enabling the shortcut has produced blank frames on D3DMetal.
 
 ### 4. Wine & CrossOver Stability
+- **XGameRuntime fallback** uses XCL's built-in async and accessibility APIs if the host runtime cannot initialize or provide its XAsync interface. That backend choice stays in place for the lifetime of the process.
 - **Isolated DXC Thread Heaps (`own_heaps`):** Allocates private heap spaces for parallel DXC shader compilation threads, eliminating concurrency crashes in Wine's memory manager.
+- **DirectStorage:** Decodes BC1, BC3, BC4, BC5, BC6H, and BC7 requests using the upstream XCL decoder. Queues created with `AutoSubmitDisabled` wait for the title to submit their requests and block producers when the queue is full.
 - **Default Network Isolation (`netoff.rs`, `XCL_NETWORK=0`):** Stubs out telemetry, loopback pinging, and external socket hangs, ensuring seamless offline game startups.
 
 ---
@@ -92,21 +116,26 @@ All Mac-specific subsystems are strictly gated behind `crate::util::mac_host()` 
 5. **D3D12 Agility SDK:** Place `D3D12Core.dll` into a `D3D12\` folder next to `xcl.exe` or configure `XCL_D3D12_DIR`.
 
 ### Pre-Built Binaries
-Download the latest `xcl-mac-wine-x86_64` build directly from the **[GitHub Actions Releases](https://github.com/utkarshxdev/xcl-mac/actions/workflows/mac-cross.yml)**.
+- **Latest Verified Release (Stage 6.4 — Menu & Intro, Pre-Series S):**  
+  👉 **[Download `xcl-mac-stage6.4-menu.zip`](https://github.com/utkarshxdev/xcl-mac/releases/download/v0.1.0-stage6.4-menu/xcl-mac-stage6.4-menu.zip)** *(includes `xcl.exe`, `dxcompiler.dll`, `dxil.dll` — SHA-256: `d0cf51561411a8ebb83c66b043174ebc56226dc6df5ddae33463720a24263f23`)*
+- **Experimental Series S / Multi-Plane Pre-release (Run 15):**  
+  👉 **[Download `xcl-run15-window-checked.zip`](https://github.com/utkarshxdev/xcl-mac/releases/download/v0.1.0-stage6.4-run15-planes/xcl-run15-window-checked.zip)** *(includes `xcl.exe`, `dxcompiler.dll`, `dxil.dll` — SHA-256: `4ed9133051d74df5e30bc1be9c81d80773e5122711eaf743c72430dc32fc6d97`)*
+- View all releases and changelogs on the **[GitHub Releases Page](https://github.com/utkarshxdev/xcl-mac/releases)**.
+- Automated CI builds are available on the **[GitHub Actions Workflows](https://github.com/utkarshxdev/xcl-mac/actions/workflows/mac-cross.yml)**.
 
 ### Launch Command
 Launch your title through your Wine environment with the recommended Mac environment flags:
 
 ```bash
 # Recommended launch command inside your bottle:
-env XCL_TEXTURE_SKIP_UNCHANGED=1 XCL_NETWORK=0 wine64 xcl.exe run "C:\Games\YourTitle"
+env XCL_TEXTURE_SKIP_UNCHANGED=0 XCL_NETWORK=0 wine64 xcl.exe run "C:\Games\YourTitle"
 ```
 
 ### Environment Variable Reference
 
 | Variable | Default (Mac) | Default (Win) | Purpose |
 | :--- | :---: | :---: | :--- |
-| `XCL_TEXTURE_SKIP_UNCHANGED` | `1` | `0` | Re-presents textures without re-uploading unchanged memory |
+| `XCL_TEXTURE_SKIP_UNCHANGED` | `0` | `1` | Skips repeat uploads when a texture's memory matches its last upload |
 | `XCL_NETWORK` | `0` (Off) | `1` (On) | Isolates GDK telemetry to offline stubs (prevents hangs) |
 | `XCL_DXC_HEAP` | `1` (On) | `0` (Off) | Gives each DXC compilation worker an isolated thread heap |
 | `XCL_MASKED_STORES` | `1` (On) | `0` (Off) | Rewrites AVX masked stores to safe Rosetta 2 helper calls |
@@ -114,6 +143,8 @@ env XCL_TEXTURE_SKIP_UNCHANGED=1 XCL_NETWORK=0 wine64 xcl.exe run "C:\Games\Your
 | `XCL_COHERENT_HEAPS` | `0` (Off) | `1` (On) | Avoids write-watch page protection traps on coherent heaps |
 | `XCL_WATCHDOG_BYPASS` | Off | — | Enables recovery for recognized watchdog sites. Unknown traps still follow normal exception handling. |
 | `XCL_DSTORAGE_BCPACK_ACCEPT` | Off | — | Set to `1` to complete eligible BCPack requests with solid placeholder blocks. Texture decompression is required for the original pixels. |
+| `XCL_TRACE_GPU_STALL` | Off | `1` | Logs command lists, recent dispatches and pipeline IDs when a bottom-of-pipe fence stalls |
+| `XCL_PRESENT_PLANE` | `0` | `0` | Set to `1` to try the second PresentX plane. The log shows the requested and active planes and whether the resources can be presented. |
 | `XCL_FRAME_DUMP` | `0` | `0` | Dumps every Nth presented frame to disk with luminance telemetry |
 | `XCL_FRAME_DUMP_FROM` | `0` | `0` | Delays frame sampling until frame index N is reached |
 
@@ -150,7 +181,7 @@ cargo build --release --locked --target x86_64-pc-windows-gnullvm -p xcl
 
 ## 🧪 Subsystem Verification
 
-We provide an automated verification suite that audits all 22 Mac-native architectural subsystems:
+We provide an automated verification suite that audits all 39 Mac-native architectural subsystems:
 
 ```bash
 ./scripts/verify_mac_build.sh
@@ -166,24 +197,41 @@ Checking: Stand-in PS dual-source blending (SV_Target0 + SV_Target1)   [PASS]
 Checking: D3DMetal shader refusal host fallback (refused_on_mac_host)  [PASS]
 Checking: Compute blob cache charging fix (insert_compute_blob)        [PASS]
 Checking: Rosetta missing AMD instruction handlers (CLZERO, INSERTQ)   [PASS]
-Checking: Rosetta AVX masked store decoder module (maskmov.rs)         [PASS]
-Checking: Rosetta masked store fault helper patching                   [PASS]
+Checking: Rosetta AVX masked store decoder module (crates/xcl/src/maskmov.rs) [PASS]
+Checking: Rosetta masked store fault helper patching (replace_masked_stores) [PASS]
 Checking: Rosetta CPU detection (util::rosetta)                        [PASS]
-Checking: UMA Shadowed fallback implementation                         [PASS]
+Checking: UMA Shadowed fallback implementation (OpenExistingHeapFromAddress) [PASS]
 Checking: UMA note_copy_into for readback buffers                      [PASS]
-Checking: GPU-visible fallback write-watch disable                     [PASS]
+Checking: GPU-visible fallback write-watch disable (XCL_WATCHED_FALLBACK) [PASS]
 Checking: Command queue #31 GPU view page mappings (gpu_views)         [PASS]
 Checking: Unwatched title textures content comparison (poll_unwatched) [PASS]
-Checking: Unchanged title texture upload skip override                 [PASS]
+Checking: Unchanged title texture upload skip override (XCL_TEXTURE_SKIP_UNCHANGED) [PASS]
 Checking: CopyMemoryToMemoryX CPU fallback for non-UMA ranges          [PASS]
-Checking: D3DMetal depth-only format mapping                           [PASS]
+Checking: D3DMetal depth-only format mapping (pc_depth_view_format)    [PASS]
 Checking: Mac host utility detection (util::mac_host)                  [PASS]
 Checking: Wine isolated thread heap for DXC (own_heaps)                [PASS]
 Checking: Network isolation default off (netoff)                       [PASS]
 Checking: 16 MiB title stacks under Wine                               [PASS]
+Checking: Sparse buffer lock safety (try_lock in forget_buffer)        [PASS]
+Checking: World-load watchdog & fatal crash bypass at 0x23cf683        [PASS]
+Checking: DirectStorage BCPack acceptance (XCL_DSTORAGE_BCPACK_ACCEPT) [PASS]
+Checking: Mesh root-argument layout (user_data_ms, inline_ms)          [PASS]
+Checking: Mesh companion DISPATCH signature creation                   [PASS]
+Checking: Real D3D12 DispatchMesh hooking (slot 127 / newer 129)       [PASS]
+Checking: GPU-side root-changing ExecuteIndirect repack                [PASS]
+Checking: Two-pass DispatchMesh & ExecuteIndirect execution harness    [PASS]
 Checking: Mac cross-build CI workflow (.github/workflows/mac-cross.yml) [PASS]
+Checking: CreateShaderCacheSession translation layer fallback          [PASS]
+Checking: Pointer alignment guard in is_adopted (align_of::<usize>)    [PASS]
+Checking: Heap mirroring and bounded root SRVs                         [PASS]
+Checking: Lock-free atomic pipeline building accounting (pso_async::counts) [PASS]
+Checking: XUserCompare 64-bit pointer overflow prevention              [PASS]
+Checking: XAsyncGetResult zero-used out parameter preservation         [PASS]
+Checking: GetModuleFileName ERROR_INSUFFICIENT_BUFFER on size 0        [PASS]
+Checking: Vertex buffer slot unbind & purge on null/zero views         [PASS]
+Checking: QueryInterface wrapper interface vtable release dispatch     [PASS]
 ======================================================================
-Verification Summary: 22 Passed, 0 Failed
+Verification Summary: 39 Passed, 0 Failed
 ======================================================================
 Status: Verification SUCCESSFUL! All Mac host subsystems present.
 ```

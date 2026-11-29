@@ -46,23 +46,107 @@ static HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static PRESENTX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PRESENTX_LOCK: Mutex<()> = Mutex::new(());
 
-/// command queue #30 PresentX(planeCount, planes, parameters): plane 0's first resource is
-/// the frame; S_OK always (a console present does not fail for the title).
+pub const RETAIL_PLANE_STRIDE: usize = 72;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PlaneConfigState {
+    plane_count: u32,
+    stride: usize,
+    requested_plane: usize,
+    active_plane: usize,
+    /// planes composed (0: one plane shown)
+    composed: usize,
+    width: u32,
+    height: u32,
+    format: i32,
+}
+
+static LAST_PLANE_CONFIG: Mutex<Option<PlaneConfigState>> = Mutex::new(None);
+
+/// `XCL_PRESENT_PLANE=n`: the plane to show alone; unset or not a number: none (two planes or
+/// more are composed – `present_x_frame`).
+fn requested_plane_index() -> Option<usize> {
+    std::env::var("XCL_PRESENT_PLANE").ok().and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// The plane shown: the one asked for when the title presents that many, else plane 0.
+fn selected_plane_index(requested: usize, plane_count: u32) -> usize {
+    if requested < plane_count as usize { requested } else { 0 }
+}
+
+pub unsafe fn parse_plane(planes: *const u8, plane_index: usize, stride: usize) -> Option<(u64, usize)> {
+    if planes.is_null() {
+        return None;
+    }
+    let p = planes.add(plane_index * stride);
+    if !crate::gpu::shader::readable(p as usize, 0x18) {
+        return None;
+    }
+    let token = (p as *const u64).read_unaligned();
+    let count = (p.add(8) as *const u32).read_unaligned();
+    let list = (p.add(0x10) as *const usize).read_unaligned();
+    let res = if count > 0 && crate::gpu::shader::readable(list, 8) {
+        (list as *const usize).read_unaligned()
+    } else {
+        0
+    };
+    Some((token, res))
+}
+
+unsafe fn check_resource_desc_slot(res: usize) -> Result<(), &'static str> {
+    use crate::gpu::shader::readable;
+
+    if res == 0 {
+        return Err("no resource");
+    }
+    if res % std::mem::align_of::<usize>() != 0 {
+        return Err("resource pointer is misaligned");
+    }
+    // D3DMetal may put the object on a native heap even when its original vtable is in a PE
+    // module. Use the same guarded read and XCL vtable check as the texture refresh path.
+    let readable_object = readable(res, 8)
+        || (crate::util::mac_host() && super::real::is_adopted_mac_texture(res as *mut c_void));
+    if !readable_object {
+        return Err("resource pointer is unreadable");
+    }
+    let vtable = *(res as *const usize);
+    const GET_DESC_SLOT: usize = 10;
+    const VTABLE_MIN_READABLE: usize = (GET_DESC_SLOT + 1) * std::mem::size_of::<usize>();
+    if vtable % std::mem::align_of::<usize>() != 0 || !readable(vtable, VTABLE_MIN_READABLE) {
+        return Err("resource vtable is misaligned or unreadable");
+    }
+    let get_desc = *((vtable as *const usize).add(GET_DESC_SLOT));
+    // x64 code entry points need no pointer-size alignment.
+    if !readable(get_desc, 1) {
+        return Err("GetDesc entry is null or unreadable");
+    }
+    Ok(())
+}
+
+unsafe fn get_resource_desc(res: usize) -> Result<D3D12_RESOURCE_DESC, &'static str> {
+    check_resource_desc_slot(res)?;
+    let raw = res as *mut c_void;
+    let r = ID3D12Resource::from_raw_borrowed(&raw).ok_or("no resource")?;
+    Ok(r.GetDesc())
+}
+
+/// Command queue #30 PresentX(planeCount, planes, parameters). The planes composed, or the
+/// selected plane's first resource, are the frame; every plane's token is flipped. Always
+/// returns S_OK.
 pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, planes: *const u8, _params: *const u8) -> i32 {
     let _xcl_api = crate::waitwatch::api("present::present_x");
     if plane_count == 0 || planes.is_null() || !crate::gpu::shader::readable(planes as usize, 0x18) {
         return 0;
     }
-    let token = (planes as *const u64).read_unaligned();
-    let _present = PRESENTX_LOCK.lock().unwrap();
-    present_x_frame(queue, plane_count, planes);
-    // The title can use flip statistics to decide when to reuse its buffer.
-    // Queue our copy before reporting the flip.
-    super::frame::mark_flipped(token);
+    let _present = PRESENTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tokens = present_x_frame(queue, plane_count, planes);
+    for token in tokens {
+        super::frame::mark_flipped(token);
+    }
     0
 }
 
-unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u8) {
+unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u8) -> Vec<u64> {
     let frames = BOUNDARIES.fetch_add(1, Ordering::Relaxed) + 1;
     if frames % 300 == 0 {
         // the title's frame rate, for comparing runs (every 300 frames)
@@ -95,26 +179,117 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
             }
         }
     }
+
     // `XCL_PRESENT_PLANE=n`: show plane n alone (what each plane holds); otherwise two planes or
-    // more are composed as the console's display does
-    let pick = std::env::var("XCL_PRESENT_PLANE").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    // more are composed as the console's display does. A plane asked for that has no resource or
+    // one a swap chain cannot show falls back to plane 0.
+    let pick = requested_plane_index();
+    let requested_plane = pick.unwrap_or(0);
+    let chosen_plane = selected_plane_index(requested_plane, plane_count);
+    let stride = RETAIL_PLANE_STRIDE;
     let composed = if pick.is_none() && plane_count > 1 && enabled() { compose_planes(planes, plane_count) } else { Vec::new() };
-    let shown = pick.filter(|&i| i < plane_count).unwrap_or(0);
-    let planes = planes.add(shown as usize * PLANE_STRIDE);
-    if !crate::gpu::shader::readable(planes as usize, 0x18) {
-        return;
+
+    let mut tokens = Vec::with_capacity(plane_count as usize);
+    for i in 0..plane_count as usize {
+        let p = planes.add(i * stride);
+        if crate::gpu::shader::readable(p as usize, 8) {
+            let token = (p as *const u64).read_unaligned();
+            if token != 0 && !tokens.contains(&token) {
+                tokens.push(token);
+            }
+        }
     }
-    let count = (planes.add(8) as *const u32).read_unaligned();
-    let list = (planes.add(0x10) as *const usize).read_unaligned();
-    if count == 0 || !crate::gpu::shader::readable(list, 8) || !enabled() {
-        return;
+    if tokens.is_empty() && crate::gpu::shader::readable(planes as usize, 8) {
+        let token = (planes as *const u64).read_unaligned();
+        if token != 0 {
+            tokens.push(token);
+        }
     }
-    let res = (list as *const usize).read_unaligned();
-    if res == 0 {
-        return;
+
+    let mut chosen_res = 0;
+    let mut active_plane = chosen_plane;
+    if let Some((_, r)) = parse_plane(planes, chosen_plane, stride) {
+        if r != 0 {
+            chosen_res = r;
+        }
     }
+    if (chosen_res == 0 || (chosen_plane != 0 && backbuffer_like(chosen_res).is_none())) && chosen_plane != 0 {
+        if let Some((_, r)) = parse_plane(planes, 0, stride) {
+            if r != 0 {
+                chosen_res = r;
+                active_plane = 0;
+            }
+        }
+    }
+
+    let active_desc = get_resource_desc(chosen_res);
+    let (width, height, format) = active_desc
+        .as_ref()
+        .map(|d| (d.Width as u32, d.Height, d.Format.0))
+        .unwrap_or_default();
+
+    let config = PlaneConfigState {
+        plane_count,
+        stride,
+        requested_plane,
+        active_plane,
+        composed: composed.len(),
+        width,
+        height,
+        format,
+    };
+    let config_changed = {
+        let mut last = LAST_PLANE_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != Some(config) {
+            *last = Some(config);
+            true
+        } else {
+            false
+        }
+    };
+    if config_changed {
+        crate::xlog_info!(
+            "D3D12.X: PresentX plane configuration change: count={plane_count}, stride={stride}, requested_plane={requested_plane}, active_plane={active_plane}, composed={}, width={width}, height={height}, format={format}, presentation_enabled={}",
+            composed.len(),
+            enabled()
+        );
+        for i in 0..plane_count as usize {
+            let p = planes.add(i * stride);
+            if crate::gpu::shader::readable(p as usize, 0x18) {
+                let tok = (p as *const u64).read_unaligned();
+                let cnt = (p.add(8) as *const u32).read_unaligned();
+                let lst = (p.add(0x10) as *const usize).read_unaligned();
+                let r_i = if cnt > 0 && crate::gpu::shader::readable(lst, 8) {
+                    (lst as *const usize).read_unaligned()
+                } else {
+                    0
+                };
+                match get_resource_desc(r_i) {
+                    Ok(d) => crate::xlog_info!(
+                        "D3D12.X: Plane {i}: token={tok:#x}, count={cnt}, resource={r_i:#x}, {}x{}, dimension={}, layers={}, format={}, samples={}, presentable={}",
+                        d.Width, d.Height, d.Dimension.0, d.DepthOrArraySize, d.Format.0, d.SampleDesc.Count, is_backbuffer_desc(&d)
+                    ),
+                    Err(reason) => crate::xlog_info!(
+                        "D3D12.X: Plane {i}: token={tok:#x}, count={cnt}, resource={r_i:#x}, descriptor unavailable ({reason})"
+                    ),
+                }
+            }
+        }
+        // A single-plane caller only needs to supply the fields through the resource list.
+        let n = if plane_count == 1 { 3 } else { (stride / 8) * plane_count as usize };
+        let words: Vec<u64> = (0..n)
+            .take_while(|&k| crate::gpu::shader::readable((planes as usize) + 8 * k, 8))
+            .map(|k| (planes as *const u64).add(k).read_unaligned())
+            .collect();
+        crate::xlog_info!("D3D12.X: PresentX raw plane words: {words:x?}");
+    }
+
+    if active_desc.is_err() || !enabled() {
+        return tokens;
+    }
+    let res = chosen_res;
     {
-        let mut p = PRESENTED.lock().unwrap();
+        let mut p = PRESENTED.lock().unwrap_or_else(|e| e.into_inner());
         for r in std::iter::once(res).chain(composed.iter().map(|c| c.res.as_raw() as usize)) {
             if !p.contains(&r) {
                 p.push(r);
@@ -143,10 +318,11 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
                 v.sort_by_key(|(_, u)| std::cmp::Reverse(u[0] + u[1] + u[2]));
                 v.iter().take(6).map(|(k, u)| format!("{k:#x}: rt {} uav {} copy {} clear {}", u[0], u[1], u[2], u[3])).collect()
             };
-            crate::xlog_info!("frame trace: PresentX #{n} of {res:#x} {:?} – rt binds {}, UAV views {}, copy destination {}, clears {}; most used: {}", d, u[0], u[1], u[2], u[3], busiest.join("; "));
+            crate::xlog_info!("frame trace: PresentX #{n} plane {active_plane} of {res:#x} {:?} – rt binds {}, UAV views {}, copy destination {}, clears {}; most used: {}", d, u[0], u[1], u[2], u[3], busiest.join("; "));
         }
     }
     present_now(Duration::ZERO, Some((queue as usize, res)), composed);
+    tokens
 }
 
 /// The planes of a PresentX to compose (`compose`): each plane's first resource with its source
@@ -185,7 +361,7 @@ unsafe fn compose_planes(planes: *const u8, plane_count: u32) -> Vec<super::comp
 
 /// Bytes of one PresentX plane as GTA VI lays them out (token, resource count, resources, source
 /// rects, destination placement, color space, flags, …) – its two planes sit 0x48 apart.
-const PLANE_STRIDE: usize = 0x48;
+const PLANE_STRIDE: usize = RETAIL_PLANE_STRIDE;
 
 /// One plane, for the log: its resources (size, format), source rect, destination placement,
 /// color space and flags.
@@ -341,16 +517,16 @@ pub fn swap_format(f: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 unsafe fn backbuffer_like(res: usize) -> Option<D3D12_RESOURCE_DESC> {
-    let raw = res as *mut c_void;
-    let r = ID3D12Resource::from_raw_borrowed(&raw)?;
-    let d = r.GetDesc();
-    let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    get_resource_desc(res).ok().filter(is_backbuffer_desc)
+}
+
+fn is_backbuffer_desc(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && d.Width >= 640
         && d.Height >= 360
         && d.DepthOrArraySize == 1
         && d.SampleDesc.Count == 1
-        && swap_format(d.Format).is_some();
-    ok.then_some(d)
+        && swap_format(d.Format).is_some()
 }
 
 /// queues the title submitted work to (AddRef'd: they stay valid for `drain`)
@@ -529,7 +705,13 @@ unsafe fn show_compiling(hwnd: HWND) {
 
 fn window_thread() {
     unsafe {
-        let Ok(inst) = GetModuleHandleW(PCWSTR::null()) else { return };
+        let inst = match GetModuleHandleW(PCWSTR::null()) {
+            Ok(inst) => inst,
+            Err(err) => {
+                crate::xlog_error!("present: GetModuleHandleW for XCL window: {err}");
+                return;
+            }
+        };
         let class = windows::core::w!("XCLGameWindow");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -559,9 +741,12 @@ fn window_thread() {
             Some(inst.into()),
             None,
         );
-        let Ok(hwnd) = hwnd else {
-            crate::xlog_error!("could not create the XCL window");
-            return;
+        let hwnd = match hwnd {
+            Ok(hwnd) => hwnd,
+            Err(err) => {
+                crate::xlog_error!("present: CreateWindowExW for XCL window: {err}");
+                return;
+            }
         };
         if crate::hle::kbm::background() {
             // shown behind the program in front, without becoming the active window
@@ -622,11 +807,15 @@ unsafe fn window_position(setting: &str, w: i32, h: i32) -> (i32, i32) {
 fn ensure_window() -> Option<HWND> {
     static START: Once = Once::new();
     START.call_once(|| {
-        let _ = std::thread::Builder::new().name("xcl-window".into()).spawn(window_thread);
+        if let Err(err) = std::thread::Builder::new().name("xcl-window".into()).spawn(window_thread) {
+            crate::xlog_error!("present: could not start the XCL window thread: {err}");
+        }
     });
     let t0 = Instant::now();
     while HWND_RAW.load(Ordering::Acquire) == 0 {
         if t0.elapsed() > Duration::from_secs(3) {
+            static LOG_TIMEOUT: Once = Once::new();
+            LOG_TIMEOUT.call_once(|| crate::xlog_warn!("present: XCL window was not ready after 3 seconds"));
             return None;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -691,15 +880,18 @@ unsafe fn transition(res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after:
     }
 }
 
-unsafe fn new_presenter(queue: usize) -> Option<Presenter> {
+unsafe fn new_presenter(queue: usize) -> Result<Presenter, String> {
     let dev_raw = super::real::device_raw();
-    let dev = ID3D12Device::from_raw_borrowed(&dev_raw)?;
-    let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-    let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).ok()?;
-    list.Close().ok()?;
-    let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-    let event = CreateEventW(None, false, false, None).ok()?;
-    Some(Presenter {
+    let dev = ID3D12Device::from_raw_borrowed(&dev_raw).ok_or("D3D12 device is unavailable")?;
+    let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        .map_err(|err| format!("CreateCommandAllocator: {err}"))?;
+    let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+        .map_err(|err| format!("CreateCommandList: {err}"))?;
+    list.Close().map_err(|err| format!("Close command list: {err}"))?;
+    let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+        .map_err(|err| format!("CreateFence: {err}"))?;
+    let event = CreateEventW(None, false, false, None).map_err(|err| format!("CreateEventW: {err}"))?;
+    Ok(Presenter {
         queue, dev: dev.clone(), sc: None, w: 0, h: 0, fmt: DXGI_FORMAT_UNKNOWN, alloc, list, fence,
         copy_source: None, composed: Vec::new(), composer: None, compose_failed: false, dumps: Vec::new(), disabled: false, value: 0, event,
         last: Instant::now() - Duration::from_secs(1),
@@ -789,7 +981,14 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, usize)>, pla
         *guard = None;
     }
     if guard.is_none() {
-        *guard = new_presenter(queue);
+        match new_presenter(queue) {
+            Ok(presenter) => *guard = Some(presenter),
+            Err(err) => {
+                static LOG_SETUP_ERROR: Once = Once::new();
+                LOG_SETUP_ERROR.call_once(|| crate::xlog_error!("present: could not initialize presenter: {err}"));
+                return;
+            }
+        }
     }
     let Some(p) = guard.as_mut() else { return };
     if p.disabled || p.last.elapsed() < min_interval {
@@ -1469,6 +1668,122 @@ mod tests {
             std::env::set_var("XCL_WINDOW_POS", "center");
             assert_eq!(window_position("auto", 1280, 720), window_position("center", 1280, 720));
             std::env::remove_var("XCL_WINDOW_POS");
+        }
+    }
+
+    #[test]
+    fn backbuffer_like_guards_against_invalid_pointers_and_vtables() {
+        unsafe {
+            // Null pointer
+            assert!(backbuffer_like(0).is_none());
+            // Misaligned pointer
+            assert!(backbuffer_like(0x1001).is_none());
+            assert!(backbuffer_like(0x1003).is_none());
+            // Unmapped address
+            assert!(backbuffer_like(0xDEAD_BEEF_0000).is_none());
+
+            // Readable memory with null vtable
+            let dummy_vtable: usize = 0;
+            let dummy_obj: *const usize = &dummy_vtable;
+            assert!(backbuffer_like(dummy_obj as usize).is_none());
+
+            // Readable memory with misaligned vtable
+            let misaligned_vtable: usize = 0x7FFF_0001;
+            let dummy_obj_misaligned: *const usize = &misaligned_vtable;
+            assert!(backbuffer_like(dummy_obj_misaligned as usize).is_none());
+
+            // Readable memory with unmapped vtable
+            let unmapped_vtable: usize = 0xDEAD_CAFE_0000;
+            let dummy_obj_unmapped: *const usize = &unmapped_vtable;
+            assert!(backbuffer_like(dummy_obj_unmapped as usize).is_none());
+
+            // Readable vtable but truncated (less than 88 bytes, e.g. 64 bytes)
+            let truncated_vtable = [0usize; 8];
+            let vtable_ptr: usize = truncated_vtable.as_ptr() as usize;
+            let dummy_obj_truncated: *const usize = &vtable_ptr;
+            assert!(backbuffer_like(dummy_obj_truncated as usize).is_none());
+
+            // Readable vtable (>= 88 bytes) but null GetDesc function pointer at slot 10
+            let mut vtable_with_null_fn = [0usize; 15];
+            vtable_with_null_fn[10] = 0;
+            let vtable_ptr2: usize = vtable_with_null_fn.as_ptr() as usize;
+            let dummy_obj_null_fn: *const usize = &vtable_ptr2;
+            assert!(backbuffer_like(dummy_obj_null_fn as usize).is_none());
+        }
+    }
+
+    #[test]
+    fn resource_desc_slot_accepts_unaligned_code_address() {
+        // Exercise the slot check without calling through the test address.
+        let code = [0usize; 2];
+        let mut vtable = [0usize; 11];
+        vtable[10] = code.as_ptr() as usize + 1;
+        let object = vtable.as_ptr() as usize;
+        assert_eq!(unsafe { check_resource_desc_slot(&object as *const usize as usize) }, Ok(()));
+    }
+
+    #[test]
+    fn opt_in_plane_selection_extracts_plane1_via_72_byte_stride() {
+        unsafe {
+            const RETAIL_PLANE_STRIDE: usize = 72;
+            let mut plane_data = vec![0u8; RETAIL_PLANE_STRIDE * 2];
+            let res0 = 0x1111_0000usize;
+            let res1 = 0x2222_0000usize;
+            let list0 = &res0 as *const usize as usize;
+            let list1 = &res1 as *const usize as usize;
+
+            // Plane 0: token = 0x10, count = 1, list = list0
+            *(plane_data.as_mut_ptr() as *mut u64) = 0x10;
+            *(plane_data.as_mut_ptr().add(8) as *mut u32) = 1;
+            *(plane_data.as_mut_ptr().add(0x10) as *mut usize) = list0;
+
+            // Plane 1: token = 0x20, count = 1, list = list1 at offset 72
+            *(plane_data.as_mut_ptr().add(RETAIL_PLANE_STRIDE) as *mut u64) = 0x20;
+            *(plane_data.as_mut_ptr().add(RETAIL_PLANE_STRIDE + 8) as *mut u32) = 1;
+            *(plane_data.as_mut_ptr().add(RETAIL_PLANE_STRIDE + 0x10) as *mut usize) = list1;
+
+            let idx0 = selected_plane_index(0, 2);
+            assert_eq!(idx0, 0);
+            assert_eq!(parse_plane(plane_data.as_ptr(), idx0, RETAIL_PLANE_STRIDE), Some((0x10, res0)));
+
+            let idx1 = selected_plane_index(1, 2);
+            assert_eq!(idx1, 1);
+            assert_eq!(parse_plane(plane_data.as_ptr(), idx1, RETAIL_PLANE_STRIDE), Some((0x20, res1)));
+            assert_eq!(selected_plane_index(1, 1), 0);
+
+            // Plane 1 with count = 0 returns (token, 0)
+            *(plane_data.as_mut_ptr().add(RETAIL_PLANE_STRIDE + 8) as *mut u32) = 0;
+            let parsed1_empty = parse_plane(plane_data.as_ptr(), 1, 72).unwrap();
+            assert_eq!(parsed1_empty, (0x20, 0));
+
+            // When Plane 1 has res=0, fallback logic extracts Plane 0 resource
+            let mut chosen = if parsed1_empty.1 != 0 { parsed1_empty.1 } else { 0 };
+            if chosen == 0 {
+                let parsed0_fallback = parse_plane(plane_data.as_ptr(), 0, 72).unwrap();
+                chosen = parsed0_fallback.1;
+            }
+            assert_eq!(chosen, res0);
+        }
+    }
+
+    #[test]
+    fn present_x_deduplicates_tokens_and_handles_retail_plane_stride() {
+        unsafe {
+            // Null or unreadable planes
+            assert_eq!(present_x(std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null()), 0);
+            assert_eq!(present_x(std::ptr::null_mut(), 2, std::ptr::null(), std::ptr::null()), 0);
+
+            const RETAIL_PLANE_STRIDE: usize = 72;
+            let mut plane_data = vec![0u8; RETAIL_PLANE_STRIDE * 2];
+            *(plane_data.as_mut_ptr() as *mut u64) = 0x100;
+            *(plane_data.as_mut_ptr().add(RETAIL_PLANE_STRIDE) as *mut u64) = 0x100;
+
+            let tokens = present_x_frame(std::ptr::null_mut(), 2, plane_data.as_ptr());
+            assert_eq!(tokens, vec![0x100]);
+
+            *(plane_data.as_mut_ptr().add(RETAIL_PLANE_STRIDE) as *mut u64) = 0x200;
+            let tokens2 = present_x_frame(std::ptr::null_mut(), 2, plane_data.as_ptr());
+            assert_eq!(tokens2, vec![0x100, 0x200]);
         }
     }
 }

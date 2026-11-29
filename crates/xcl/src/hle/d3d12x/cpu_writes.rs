@@ -104,12 +104,17 @@ pub(super) fn probe_line() -> String {
 }
 
 struct Job {
+    /// the queue the submission went to (its worker's key)
+    queue: usize,
     fence: ID3D12Fence,
     value: u64,
     writes: Vec<Write>,
     /// signalled to `value` by the worker once the writes are done (jobs with a CPU copy, see
     /// `copy_ordered`)
     done: Option<ID3D12Fence>,
+    /// the submission's lists and their last work, for a wait past `WAIT_MS` (`XCL_TRACE_GPU_STALL=1`;
+    /// empty without it)
+    lists: Vec<String>,
 }
 
 // SAFETY: the fence is a free-threaded COM object; the writes are plain data
@@ -145,8 +150,10 @@ const WAIT_MS: u32 = 10_000;
 /// Wait until `fence` reaches `value`. Every wake is checked against the fence: the event is
 /// one per worker, and a completion asked for before (a wait that timed out) can set it late,
 /// which let a later job write before its own submission had run. A removed device (the fence
-/// reads all ones) or an event that cannot be armed ends the wait.
-unsafe fn wait_for_fence(fence: &ID3D12Fence, value: u64, event: windows_sys::Win32::Foundation::HANDLE, writes: usize) {
+/// reads all ones) or an event that cannot be armed ends the wait. Past the first `WAIT_MS`, with
+/// `XCL_TRACE_GPU_STALL=1`, the queue's waits and the submission's lists are logged once (upstream
+/// 9db0989).
+unsafe fn wait_for_fence(fence: &ID3D12Fence, value: u64, event: windows_sys::Win32::Foundation::HANDLE, writes: usize, queue: usize, lists: &[String]) {
     let mut waited_ms = 0u64;
     loop {
         let now = fence.GetCompletedValue();
@@ -168,6 +175,12 @@ unsafe fn wait_for_fence(fence: &ID3D12Fence, value: u64, event: windows_sys::Wi
                     fence.GetCompletedValue()
                 );
             }
+            if waited_ms == WAIT_MS as u64 && super::list_x::trace_gpu_stall() {
+                super::list_x::log_gpu_stall(queue);
+                for list in lists {
+                    crate::xlog_warn!("D3D12.X: submission for fence {value}: {list}");
+                }
+            }
         }
     }
 }
@@ -188,10 +201,20 @@ fn worker(queue: usize) -> Option<mpsc::Sender<Job>> {
             for job in rx {
                 phase(1);
                 LAST_WANTED.store(job.value, Ordering::Relaxed);
-                wait_for_fence(&job.fence, job.value, event, job.writes.len());
-                LAST_SEEN.store(job.fence.GetCompletedValue(), Ordering::Relaxed);
+                wait_for_fence(&job.fence, job.value, event, job.writes.len(), job.queue, &job.lists);
+                let seen = job.fence.GetCompletedValue();
+                LAST_SEEN.store(seen, Ordering::Relaxed);
                 phase(2);
-                for w in &job.writes {
+                // a removed device (the fence reads all ones): its readbacks are invalid, and the
+                // title stops on the removal – the writes are not done (upstream 9db0989)
+                let writes: &[Write] = if seen == u64::MAX {
+                    static REMOVED: std::sync::Once = std::sync::Once::new();
+                    REMOVED.call_once(|| crate::xlog_warn!("D3D12.X: writes after the GPU: the device was removed – the writes of its submissions are not done ({} in the first)", job.writes.len()));
+                    &[]
+                } else {
+                    &job.writes
+                };
+                for w in writes {
                     match w {
                         Write::Immediate(va, words) => write_now(*va, words),
                         Write::ReadbackU64 { va, src, .. } => {
@@ -363,8 +386,9 @@ pub(super) fn writable(va: usize, bytes: usize) -> bool {
         && m.BaseAddress as usize + m.RegionSize >= va + bytes
 }
 
-/// `writes` of lists just submitted to `queue`: done when the GPU has finished them.
-pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
+/// `writes` of lists just submitted to `queue`: done when the GPU has finished them. `lists`: the
+/// submission's lists for a wait that lasts (`XCL_TRACE_GPU_STALL=1`; empty without it).
+pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>, lists: Vec<String>) {
     if writes.is_empty() || queue.is_null() {
         return;
     }
@@ -415,7 +439,7 @@ pub(super) unsafe fn after(queue: *mut c_void, writes: Vec<Write>) {
         }
         let n = writes.len();
         JOBS_IN.fetch_add(1, Ordering::Relaxed);
-        (n, tx.send(Job { fence: entry.fence.clone(), value: entry.value, writes, done }).is_ok())
+        (n, tx.send(Job { queue: queue as usize, fence: entry.fence.clone(), value: entry.value, writes, done, lists }).is_ok())
     };
     static FIRST: std::sync::Once = std::sync::Once::new();
     if sent {
@@ -448,7 +472,7 @@ mod tests {
             let from = Box::new([0x1111_2222u32, 0x3333_4444, 0x5555_6666]);
             let to = Box::new([0u32; 3]);
             let (src, dst) = (from.as_ptr() as usize, to.as_ptr() as usize);
-            after(q.as_raw(), vec![Write::Immediate(va, vec![7, 9]), Write::Copy { dst, src, len: 12 }]);
+            after(q.as_raw(), vec![Write::Immediate(va, vec![7, 9]), Write::Copy { dst, src, len: 12 }], Vec::new());
             let t = std::time::Instant::now();
             while (*((dst + 8) as *const AtomicU32)).load(Ordering::Acquire) != 0x5555_6666 {
                 assert!(t.elapsed().as_secs() < 5, "never written");
@@ -456,6 +480,54 @@ mod tests {
             }
             assert_eq!(*cell, [7, 9]);
             assert_eq!(*to, *from);
+        }
+    }
+
+    /// (upstream 9db0989) A queue whose fence has not got to its submission keeps that submission's
+    /// writes pending – never written early – while another queue's land: each queue has its own
+    /// worker (`worker`).
+    #[test]
+    fn stalled_queue_keeps_writes_pending_without_blocking_other_queues() {
+        use std::time::{Duration, Instant};
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            }
+            let dev = dev.unwrap();
+            let held: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let done: ID3D12Fence = dev.CreateFence(1, D3D12_FENCE_FLAG_NONE).unwrap();
+            let cell = || Box::leak(Box::new(AtomicU32::new(0))) as &AtomicU32;
+            let first = cell();
+            let second = cell();
+            // (each fence stands for a queue of its own: the worker's key)
+            let job = |fence: &ID3D12Fence, at: &AtomicU32| Job {
+                queue: fence.as_raw() as usize,
+                fence: fence.clone(),
+                value: 1,
+                writes: vec![Write::Immediate(at.as_ptr() as usize, vec![1])],
+                done: None,
+                lists: Vec::new(),
+            };
+            let enqueue = |j: Job| worker(j.queue).expect("no worker").send(j).unwrap();
+            enqueue(job(&held, first));
+            enqueue(job(&done, second));
+            let wait = |at: &AtomicU32| {
+                let start = Instant::now();
+                while at.load(Ordering::Acquire) == 0 && start.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                at.load(Ordering::Acquire)
+            };
+            let second_completed = wait(second);
+            let first_before_completion = first.load(Ordering::Acquire);
+            let fence_before_completion = held.GetCompletedValue();
+            held.Signal(1).unwrap();
+            assert_eq!(wait(first), 1);
+            assert_eq!(second_completed, 1);
+            assert_eq!(first_before_completion, 0);
+            assert_eq!(fence_before_completion, 0);
         }
     }
 
@@ -488,7 +560,7 @@ mod tests {
                 let from: Vec<u8> = (0..0x4000u32).map(|i| (i as u64 * 31 + round * 7) as u8).collect();
                 let to = vec![0u8; 0x4000];
                 let (src, dst) = (from.as_ptr() as usize, to.as_ptr() as usize);
-                after(q.as_raw(), vec![Write::Copy { dst, src, len: from.len() }]);
+                after(q.as_raw(), vec![Write::Copy { dst, src, len: from.len() }], Vec::new());
                 q.Signal(&title_fence, round).unwrap();
                 let t = std::time::Instant::now();
                 while title_fence.GetCompletedValue() < round {
@@ -543,7 +615,7 @@ mod tests {
             let dst = Box::new(0u64);
             let va = dst.as_ref() as *const u64 as usize;
             assert!(writable(va, 8));
-            after(q.as_raw(), vec![Write::ReadbackU64 { va, src: ptr as usize, _buf: rb }]);
+            after(q.as_raw(), vec![Write::ReadbackU64 { va, src: ptr as usize, _buf: rb }], Vec::new());
             let t = std::time::Instant::now();
             while (*(va as *const AtomicU64)).load(Ordering::Acquire) != expected {
                 assert!(t.elapsed().as_secs() < 5, "readback value never written");

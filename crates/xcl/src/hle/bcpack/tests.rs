@@ -103,9 +103,18 @@ fn junk_streams_do_not_panic() {
 }
 
 /// The BC7 dictionary indices follow VIctory PR #658: a set with 0 bits holds no
-/// indices, and pixel 0 is the anchor (top bit clear).
+/// indices, and pixel 0 is the anchor (top bit clear). Entry 0 is read like the other 254:
+/// every BC7 record of `bcpack-tables.bin` is 116 bytes, and the u16 after the two widths is
+/// skipped in all of them (in entry 0 it is 2, not its widths). So entry 0's first indices are
+/// `[1, 0, ...]`, as `scripts/gen_bcpack_victory_tables.py` writes them; reading that u16 as
+/// an index instead would make them `[2, 1, 0, ...]`.
 #[test]
 fn bc7_dictionary_indices_line_up() {
+    let (ep0, ix0) = super::tables::BC7[0];
+    assert_eq!(ep0.ctrl, 0);
+    assert_eq!(ix0.bits, [4, 0]);
+    assert_eq!(ix0.ix[0], [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(ix0.ix[1], [0; 16]);
     for (k, (_, ix)) in super::tables::BC7.iter().enumerate() {
         assert!(ix.bits[0] > 0, "entry {k}: the first index set has no bits");
         let hi = 1i16 << (ix.bits[0] - 1);

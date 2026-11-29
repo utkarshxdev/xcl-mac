@@ -52,22 +52,14 @@ pub struct XAsyncProviderData {
 
 pub type XAsyncProvider = unsafe extern "system" fn(u32, *const XAsyncProviderData) -> HRESULT;
 
-/// The PC runtime's XAsync / XTaskQueue object (0 = XCL's own queues). Its slots: 3 GetStatus,
-/// 4 GetResultSize, 5 Cancel, 6 Run, 7 Begin, 9 Schedule, 10 Complete, 11 GetResult.
-static PC_ASYNC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// tests that use XCL's queues and the one that switches to the PC runtime take turns
 #[cfg(test)]
 pub static ASYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-pub fn use_pc(object: usize) {
-    PC_ASYNC.store(object, Ordering::Release);
-}
-
 /// (object, slot function) of the PC XAsync object, when in use
 unsafe fn pc(slot: usize) -> Option<(usize, usize)> {
-    let o = PC_ASYNC.load(Ordering::Acquire);
-    (o != 0).then(|| (o, *(*(o as *const *const usize)).add(slot)))
+    let o = super::api::pc_async_object()?.get();
+    Some((o, *(*(o as *const *const usize)).add(slot)))
 }
 
 /// XTaskQueueSubmitCallback on whichever runtime owns the title's task queues (the PC's

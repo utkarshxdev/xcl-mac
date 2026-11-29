@@ -738,7 +738,19 @@ fn module_of(addr: usize) -> usize {
 
 /// Whether `obj` is an object XCL adopted (its vtable is one of XCL's).
 pub(super) unsafe fn is_adopted(obj: *mut c_void) -> bool {
-    !obj.is_null() && (obj as usize) & (std::mem::align_of::<usize>() - 1) == 0 && crate::gpu::shader::readable(obj as usize, 8) && is_ext(*(obj as *const usize))
+    adopted_if_readable(obj, |p| crate::gpu::shader::readable(p as usize, size_of::<usize>()))
+}
+
+/// The caller holds the texture release gate. Under Wine on Mac, the PC resource can
+/// live in native memory even if its vtable came from a PE module. Check the object
+/// itself through Wine's guarded read, then require an XCL vtable.
+pub(super) unsafe fn is_adopted_mac_texture(obj: *mut c_void) -> bool {
+    use windows_sys::Win32::System::Memory::IsBadReadPtr;
+    adopted_if_readable(obj, |p| IsBadReadPtr(p, size_of::<usize>()) == 0)
+}
+
+unsafe fn adopted_if_readable(obj: *mut c_void, readable: impl FnOnce(*mut c_void) -> bool) -> bool {
+    !obj.is_null() && (obj as usize) & (std::mem::align_of::<usize>() - 1) == 0 && readable(obj) && is_ext(*obj.cast::<usize>())
 }
 
 /// A struct-returning method's first two arguments: true when `a` is the object (the C++ way:
@@ -3943,15 +3955,27 @@ creator!(dev_create_state_object, "CreateStateObject", Kind::StateObject, [a1]);
 struct DummyShaderCacheSession {
     vtbl: *const usize,
     refs: AtomicU32,
-    device: *mut c_void,
-    desc: [u8; 48],
+    device: Option<ID3D12Device>,
+    desc: D3D12_SHADER_CACHE_SESSION_DESC,
 }
 
-unsafe extern "system" fn session_qi(this: *mut DummyShaderCacheSession, _riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+static DUMMY_SESSIONS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+const CACHE_MISS: HRESULT = DXGI_ERROR_NOT_FOUND.0;
+
+unsafe extern "system" fn session_qi(this: *mut DummyShaderCacheSession, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() {
         return E_INVALIDARG;
     }
-    (*this).refs.fetch_add(1, Ordering::AcqRel);
+    *ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_INVALIDARG;
+    }
+    let iid = riid.read_unaligned();
+    let iid_value = windows::core::GUID::from_values(iid.data1, iid.data2, iid.data3, iid.data4);
+    if !super::device_x::is_shader_cache_session_guid(&iid) && iid_value != ID3D12Object::IID {
+        return E_NOINTERFACE;
+    }
+    session_add_ref(this);
     *ppv = this as *mut c_void;
     S_OK
 }
@@ -3961,7 +3985,12 @@ unsafe extern "system" fn session_add_ref(this: *mut DummyShaderCacheSession) ->
 }
 
 unsafe extern "system" fn session_release(this: *mut DummyShaderCacheSession) -> u32 {
-    (*this).refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1)
+    let remaining = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if remaining == 0 {
+        DUMMY_SESSIONS.lock().unwrap().remove(&(this as usize));
+        drop(Box::from_raw(this));
+    }
+    remaining
 }
 
 unsafe extern "system" fn session_get_private_data(_this: *mut DummyShaderCacheSession, _guid: *const GUID, size: *mut u32, _data: *mut c_void) -> HRESULT {
@@ -3987,25 +4016,21 @@ unsafe extern "system" fn session_get_device(this: *mut DummyShaderCacheSession,
     if ppv.is_null() {
         return E_INVALIDARG;
     }
-    let dev = (*this).device;
-    if dev.is_null() {
-        *ppv = std::ptr::null_mut();
-        return E_FAIL;
+    *ppv = std::ptr::null_mut();
+    if riid.is_null() {
+        return E_INVALIDARG;
     }
-    if !riid.is_null() && crate::gpu::shader::readable(dev as usize, 8) {
-        let vt_ptr = *(dev as *const *const usize);
-        if !vt_ptr.is_null() && crate::gpu::shader::readable(vt_ptr as usize, 8) {
-            let qi: QiFn = std::mem::transmute(*vt_ptr);
-            return qi(dev, riid, ppv);
-        }
-    }
-    *ppv = dev;
-    S_OK
+    let Some(dev) = (*this).device.as_ref() else { return E_FAIL };
+    let raw = dev.as_raw();
+    let qi: QiFn = std::mem::transmute(*vt(raw));
+    qi(raw, riid, ppv)
 }
 
-unsafe extern "system" fn session_find_value(_this: *mut DummyShaderCacheSession, _key: *const c_void, _key_size: u32, _val: *mut c_void, _val_size: *mut u32) -> HRESULT {
-    // D3D12_ERROR_ADAPTER_NOT_FOUND indicates cache miss so caller compiles the shader normally
-    0x887E_0001u32 as i32
+unsafe extern "system" fn session_find_value(_this: *mut DummyShaderCacheSession, _key: *const c_void, _key_size: u32, _val: *mut c_void, val_size: *mut u32) -> HRESULT {
+    if !val_size.is_null() {
+        *val_size = 0;
+    }
+    CACHE_MISS
 }
 
 unsafe extern "system" fn session_store_value(_this: *mut DummyShaderCacheSession, _key: *const c_void, _key_size: u32, _val: *const c_void, _val_size: u32) -> HRESULT {
@@ -4014,40 +4039,53 @@ unsafe extern "system" fn session_store_value(_this: *mut DummyShaderCacheSessio
 
 unsafe extern "system" fn session_set_delete_on_destroy(_this: *mut DummyShaderCacheSession) {}
 
-unsafe extern "system" fn session_get_desc(a: *mut c_void, b: *mut c_void) -> *mut c_void {
-    let table = dummy_session_vtable();
-    let (this, ret) = if !a.is_null() && *(a as *const usize) == table as usize {
-        (a as *mut DummyShaderCacheSession, b as *mut u8)
-    } else if !b.is_null() && *(b as *const usize) == table as usize {
-        (b as *mut DummyShaderCacheSession, a as *mut u8)
-    } else if !a.is_null() {
-        (a as *mut DummyShaderCacheSession, std::ptr::null_mut())
-    } else {
-        (b as *mut DummyShaderCacheSession, std::ptr::null_mut())
+unsafe extern "system" fn session_get_desc(
+    a: *mut c_void,
+    b: *mut c_void,
+) -> *mut D3D12_SHADER_CACHE_SESSION_DESC {
+    // Some title calls put the return buffer first. Identify the live session without
+    // reading the result buffer, which the caller may have left uninitialized.
+    let (this, out) = {
+        let sessions = DUMMY_SESSIONS.lock().unwrap();
+        match (sessions.contains(&(a as usize)), sessions.contains(&(b as usize))) {
+            (true, false) => (a, b),
+            (false, true) => (b, a),
+            _ => return std::ptr::null_mut(),
+        }
     };
-
-    if !this.is_null() && !ret.is_null() {
-        std::ptr::copy_nonoverlapping((*this).desc.as_ptr(), ret, 48);
+    let out = out.cast::<D3D12_SHADER_CACHE_SESSION_DESC>();
+    if !out.is_null() {
+        out.write_unaligned((*this.cast::<DummyShaderCacheSession>()).desc);
     }
-    ret as *mut c_void
+    out
 }
 
 unsafe extern "system" fn session_find_value1(_this: *mut DummyShaderCacheSession, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _a5: usize) -> HRESULT {
-    0x887E_0001u32 as i32
+    CACHE_MISS
 }
 
-unsafe extern "system" fn session_store_value1(_this: *mut DummyShaderCacheSession, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _a5: usize) -> HRESULT {
+unsafe extern "system" fn session_store_value1(_this: *mut DummyShaderCacheSession, _key: *const c_void, _values: *const c_void, _count: u32, _flags: u32) -> HRESULT {
     S_OK
 }
 
-unsafe extern "system" fn session_get_session_info(_this: *mut DummyShaderCacheSession, info: *mut c_void) -> HRESULT {
-    if !info.is_null() {
-        std::ptr::write_bytes(info as *mut u8, 0, 32);
+#[repr(C)]
+struct ShaderCacheSessionInfo {
+    current_size_bytes: u64,
+    maximum_size_bytes: u64,
+    reserved_size_bytes: u64,
+    entry_count: u32,
+    lifetime_evicted_entry_count: u64,
+}
+
+unsafe extern "system" fn session_get_session_info(_this: *mut DummyShaderCacheSession, info: *mut ShaderCacheSessionInfo) -> HRESULT {
+    if info.is_null() {
+        return E_INVALIDARG;
     }
+    info.write_bytes(0, 1);
     S_OK
 }
 
-unsafe extern "system" fn session_trim_to(_this: *mut DummyShaderCacheSession, _size: u64) -> HRESULT {
+unsafe extern "system" fn session_trim_to(_this: *mut DummyShaderCacheSession, _size: u64, _flags: u32) -> HRESULT {
     S_OK
 }
 
@@ -4084,17 +4122,20 @@ fn dummy_session_vtable() -> *const usize {
 }
 
 pub(super) unsafe fn create_dummy_shader_cache_session(device: *mut c_void, desc: *const c_void) -> *mut c_void {
-    let mut desc_bytes = [0u8; 48];
-    if !desc.is_null() && crate::gpu::shader::readable(desc as usize, 48) {
-        std::ptr::copy_nonoverlapping(desc as *const u8, desc_bytes.as_mut_ptr(), 48);
-    }
+    let desc = if !desc.is_null() && crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_SHADER_CACHE_SESSION_DESC>()) {
+        desc.cast::<D3D12_SHADER_CACHE_SESSION_DESC>().read_unaligned()
+    } else {
+        D3D12_SHADER_CACHE_SESSION_DESC::default()
+    };
     let session = Box::new(DummyShaderCacheSession {
         vtbl: dummy_session_vtable(),
         refs: AtomicU32::new(1),
-        device,
-        desc: desc_bytes,
+        device: ID3D12Device::from_raw_borrowed(&device).cloned(),
+        desc,
     });
-    Box::into_raw(session) as *mut c_void
+    let raw = Box::into_raw(session);
+    DUMMY_SESSIONS.lock().unwrap().insert(raw as usize);
+    raw.cast()
 }
 
 pub(super) unsafe extern "system" fn dev_create_shader_cache_session(
@@ -4117,29 +4158,36 @@ pub(super) unsafe extern "system" fn dev_create_shader_cache_session(
         }
     }
 
-    if crate::util::mac_host() {
-        if hr < 0 || hr == E_INVALIDARG || (*ppv).is_null() {
-            static LOGGED: AtomicBool = AtomicBool::new(false);
-            if !LOGGED.swap(true, Ordering::Relaxed) {
-                crate::xlog_info!(
-                    "D3D12.X: ID3D12Device9::CreateShaderCacheSession host returned {:#x} on Mac host - providing dummy shader cache session",
-                    hr as u32
-                );
-            }
-            *ppv = create_dummy_shader_cache_session(this, desc);
-            return S_OK;
+    if crate::util::mac_host() && (hr < 0 || (*ppv).is_null()) && !riid.is_null()
+        && super::device_x::is_shader_cache_session_guid(&riid.read_unaligned())
+    {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            crate::xlog_info!(
+                "D3D12.X: ID3D12Device9::CreateShaderCacheSession host returned {:#x} - providing dummy shader cache session",
+                hr as u32
+            );
         }
+        *ppv = create_dummy_shader_cache_session(this, desc);
+        return S_OK;
     }
 
-    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+    if hr >= 0 && !(*ppv).is_null() {
         adopt(*ppv, Kind::ShaderCacheSession);
     }
 
     hr
 }
 
-pub(super) unsafe extern "system" fn dev_shader_cache_control(_this: *mut c_void, _kinds: u32, _control: u32) -> HRESULT {
-    S_OK
+pub(super) unsafe extern "system" fn dev_shader_cache_control(this: *mut c_void, kinds: u32, control: u32) -> HRESULT {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
+    let hr = if let Some(slot) = try_slot_of(this, "ShaderCacheControl") {
+        let f: F = std::mem::transmute(orig_fn(this, slot));
+        f(this, kinds, control)
+    } else {
+        E_FAIL
+    };
+    if hr < 0 && crate::util::mac_host() { S_OK } else { hr }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -4761,6 +4809,9 @@ unsafe fn translated_compute_pso(this: *mut c_void, f: PsoFn, desc: *const c_voi
     let threads = crate::gpu::recomp::pso::compute_threads(cs).map_or(0, |t| t.iter().product());
     PSO_CS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (cs_hash, threads));
     note_translated_compute(hr, ppv);
+    if super::list_x::trace_gpu_stall() {
+        crate::xlog_info!("D3D12.X: stall capture PSO {:p}: compute shader {:016x}", *ppv, crate::gpu::shader::fnv64(cs));
+    }
     crate::xlog_info!(
         "D3D12.X: compute PSO with the translated console CS {cs_hash:016x} ({threads} threads, {} B DXIL, {} ms{})",
         dxil.len(),
@@ -5830,12 +5881,124 @@ unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu:
         return E_INVALIDARG;
     }
     note_pso_rs(*ppv, mesh_rs);
+    if super::list_x::trace_gpu_stall() {
+        crate::xlog_info!("D3D12.X: stall capture PSO {:p}: {kind} shader DXIL {:016x}", *ppv, crate::gpu::shader::fnv64(&tp.cs));
+    }
     TWO_PASS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, std::sync::Arc::new(TwoPassPso { compute: compute as usize, compute_rs: rs as usize, mesh_rs: mesh_rs as usize, record: tp.record, mesh_groups_per_record: tp.mesh_groups_per_record, kind }));
     let n = TRANSLATED_PSO.fetch_add(1, Ordering::Relaxed);
     if n < 5 || n % 1000 == 0 {
         crate::xlog_info!("D3D12.X: pipeline from the console {kind} in two passes (compute {} B + mesh {} B DXIL)", tp.cs.len(), tp.ms.len());
     }
     hr
+}
+
+/// The mesh and amplification shaders of a stream, as XCL translates them: a console MS
+/// container in the AS slot with no MS subobject (a retail game's minimap pipelines) is the
+/// mesh shader it says it is. It used to be refused – translated, the title rendered nothing
+/// from then on, which was the translated mesh shaders failing their output budget (ms_6_6),
+/// not the slot. With the chunk budget fixed they translate and the title keeps rendering.
+/// Returns (MS to translate, AS left): the moved shader is not an AS any more.
+fn mesh_shader_slots<'a>(ms_slot: Option<&'a [u8]>, as_slot: Option<&'a [u8]>) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
+    use crate::gpu::recomp::pso::is_console;
+    match (ms_slot, as_slot) {
+        (None, Some(a)) if is_console(a) && crate::gpu::xbox::parse(a).is_some_and(|sh| sh.stage == "MS") => {
+            crate::xlog_info!("D3D12.X: mesh pipeline with its MS {:016x} in the AS slot – translated as MS", crate::gpu::shader::fnv64(a));
+            (Some(a), None)
+        }
+        (ms, a) => (ms, a),
+    }
+}
+
+#[cfg(test)]
+mod mesh_slot_tests {
+    use super::{console_ms_in_as_slot, fallback_stream, mesh_shader_slots};
+    use crate::gpu::xbox::tests::{sample, fssm, CODE};
+
+    /// A stream subobject: its type, then the payload at 4 (align 4) or 8 (align 8).
+    fn sub(ty: u32, payload: &[u8]) -> Vec<u8> {
+        let (_, palign) = super::super::null::subobject_payload(ty).unwrap();
+        let poff = if palign == 8 { 8 } else { 4 };
+        let mut b = vec![0u8; (poff + payload.len() + 7) & !7];
+        b[..4].copy_from_slice(&ty.to_le_bytes());
+        b[poff..poff + payload.len()].copy_from_slice(payload);
+        b
+    }
+
+    fn bytecode(s: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(s.as_ptr() as u64).to_le_bytes());
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b
+    }
+
+    /// The stream the retail title's AS-slot MS pipelines have: a console MS container in the
+    /// AS subobject, no MS subobject, a PS and the graphics state (`mesh_shader_slots` moves it).
+    fn as_slot_ms_stream(ms: &[u8], ps: &[u8]) -> Vec<u8> {
+        let mut s = sub(0, &0u64.to_le_bytes()); // ROOT_SIGNATURE: null
+        s.extend_from_slice(&sub(24, &bytecode(ms)));
+        s.extend_from_slice(&sub(2, &bytecode(ps)));
+        s.extend_from_slice(&sub(8, &vec![0u8; 328])); // BLEND
+        s.extend_from_slice(&sub(9, &u32::MAX.to_le_bytes())); // SAMPLE_MASK
+        s.extend_from_slice(&sub(10, &vec![0u8; 44])); // RASTERIZER
+        s.extend_from_slice(&sub(11, &vec![0u8; 52])); // DEPTH_STENCIL
+        s.extend_from_slice(&sub(15, &vec![0u8; 36])); // RENDER_TARGET_FORMATS
+        s.extend_from_slice(&sub(17, &[1, 0, 0, 0, 0, 0, 0, 0])); // SAMPLE_DESC
+        s
+    }
+
+    /// The stand-in for a console MS alone in the AS slot is a mesh pipeline: the subobject is
+    /// retyped to MS with the dummy MS (as `translated_mesh_stream` reads the title's stream),
+    /// the PS is the dummy PS. Left an empty AS and a PS, the stream had neither an MS nor a VS
+    /// and the driver refused it (E_INVALIDARG, NishantParajuli's and Chrysana's runs).
+    #[test]
+    fn the_stand_in_of_a_moved_ms_is_a_mesh_pipeline() {
+        let ms = sample(13, &[fssm(&CODE, &[(8, 13)])]);
+        let ps = b"DXBC-a-pixel-shader".to_vec();
+        let stream = as_slot_ms_stream(&ms, &ps);
+        let desc = [stream.len(), stream.as_ptr() as usize];
+        let subs = super::stream_subobjects(&stream).unwrap();
+        assert!(unsafe { console_ms_in_as_slot(&subs) });
+        let (buf, _) = unsafe { fallback_stream(desc.as_ptr() as *const u8) }.expect("a stand-in stream");
+        let out = super::stream_subobjects(&buf).unwrap();
+        assert!(!out.iter().any(|s| s.0 == 24), "no AS subobject left");
+        let m = out.iter().find(|s| s.0 == 25).expect("an MS subobject");
+        let dm = super::dummy_mesh().expect("DXC for the stand-in shaders");
+        let got = unsafe { super::payload_shader(m.1) }.unwrap();
+        assert_eq!(got, dm.0.as_slice(), "the dummy MS");
+        let p = out.iter().find(|s| s.0 == 2).unwrap();
+        assert_eq!(unsafe { super::payload_shader(p.1) }.unwrap(), dm.1.as_slice(), "the dummy PS");
+        // a real AS with no MS is not moved, and its stand-in keeps the AS slot empty
+        let as_ = sample(14, &[fssm(&CODE, &[(8, 14)])]);
+        let stream = as_slot_ms_stream(&as_, &ps);
+        let desc = [stream.len(), stream.as_ptr() as usize];
+        assert!(!unsafe { console_ms_in_as_slot(&super::stream_subobjects(&stream).unwrap()) });
+        let (buf, _) = unsafe { fallback_stream(desc.as_ptr() as *const u8) }.unwrap();
+        let out = super::stream_subobjects(&buf).unwrap();
+        assert!(out.iter().any(|s| s.0 == 24) && !out.iter().any(|s| s.0 == 25));
+    }
+
+    /// A console MS container alone in the AS slot becomes the MS; a real AS (console or PC),
+    /// an MS already present, or a PC shader in the AS slot are left as they are.
+    #[test]
+    fn a_console_ms_in_the_as_slot_is_the_mesh_shader() {
+        let ms = sample(13, &[fssm(&CODE, &[(8, 13)])]);
+        let as_ = sample(14, &[fssm(&CODE, &[(8, 14)])]);
+        let pc = b"DXBC-not-a-console-container".to_vec();
+        // MS in the AS slot, no MS: moved, and not an AS any more
+        let (m, a) = mesh_shader_slots(None, Some(&ms));
+        assert!(m.is_some_and(|m| std::ptr::eq(m, ms.as_slice())) && a.is_none());
+        // an MS present: both slots untouched, whatever the AS holds
+        let (m, a) = mesh_shader_slots(Some(&ms), Some(&as_));
+        assert!(m.is_some_and(|m| std::ptr::eq(m, ms.as_slice())) && a.is_some_and(|a| std::ptr::eq(a, as_.as_slice())));
+        // a console AS (not an MS) stays in the AS slot
+        let (m, a) = mesh_shader_slots(None, Some(&as_));
+        assert!(m.is_none() && a.is_some_and(|a| std::ptr::eq(a, as_.as_slice())));
+        // a PC shader in the AS slot stays too
+        let (m, a) = mesh_shader_slots(None, Some(&pc));
+        assert!(m.is_none() && a.is_some());
+        // nothing: nothing
+        assert!(mesh_shader_slots(None, None) == (None, None));
+    }
 }
 
 /// CreatePipelineState with a console MS: Some(hr) when it was a console mesh pipeline
@@ -5852,17 +6015,8 @@ unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *
     let subs = stream_subobjects(std::slice::from_raw_parts(base as *const u8, size))?;
     let as_slot = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0 as u32).and_then(|s| payload_shader(s.1));
     let ms_slot = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32).and_then(|s| payload_shader(s.1));
-    // A console MS container in the AS slot and no MS subobject (a retail game's minimap
-    // pipelines): refused. Translated as the mesh shader they are, the title rendered nothing
-    // from then on (a black screen every run); refused, it goes on to its menus. What it
-    // expects of them is not known yet.
-    if let (None, Some(a)) = (ms_slot, as_slot) {
-        if is_console(a) && crate::gpu::xbox::parse(a).is_some_and(|sh| sh.stage == "MS") {
-            note_translation_error(format!("mesh pipeline with its MS {:016x} in the AS slot – refused", crate::gpu::shader::fnv64(a)));
-            return Some(E_INVALIDARG);
-        }
-    }
-    let ms = ms_slot?;
+    let (ms, as_slot) = mesh_shader_slots(ms_slot, as_slot);
+    let Some(ms) = ms else { return None };
     if !is_console(ms) {
         return None;
     }
@@ -6014,6 +6168,13 @@ unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIPELINE_STATE
     hr
 }
 
+/// A console MS container in the stream's AS subobject and no MS subobject (`mesh_shader_slots`).
+unsafe fn console_ms_in_as_slot(subs: &[(u32, &[u8])]) -> bool {
+    let shader = |ty: i32| subs.iter().find(|s| s.0 == ty as u32).and_then(|s| payload_shader(s.1));
+    shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0).is_none()
+        && shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0).is_some_and(|a| crate::gpu::recomp::pso::is_console(a) && crate::gpu::xbox::parse(a).is_some_and(|sh| sh.stage == "MS"))
+}
+
 /// Rewrite a pipeline state stream with stand-in shaders. None if not possible.
 unsafe fn fallback_stream(desc: *const u8) -> Option<(Vec<u8>, [usize; 2])> {
     let size = *(desc as *const usize);
@@ -6023,7 +6184,12 @@ unsafe fn fallback_stream(desc: *const u8) -> Option<(Vec<u8>, [usize; 2])> {
     }
     let mut buf = std::slice::from_raw_parts(base as *const u8, size).to_vec();
     let d = dummy();
-    let mesh = stream_subobjects(&buf).is_some_and(|subs| subs.iter().any(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32));
+    // A console MS alone in the AS slot is the stream's mesh shader (`mesh_shader_slots`), so its
+    // stand-in is a mesh pipeline too, with the dummy MS in that subobject as an MS. Left an AS
+    // without a shader, the stream had a PS and neither an MS nor a VS: the driver refused it
+    // (E_INVALIDARG) and every such pipeline was built in the title's call (NishantParajuli).
+    let ms_in_as = stream_subobjects(&buf).is_some_and(|subs| console_ms_in_as_slot(&subs));
+    let mesh = ms_in_as || stream_subobjects(&buf).is_some_and(|subs| subs.iter().any(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32));
     let dm = if mesh { Some(dummy_mesh()?) } else { None };
     let mut off = 0usize;
     while off + 8 <= size {
@@ -6042,6 +6208,10 @@ unsafe fn fallback_stream(desc: *const u8) -> Option<(Vec<u8>, [usize; 2])> {
             1 => put(&mut buf, &d.vs),
             2 => put(&mut buf, dm.map_or(&d.ps[..], |m| &m.1[..])),
             6 => put(&mut buf, &d.cs),
+            24 if ms_in_as => {
+                buf[off..off + 4].copy_from_slice(&(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32).to_le_bytes());
+                put(&mut buf, &dm?.0)
+            }
             3 | 4 | 5 | 24 => put(&mut buf, &[]),
             25 => put(&mut buf, &dm?.0),
             12 | 19 => buf[at..at + 16].fill(0), // input layout, cached PSO
@@ -6775,7 +6945,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     // textures in title memory the CPU wrote since: uploaded again first
     super::title_textures::refresh(this);
     if crate::util::mac_host() {
-        super::console_heap::resync_title_writes(this);
+        super::console_heap::resync_title_writes();
     }
     super::list_x::note_queue_for_lists(this as usize, &mapped);
     super::list_x::execute_with_waits_on(this, &mapped, |chunk| {
@@ -7018,6 +7188,9 @@ mod this_first_tests {
         let b = buf.as_ptr() as *mut c_void;
         unsafe {
             assert!(is_adopted(obj) && is_adopted(b), "both look adopted");
+            assert!(is_adopted_mac_texture(obj));
+            assert!(!is_adopted_mac_texture(p), "readable bytes alone do not establish an XCL vtable");
+            assert!(!is_adopted_mac_texture(std::ptr::null_mut()));
             // one adopted: that one is the object, either position
             assert!(this_first(obj, p));
             assert!(!this_first(p, obj));
@@ -7060,6 +7233,7 @@ mod this_first_tests {
             // even with a stale vtable copy at the 4-byte-aligned address, it cannot be a COM object
             (unaligned as *mut usize).write_unaligned(vtbl);
             assert!(!is_adopted(unaligned));
+            assert!(!is_adopted_mac_texture(unaligned));
             assert!(this_first(obj, unaligned));
             assert!(!this_first(unaligned, obj));
             drop(Box::from_raw(obj as *mut [usize; 1]));
@@ -7921,47 +8095,82 @@ mod console_format_query_tests {
             "Kind::Device must override CreateShaderCacheSession with dev_create_shader_cache_session"
         );
 
+        let slots = console_slots(Kind::Device);
+        assert!(slots.contains(&(73, super::super::device_x::create_command_list_x as usize)));
+        assert!(slots.contains(&(74, super::super::device_x::register_page_pool_x as usize)));
+
         unsafe {
-            let mut desc_bytes = [0x42u8; 48];
-            let dummy = create_dummy_shader_cache_session(std::ptr::null_mut(), desc_bytes.as_ptr() as *const c_void);
+            let desc = D3D12_SHADER_CACHE_SESSION_DESC {
+                MaximumInMemoryCacheEntries: 23,
+                Version: 42,
+                ..Default::default()
+            };
+            let desc_ptr = (&desc as *const D3D12_SHADER_CACHE_SESSION_DESC).cast();
+            let dummy = create_dummy_shader_cache_session(std::ptr::null_mut(), desc_ptr);
             assert!(!dummy.is_null());
 
-            // 1. QueryInterface
+            // 1. QueryInterface (full COM inheritance hierarchy: IUnknown, ID3D12Object, ID3D12DeviceChild, ID3D12ShaderCacheSession)
             let mut out = std::ptr::null_mut();
             let qi: QiFn = std::mem::transmute(*(vt(dummy)));
-            assert_eq!(qi(dummy, &std::mem::zeroed(), &mut out), S_OK);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt(dummy).add(2));
+            assert_eq!(qi(dummy, &std::mem::zeroed(), &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+            let to_crate_guid = |g: windows::core::GUID| GUID {
+                data1: g.data1,
+                data2: g.data2,
+                data3: g.data3,
+                data4: g.data4,
+            };
+            for base_iid in [
+                to_crate_guid(windows::core::IUnknown::IID),
+                to_crate_guid(ID3D12Object::IID),
+                to_crate_guid(ID3D12DeviceChild::IID),
+            ] {
+                out = std::ptr::null_mut();
+                assert_eq!(qi(dummy, &base_iid, &mut out), S_OK);
+                assert_eq!(out, dummy);
+                assert_eq!(release(dummy), 1);
+            }
+            let iid = super::super::device_x::IID_SHADER_CACHE_SESSION;
+            assert_eq!(qi(dummy, &iid, &mut out), S_OK);
             assert_eq!(out, dummy);
 
             // 2. AddRef / Release
             let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt(dummy).add(1));
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt(dummy).add(2));
             assert_eq!(add_ref(dummy), 3);
             assert_eq!(release(dummy), 2);
 
-            // 3. FindValue (cache miss / 0x887E0001)
+            // 3. FindValue reports a cache miss and zeroes *val_size when provided.
             let find_value: unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut c_void, *mut u32) -> HRESULT =
                 std::mem::transmute(*vt(dummy).add(8));
-            assert_eq!(find_value(dummy, std::ptr::null(), 0, std::ptr::null_mut(), std::ptr::null_mut()), 0x887E_0001u32 as i32);
+            assert_eq!(find_value(dummy, std::ptr::null(), 0, std::ptr::null_mut(), std::ptr::null_mut()), CACHE_MISS);
+            let mut probed_size = 0xDEAD_BEEFu32;
+            assert_eq!(find_value(dummy, std::ptr::null(), 0, std::ptr::null_mut(), &mut probed_size), CACHE_MISS);
+            assert_eq!(probed_size, 0);
 
             // 4. StoreValue (S_OK)
             let store_value: unsafe extern "system" fn(*mut c_void, *const c_void, u32, *const c_void, u32) -> HRESULT =
                 std::mem::transmute(*vt(dummy).add(9));
             assert_eq!(store_value(dummy, std::ptr::null(), 0, std::ptr::null(), 0), S_OK);
 
-            // 5. GetDesc (MSVC and C ABI)
-            let get_desc: unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(*vt(dummy).add(11));
-            let mut read_desc = [0u8; 48];
-            let ret = get_desc(read_desc.as_mut_ptr() as *mut c_void, dummy);
-            assert_eq!(ret, read_desc.as_mut_ptr() as *mut c_void);
-            assert_eq!(read_desc, desc_bytes);
+            // 5. GetDesc uses the public D3D12 interface ABI.
+            let session = ID3D12ShaderCacheSession::from_raw_borrowed(&dummy).unwrap();
+            assert_eq!(session.GetDesc(), desc);
+            let mut result = std::mem::MaybeUninit::<D3D12_SHADER_CACHE_SESSION_DESC>::uninit();
+            let result_ptr = result.as_mut_ptr();
+            assert_eq!(session_get_desc(result_ptr.cast(), dummy), result_ptr);
+            assert_eq!(result.assume_init(), desc);
+            assert_eq!(release(dummy), 1);
+            assert_eq!(release(dummy), 0);
 
             // 6. dev_create_shader_cache_session under mac_host fallback
             let mut session_out = std::ptr::null_mut();
             if crate::util::mac_host() {
-                let hr = dev_create_shader_cache_session(std::ptr::null_mut(), desc_bytes.as_ptr() as *const c_void, std::ptr::null(), &mut session_out);
+                let iid = super::super::device_x::IID_SHADER_CACHE_SESSION;
+                let hr = dev_create_shader_cache_session(std::ptr::null_mut(), desc_ptr, &iid, &mut session_out);
                 assert_eq!(hr, S_OK);
                 assert!(!session_out.is_null());
+                assert_eq!(release(session_out), 0);
             }
         }
     }

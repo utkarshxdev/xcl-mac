@@ -2122,6 +2122,7 @@ impl Em {
                 )
             };
             let (d0, d1) = (self.sreg(srsrc), self.sreg(srsrc + 1));
+            let (d2, d3) = (self.sreg(srsrc + 2), self.sreg(srsrc + 3));
             let a = self.t();
             let t = self.t();
             let act = self.act();
@@ -2131,9 +2132,16 @@ impl Em {
                 Some(hi) => format!("((((uint64_t){hi} << 32) | (uint64_t)({node} & ~7u)) << 3)"),
                 None => format!("((uint64_t)({node} & ~7u) << 3)"),
             };
+            // The device writes an all-zero descriptor when a BVH cannot be mapped.
+            // A valid descriptor can have base 0 when the node carries the address.
+            self.line(&format!("uint4 {t};"));
+            self.line(&format!("[branch] if (({d0} | {d1} | {d2} | {d3}) != 0u) {{"));
             self.line(&format!("uint64_t {a} = ((((uint64_t)({d1} & 0xFFu) << 32) | (uint64_t){d0}) << 8) + {off};"));
             self.window_read(&format!("(uint)({a} >> 32)"));
-            self.line(&format!("uint4 {t} = bvh_intersect({node} & 7u, (uint){a}, {extent}, {origin}, {dir}, {inv}, ({d1} >> 31) != 0u);"));
+            self.line(&format!("{t} = bvh_intersect({node} & 7u, (uint){a}, {extent}, {origin}, {dir}, {inv}, ({d1} >> 31) != 0u);"));
+            self.line("} else {");
+            self.line(&format!("{t} = ({node} & 7u) <= 3u ? uint4(0x7F800000u, asuint(1.0f), 0u, 0u) : uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);"));
+            self.line("}");
             let st: Vec<String> = (0..4).map(|c| format!("{} = {t}.{};", self.vreg(vdata + c), ["x", "y", "z", "w"][c as usize])).collect();
             self.line(&format!("if ({act}) {{ {} }}", st.join(" ")));
             return Ok(());
@@ -4863,8 +4871,13 @@ pub fn mesh_passthrough_for(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) 
         let _ = writeln!(fill, "        o.p{k} = {v};");
     }
     let tri_base = MESH_HEADER + mv as usize * vd;
+    // The declaration is chosen by the vertex budget, the dispatch group count separately:
+    // a record over the budget in whole vertices can still fit one compact group (its few
+    // triangles' own copies fit) – declaring verts[mv] there is refused by DXC (80 vertices
+    // with 22 float4 rows are accounted as 96: 33792 B > 32768).
+    let cap = passthrough_max_vertices(16 * (1 + elems.len() as u32));
     let split = passthrough_split(ms, elems.len());
-    if split == 1 {
+    if mv <= cap {
         let _ = writeln!(
             h,
             "[outputtopology(\"triangle\")]\n[numthreads({t}, 1, 1)]\nvoid main(uint gi : SV_GroupIndex, uint3 gid : SV_GroupID, out vertices XclVert verts[{mv}], out indices uint3 tris[{mp}])\n{{"
@@ -4910,15 +4923,28 @@ pub fn mesh_passthrough_for(ms: &MsInterface, ps_inputs: Option<&[SigElement]>) 
 /// D3D12's limit on what one mesh shader group outputs (vertex + primitive attributes).
 const MESH_OUTPUT_BYTES: u32 = 32768;
 
-/// Mesh groups the pass-through spends on one record: 1 when the record's vertices fit the
-/// mesh output limit as they are, else the triangles are split into runs whose own vertex
-/// copies (3 per triangle) fit. `elements`: output elements besides SV_Position.
+/// Vertices the pass-through puts in one mesh group: the vertex output budget divided by the
+/// stride, and DXC accounts whole chunks of 32 vertices even when fewer are declared (78
+/// vertices with 22 rows are accounted as 96). Measured with dxc 1.8.2502 (ms_6_6): the
+/// formula gives DXC's exact boundary for 1 to 32 float4 rows, up to 256 primitives
+/// (NathanTheophile's 96-case bisect in this PR); narrower clip/cull rows count as full rows
+/// here, which can only overestimate.
+fn passthrough_max_vertices(vbytes: u32) -> u32 {
+    (MESH_OUTPUT_BYTES / vbytes).min(256) / 32 * 32
+}
+
+/// Mesh groups the pass-through spends on one record: the record's vertices fit the mesh
+/// output limit as they are, or the triangles go out in runs whose own vertex copies (3 per
+/// triangle) fit. The layout choice in `mesh_passthrough_for` is by the vertex budget alone;
+/// this count is the dispatch's, and one compact group can carry a record whose whole
+/// declaration would be refused. `elements`: output elements besides SV_Position.
 pub fn passthrough_split(ms: &MsInterface, elements: usize) -> u32 {
     let vbytes = 16 * (1 + elements as u32);
-    if vbytes * ms.max_vertices <= MESH_OUTPUT_BYTES {
+    let cap = passthrough_max_vertices(vbytes);
+    if ms.max_vertices <= cap {
         return 1;
     }
-    let ppg = (MESH_OUTPUT_BYTES / (3 * vbytes)).max(1);
+    let ppg = (cap / 3).max(1);
     ms.max_primitives.max(1).div_ceil(ppg)
 }
 

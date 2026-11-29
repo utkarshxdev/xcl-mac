@@ -138,6 +138,8 @@ struct Table {
     shadowed_by_va: BTreeMap<(usize, usize), usize>,
     /// Largest byte span currently in `shadowed` (bounds range queries)
     max_shadowed_size: usize,
+    /// Reactivated placements whose COM reference was unavailable during Release.
+    deferred_remaps: BTreeMap<usize, u64>,
     next_seq: u64,
 }
 
@@ -149,6 +151,7 @@ impl Table {
             shadowed: BTreeMap::new(),
             shadowed_by_va: BTreeMap::new(),
             max_shadowed_size: 0,
+            deferred_remaps: BTreeMap::new(),
             next_seq: 0,
         }
     }
@@ -443,17 +446,33 @@ thread_local! {
     static TEST_PENDING: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
-unsafe fn clone_resources(ptrs: &[usize]) -> Vec<ID3D12Resource> {
-    ptrs.iter()
-        .filter_map(|&raw| {
-            let p = raw as *mut c_void;
-            ID3D12Resource::from_raw_borrowed(&p).map(|r| r.clone())
-        })
-        .collect()
+/// An owned reference to a texture of `TEXTURES`, taken while the caller holds it. On the Mac
+/// (`mac`) only one whose vtable is XCL's (an adopted resource, read under Wine's guard – upstream
+/// f7bcad5): none otherwise, said with `XCL_TRACE_UNWATCHED`. (A texture there is alive: what XCL
+/// keeps by address is forgotten before the resource's final Release, under the deferred
+/// releases' reference – `real::hooked_release`, `late_release`.)
+unsafe fn clone_resource(res: usize, mac: bool) -> Option<ID3D12Resource> {
+    let p = res as *mut c_void;
+    if mac && !super::real::is_adopted_mac_texture(p) {
+        if trace_unwatched() {
+            static REJECTS: AtomicU64 = AtomicU64::new(0);
+            let n = REJECTS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                crate::xlog_info!("title texture trace: reference #{n} rejected for {res:#x}: no readable XCL vtable");
+            }
+        }
+        return None;
+    }
+    ID3D12Resource::from_raw_borrowed(&p).cloned()
+}
+
+unsafe fn clone_resources(ptrs: &[usize], mac: bool) -> Vec<ID3D12Resource> {
+    ptrs.iter().filter_map(|&res| clone_resource(res, mac)).collect()
 }
 
 /// PC texture → its place in the title's memory
 static TEXTURES: Mutex<Table> = Mutex::new(Table::new());
+static REMAPS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // The dirty-page scan consumes write-watch state for every submission thread.
 // Keep the scan, pending-list update and GPU uploads together.
 static REFRESH: Mutex<()> = Mutex::new(());
@@ -561,7 +580,7 @@ pub(super) unsafe fn register(device: *mut c_void, res: *mut c_void, va: usize, 
         let (delta, unmap_ptrs) = t.insert(res as usize, e);
         adjust_pending(delta);
         TEXTURES_LEN.store(t.by_res.len(), Ordering::Relaxed);
-        clone_resources(&unmap_ptrs)
+        clone_resources(&unmap_ptrs, crate::util::mac_host())
     };
     for r in &to_unmap {
         super::vram::unmap_superseded(r);
@@ -734,7 +753,7 @@ pub(super) unsafe fn retire_overlapping(va: usize, len: usize) {
         let (delta, retired, unmap_ptrs) = t.retire_range(va, va.saturating_add(len));
         adjust_pending(delta);
         TEXTURES_LEN.store(t.by_res.len(), Ordering::Relaxed);
-        (retired, clone_resources(&unmap_ptrs))
+        (retired, clone_resources(&unmap_ptrs, crate::util::mac_host()))
     };
     for r in &to_unmap {
         super::vram::unmap_superseded(r);
@@ -749,10 +768,25 @@ pub fn forget(res: usize) {
     LAST_CONTENT.lock().unwrap().remove(&res);
     let (removed, to_remap) = {
         let mut t = TEXTURES.lock().unwrap();
+        t.deferred_remaps.remove(&res);
         let (removed, delta, remap_ptrs) = t.remove(res);
         adjust_pending(delta);
         TEXTURES_LEN.store(t.by_res.len(), Ordering::Relaxed);
-        (removed, unsafe { clone_resources(&remap_ptrs) })
+        let mac = crate::util::mac_host();
+        let mut to_remap = Vec::new();
+        for res in remap_ptrs {
+            if let Some(r) = unsafe { clone_resource(res, mac) } {
+                t.deferred_remaps.remove(&res);
+                to_remap.push(r);
+            } else if mac {
+                // no reference to take (`clone_resource`): again before the next submit while
+                // the placement is still active with the same identity
+                let seq = t.by_res[&res].seq;
+                t.deferred_remaps.insert(res, seq);
+            }
+        }
+        REMAPS_PENDING.store(!t.deferred_remaps.is_empty(), Ordering::Release);
+        (removed, to_remap)
     };
     for r in &to_remap {
         unsafe {
@@ -761,6 +795,30 @@ pub fn forget(res: usize) {
     }
     if removed {
         TEXTURES_GEN.fetch_add(1, Ordering::Release);
+    }
+}
+
+unsafe fn retry_deferred_remaps() {
+    if !REMAPS_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let to_remap = {
+        let mut t = TEXTURES.lock().unwrap();
+        let Table { by_res, deferred_remaps, .. } = &mut *t;
+        let mut to_remap = Vec::new();
+        deferred_remaps.retain(|&res, &mut seq| {
+            if !by_res.get(&res).is_some_and(|entry| entry.seq == seq) {
+                return false;
+            }
+            let Some(r) = clone_resource(res, true) else { return true };
+            to_remap.push(r);
+            false
+        });
+        REMAPS_PENDING.store(!deferred_remaps.is_empty(), Ordering::Release);
+        to_remap
+    };
+    for r in &to_remap {
+        super::vram::remap_if_unmapped(r);
     }
 }
 
@@ -938,6 +996,7 @@ unsafe fn refresh_once(queue: *mut c_void) {
     if !sparse && TEXTURES_LEN.load(Ordering::Relaxed) == 0 {
         return;
     }
+    retry_deferred_remaps();
     recheck_gpu_view_sources();
     // lazy textures some of whose groups got no tiles, that their pool can serve now (uploaded
     // first, below); one not uploaded now is not tried again for them
@@ -1005,6 +1064,12 @@ unsafe fn refresh_once(queue: *mut c_void) {
     }
     // textures in memory that is not write-watched: by content
     let on_mac = crate::util::mac_host();
+    if trace_unwatched() {
+        static LOGGED_REFRESH: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        LOGGED_REFRESH.get_or_init(|| {
+            crate::xlog_info!("title texture trace: Mac content polling {on_mac}, skip unchanged uploads {}", unchanged_skip());
+        });
+    }
     let mut todo = if on_mac { poll_unwatched() } else { Vec::new() };
     if dirty_len == 0 && PENDING.load(Ordering::Relaxed) == 0 {
         upload_all(todo);
@@ -1028,6 +1093,9 @@ unsafe fn refresh_once(queue: *mut c_void) {
                 dirty.get(i).is_some_and(|&p| p < e.src + e.tex.size() as usize)
             })
             .filter_map(|(&res, e)| {
+                // (a texture no reference can be taken of – `clone_resource` – stays pending for the
+                // next submit; upstream 692d902)
+                let r = clone_resource(res, on_mac && e.unwatched)?;
                 // (its memory as at its last upload: a lazy texture's tiles hold it – only what has
                 // none, or no copy yet, is copied)
                 let mut unchanged = false;
@@ -1045,9 +1113,8 @@ unsafe fn refresh_once(queue: *mut c_void) {
                     }
                 }
                 let lazy = Lazy { lazy: e.lazy, fresh_only: e.lazy && (e.gpu_written || unchanged), written: e.lazy && std::mem::take(&mut e.writes_now) };
-                let p = res as *mut c_void;
                 let source = if on_mac { e.va } else { e.src };
-                ID3D12Resource::from_raw_borrowed(&p).map(|r| (r.clone(), (e.device, source, Arc::clone(&e.tex), e.states.clone(), lazy)))
+                Some((r, (e.device, source, Arc::clone(&e.tex), e.states.clone(), lazy)))
             })
             .collect()
     });
@@ -1325,6 +1392,19 @@ unsafe fn poll_unwatched() -> Vec<(ID3D12Resource, Upload)> {
             places.push((e.seq, e.va, e.sent));
         }
         let picked = pick(&all, frame, new_frame, &mut CURSORS.lock().unwrap());
+        if picked.is_empty() && trace_unwatched() {
+            static EMPTY_LOOKS: AtomicU64 = AtomicU64::new(0);
+            let n = EMPTY_LOOKS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                let pending = t.by_res.values().filter(|e| e.pending).count();
+                let gpu_written = t.by_res.values().filter(|e| e.gpu_written).count();
+                let unwatched = t.by_res.values().filter(|e| e.unwatched).count();
+                crate::xlog_info!(
+                    "title texture trace: empty content look #{n}, frame {frame}: {} active, {unwatched} unwatched, {pending} pending, {gpu_written} GPU-written, {} eligible",
+                    t.by_res.len(), all.len()
+                );
+            }
+        }
         let look: Vec<_> = picked.into_iter().map(|i| {
             let (seq, va, sent) = places[i];
             (all[i].key, seq, va, all[i].size, sent)
@@ -1371,12 +1451,11 @@ unsafe fn poll_unwatched() -> Vec<(ID3D12Resource, Upload)> {
             if e.seq != seq || !e.unwatched || e.pending || e.gpu_written {
                 return None;
             }
+            let r = clone_resource(res, true)?;
             e.sent = h;
             e.changed = frame;
             e.dynamic = true;
             let k = CHANGED.fetch_add(1, Ordering::Relaxed);
-            let p = res as *mut c_void;
-            let r = ID3D12Resource::from_raw_borrowed(&p)?.clone();
             if trace_unwatched() && (k < 600 || k.is_power_of_two()) {
                 let d = r.GetDesc();
                 crate::xlog_info!("title texture trace: content of the texture at {:#x} ({}x{} format {}, {} bytes) changed – upload #{k}, frame {frame}", e.va, d.Width, d.Height, d.Format.0, e.tex.size());
@@ -1386,9 +1465,21 @@ unsafe fn poll_unwatched() -> Vec<(ID3D12Resource, Upload)> {
         .collect()
 }
 
+/// Textures of one upload list at most (upstream: a list holds a bounded number of copies); its
+/// bytes are bounded by `texture::batch_bytes()`.
+const BATCH_ITEMS: usize = 256;
+
+/// Whether a texture of `next_bytes` on `next_device` joins a batch of `count` textures and `bytes`
+/// on `device`: at most `BATCH_ITEMS` textures of one device and `cap` bytes – an empty batch takes
+/// its first texture even past the cap.
+fn batch_fits(count: usize, bytes: usize, device: usize, next_device: usize, next_bytes: usize, cap: usize) -> bool {
+    count == 0 || (count < BATCH_ITEMS && device == next_device && bytes.saturating_add(next_bytes) <= cap)
+}
+
 /// The uploads `todo`, in batches of up to `texture::batch_bytes()` of console memory – the upload
-/// staging cap, 128 MiB (`XCL_UPLOAD_STAGING_MB`; 256 MiB before 0023.2) –, each in runs of at most
-/// the cap on the PC (one list and one wait each: `texture::upload_batch_masked_run`).
+/// staging cap, 128 MiB (`XCL_UPLOAD_STAGING_MB`; 256 MiB before 0023.2) – and `BATCH_ITEMS`
+/// textures, each in runs of at most the cap on the PC (one list and one wait each:
+/// `texture::upload_batch_masked_run`).
 unsafe fn upload_all(todo: Vec<(ID3D12Resource, Upload)>) {
     static N: AtomicU64 = AtomicU64::new(0);
     if todo.is_empty() {
@@ -1437,7 +1528,7 @@ unsafe fn upload_batches(todo: Vec<(ID3D12Resource, Upload)>, warned: &AtomicU64
         let mut bytes = 0usize;
         let mut device = 0usize;
         while let Some((_, (dev, _, tex, _, _))) = todo.peek() {
-            if !picked.is_empty() && (bytes + tex.size() as usize > batch_bytes || *dev != device) {
+            if !batch_fits(picked.len(), bytes, device, *dev, tex.size() as usize, batch_bytes) {
                 break;
             }
             let (r, (dev, va, tex, states, lazy)) = todo.next().unwrap();
@@ -2662,6 +2753,7 @@ mod tests {
             for value in [0x3D, 0x9A] {
                 std::ptr::write_bytes(src as *mut u8, value, PAGE);
                 refresh(queue.as_raw());
+                assert!(!TEXTURES.lock().unwrap().by_res[&key].pending, "the first upload must leave the pending queue");
                 assert_eq!(read_r8(dev, &queue, &texture), vec![value; 64 * 64], "GPU contents follow CPU writes");
                 assert_eq!(address(key), Some(va), "the title address stays in the GPU view");
             }
@@ -3282,6 +3374,33 @@ mod tests {
         assert!(tbl.by_res.contains_key(&10) && tbl.by_res.contains_key(&11));
         assert_eq!(tbl.insert(12, entry(0x20_0000, &tex_64k, true, false)), (-1, vec![]));
         assert!(!tbl.by_res.contains_key(&10) && !tbl.by_res.contains_key(&11) && tbl.by_res.contains_key(&12));
+
+        // A superseded placement no reference can be taken of on the Mac (`clone_resource`: a
+        // synthetic COM object, its vtable not XCL's) is not cloned there; elsewhere it is.
+        #[repr(C)]
+        struct FakeResource {
+            vtable: *const usize,
+            refs: AtomicU64,
+        }
+        unsafe extern "system" fn add_ref(this: *mut FakeResource) -> u32 {
+            ((*this).refs.fetch_add(1, Ordering::Relaxed) + 1) as u32
+        }
+        unsafe extern "system" fn release(this: *mut FakeResource) -> u32 {
+            ((*this).refs.fetch_sub(1, Ordering::Relaxed) - 1) as u32
+        }
+        let vtable = [0, add_ref as usize, release as usize];
+        let mut older = FakeResource { vtable: vtable.as_ptr(), refs: AtomicU64::new(1) };
+        let older_address = std::ptr::from_mut(&mut older) as usize;
+        let mut overlap = Table::new();
+        overlap.insert(older_address, entry(0x30_0000, &tex_16k, true, true));
+        let (_, unmap) = overlap.insert(13, entry(0x30_0000, &tex_64k, true, true));
+        assert_eq!(unmap, vec![older_address]);
+        assert!(unsafe { clone_resources(&unmap, true) }.is_empty());
+        assert_eq!(older.refs.load(Ordering::Relaxed), 1);
+        let refs = unsafe { clone_resources(&unmap, false) };
+        assert_eq!(older.refs.load(Ordering::Relaxed), 2);
+        drop(refs);
+        assert_eq!(older.refs.load(Ordering::Relaxed), 1);
     }
 
     /// Real GPU (#248): placed title textures share `vram::Pages` so streaming unreleased
@@ -4331,5 +4450,23 @@ mod tests {
         assert_eq!(delta, 0, "a shadowed pending texture released: no delta");
         pending += delta;
         assert_eq!(pending, counted(&t));
+    }
+
+    /// (upstream) A batch holds at most `BATCH_ITEMS` textures of one device and `cap` bytes; an
+    /// empty one takes its first texture even past the cap.
+    #[test]
+    fn batch_fits_caps_items_bytes_and_device() {
+        let cap = 32 << 20;
+        assert!(batch_fits(0, 0, 0, 1, cap + 4096, cap));
+        assert!(!batch_fits(1, cap + 4096, 1, 1, 4096, cap));
+        assert!(batch_fits(BATCH_ITEMS - 1, (BATCH_ITEMS - 1) * 4096, 1, 1, 4096, cap));
+        assert!(!batch_fits(BATCH_ITEMS, BATCH_ITEMS * 4096, 1, 1, 4096, cap));
+        assert!(batch_fits(1, cap - 4096, 1, 1, 4096, cap));
+        assert!(!batch_fits(1, cap - 4096, 1, 1, 4097, cap));
+        assert!(!batch_fits(1, usize::MAX - 10, 1, 1, 100, cap));
+        assert!(!batch_fits(1, 4096, 1, 2, 4096, cap));
+        // the cap the uploads go with (`XCL_UPLOAD_STAGING_MB`)
+        assert!(batch_fits(1, 0, 1, 1, texture::batch_bytes(), texture::batch_bytes()));
+        assert!(!batch_fits(1, 1, 1, 1, texture::batch_bytes(), texture::batch_bytes()));
     }
 }

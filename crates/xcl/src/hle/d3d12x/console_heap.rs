@@ -343,9 +343,23 @@ pub fn register(obj: usize, n: u32, pc_cpu: u64, pc_gpu: u64, inc: u32, sampler:
 
 /// The heap object was released for good: its slots go back to unified memory.
 pub fn unregister(obj: usize) {
+    unregister_with_resync(obj, crate::util::mac_host());
+}
+
+fn unregister_with_resync(obj: usize, track_resync: bool) {
     let gone = {
         let mut heaps = HEAPS.lock().unwrap();
-        heaps.iter().position(|h| h.obj == obj).map(|i| heaps.swap_remove(i))
+        heaps.iter().position(|h| h.obj == obj).map(|i| {
+            // Keep registration serialized with tag removal: COM addresses can be reused.
+            if track_resync {
+                if let Ok(mut tags) = LAST_TAGS.lock() {
+                    if let Some(tags) = tags.as_mut() {
+                        tags.retain(|&(heap, _), _| heap != obj);
+                    }
+                }
+            }
+            heaps.swap_remove(i)
+        })
     };
     if let Some(h) = gone {
         // (the view census: the title heap's descriptors go with it before its places go back;
@@ -368,11 +382,6 @@ pub fn unregister(obj: usize) {
                 }
             }
             Memory::Title => unsafe { crate::hle::kernelx::runtime_free(h.shadow, crate::hle::kernelx::D3D_DESCRIPTOR_HEAP) },
-        }
-        if let Ok(mut tags) = LAST_TAGS.lock() {
-            if let Some(m) = tags.as_mut() {
-                m.retain(|&(o, _), _| o != obj);
-            }
         }
         // (XCL's views in its slots: the memory may be another heap's next)
         let end = h.shadow.saturating_add(h.n as usize * h.slot_bytes() as usize);
@@ -831,7 +840,7 @@ pub fn words_at(addr32: u32) -> Option<[u32; 8]> {
     Some(w)
 }
 
-static LAST_TAGS: Mutex<Option<HashMap<(usize, u32), (u64, u32)>>> = Mutex::new(None);
+static LAST_TAGS: Mutex<Option<HashMap<(usize, u32), u64>>> = Mutex::new(None);
 
 /// Brings the host descriptor heap (`GLOBAL`) up to date with descriptors the title wrote into
 /// heap memory itself (copies of whole slots or converting image slots to buffers/CBVs/zeroes),
@@ -851,7 +860,7 @@ static LAST_TAGS: Mutex<Option<HashMap<(usize, u32), (u64, u32)>>> = Mutex::new(
 ///
 /// Each slot found changed is also shown to `outside::HeapVs`: buffer V#s outside unified memory
 /// are counted, their pages noted after the heaps' locks are let go.
-pub unsafe fn resync_title_writes(_queue: *mut std::ffi::c_void) {
+pub unsafe fn resync_title_writes() {
     let mut found = super::outside::HeapVs::new();
     resync_slots(&mut found);
     found.flush();
@@ -917,10 +926,8 @@ unsafe fn resync_slots(found: &mut super::outside::HeapVs) {
                 let w = std::slice::from_raw_parts(slot_va as *const u32, 8);
                 let tag = ((w[3] as u64) << 32) | (w[0] as u64);
                 let own_idx = first + 2 * (k - k_start);
-                if let Some(&(prev_tag, _)) = tags.get(&(h.obj, k)) {
-                    if prev_tag == tag {
-                        continue;
-                    }
+                if tags.get(&(h.obj, k)) == Some(&tag) {
+                    continue;
                 }
                 // (a slot whose words changed since the last submit: counted when it is a buffer
                 // V# outside unified memory – `outside`)
@@ -970,7 +977,7 @@ unsafe fn resync_slots(found: &mut super::outside::HeapVs) {
                     }
                     Mirror::Nothing => {}
                 });
-                tags.insert((h.obj, k), (tag, w[0]));
+                tags.insert((h.obj, k), tag);
             }
         }
     }
@@ -995,6 +1002,39 @@ mod tests {
         r.forget(0x100, 0x120);
         assert!(r.wrote.is_empty(), "a heap's slots forgotten when it goes");
         assert_eq!(full_line(WROTE_MAX), "D3D12.X: XCL_SKIP_CS: XCL's record of the views it writes is full (131072 slots): later slots' writers are unknown");
+    }
+
+    #[test]
+    fn unregister_clears_cached_resync_tags_for_that_heap() {
+        let obj_a = 0xDEAD_1001usize;
+        let obj_b = 0xDEAD_1002usize;
+        HEAPS.lock().unwrap().push(Heap {
+            obj: obj_a,
+            shadow: 0,
+            n: 4,
+            pc_cpu: 0,
+            pc_gpu: 0,
+            inc: 32,
+            sampler: false,
+            pages: vec![UNMAPPED],
+            visible: true,
+            memory: Memory::Uma,
+        });
+        {
+            let mut lock = LAST_TAGS.lock().unwrap();
+            let tags = lock.get_or_insert_with(HashMap::new);
+            tags.insert((obj_a, 0), 0x1111);
+            tags.insert((obj_a, 3), 0x2222);
+            tags.insert((obj_b, 0), 0x3333);
+        }
+        // Exercise the Mac cleanup path on any test host.
+        unregister_with_resync(obj_a, true);
+        assert!(start(obj_a).is_none());
+        let mut lock = LAST_TAGS.lock().unwrap();
+        let tags = lock.as_mut().unwrap();
+        assert!(!tags.contains_key(&(obj_a, 0)));
+        assert!(!tags.contains_key(&(obj_a, 3)));
+        assert_eq!(tags.remove(&(obj_b, 0)), Some(0x3333));
     }
 
     /// Ranges of the shared heap: released ones first (first fit, split), then new ones, and
@@ -1151,12 +1191,12 @@ mod tests {
         write(&s[1], &[base2 as u32, (base2 >> 32) as u32, 0, 9 << 28, 0, 0, 0, 0]);
         write(&s[2], &vsharp(inside));
         unsafe {
-            resync_title_writes(std::ptr::null_mut());
-            resync_title_writes(std::ptr::null_mut());
+            resync_title_writes();
+            resync_title_writes();
         }
         let seen = (heap_seen_for_test(base), heap_seen_for_test(base2), heap_seen_for_test(inside));
         write(&s[0], &vsharp(base + 0x40));
-        unsafe { resync_title_writes(std::ptr::null_mut()) };
+        unsafe { resync_title_writes() };
         let again = heap_seen_for_test(base + 0x40);
         unregister(obj);
         // (before the reservation goes: a later test's may get its address)

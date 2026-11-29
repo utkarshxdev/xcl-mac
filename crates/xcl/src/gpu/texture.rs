@@ -320,12 +320,17 @@ impl Uploader {
                 return Ok((b.clone(), *p));
             }
         }
-        let cap = kept_capacity(bytes, cap);
+        let cap = kept_capacity(bytes, cap).ok_or("texture upload buffer size overflow")?;
+        // The kept buffer has passed its last copy's fence (each run waits for its own, and an
+        // uploader whose wait failed is forgotten, never kept): let it go before the bigger one is
+        // made, so that growing never holds both (upstream 9db0989).
+        if let Some((_, _, old)) = self.staging.take() {
+            STAGING_BYTES.fetch_sub(old, std::sync::atomic::Ordering::Relaxed);
+        }
         let b = buffer(dev, cap)?;
         let mut p = std::ptr::null_mut();
         b.Map(0, None, Some(&mut p)).map_err(err)?;
-        let old = self.staging.as_ref().map_or(0, |s| s.2);
-        STAGING_BYTES.fetch_add(cap - old, std::sync::atomic::Ordering::Relaxed);
+        STAGING_BYTES.fetch_add(cap, std::sync::atomic::Ordering::Relaxed);
         self.staging = Some((b.clone(), p as *mut u8, cap));
         Ok((b, p as *mut u8))
     }
@@ -334,9 +339,10 @@ impl Uploader {
 /// The kept upload buffer's capacity for a run of `bytes` when the one kept is smaller (or there is
 /// none): 4 MiB or the next power of two of `bytes`, as before 0023.2 – but never above the cap,
 /// which a run on the kept buffer is never over (`plan_runs`; with a cap under 4 MiB, the cap).
-fn kept_capacity(bytes: u64, cap: Option<u64>) -> u64 {
-    let grown = bytes.max(STAGING_MIN).next_power_of_two();
-    cap.map_or(grown, |c| grown.min(c.max(bytes)))
+/// None when that power of two is past u64 (upstream 9db0989's overflow check).
+fn kept_capacity(bytes: u64, cap: Option<u64>) -> Option<u64> {
+    let grown = bytes.max(STAGING_MIN).checked_next_power_of_two()?;
+    Some(cap.map_or(grown, |c| grown.min(c.max(bytes))))
 }
 
 /// An upload buffer of its own for one texture whose staging is over the cap (`Run::own`), the
@@ -1303,7 +1309,7 @@ mod tests {
         assert!(runs.iter().all(|r| !r.own && r.bytes <= STAGING_CAP && r.bases[0] == 0), "{runs:?}");
         assert_eq!((runs[1].items.clone(), runs[2].items.clone()), (128..256, 256..300));
         assert_eq!(runs[2].bases, (0..44).map(|k| k * mib).collect::<Vec<_>>());
-        assert!(runs.iter().all(|r| kept_capacity(r.bytes, cap) <= STAGING_CAP));
+        assert!(runs.iter().all(|r| kept_capacity(r.bytes, cap).is_some_and(|c| c <= STAGING_CAP)));
         // a texture of 200 MiB between smaller ones: alone, through a buffer of its own
         assert_eq!(
             plan_runs(&[3 * mib, 5 * mib, 200 * mib, 7 * mib], cap),
@@ -1322,7 +1328,7 @@ mod tests {
         // no cap: one run of everything, its buffer grown as before 0023.2
         let runs = plan_runs(&[mib; 300], None);
         assert_eq!((runs.len(), runs[0].items.clone(), runs[0].bytes, runs[0].own), (1, 0..300, 300 * mib, false));
-        assert_eq!(kept_capacity(runs[0].bytes, None), 512 * mib);
+        assert_eq!(kept_capacity(runs[0].bytes, None), Some(512 * mib));
         assert_eq!(plan_runs(&[200 * mib, mib], None).len(), 1);
         assert!(plan_runs(&[], cap).is_empty());
     }
@@ -1345,12 +1351,13 @@ mod tests {
         assert_eq!(batch_bytes_for(Some(128 * mib)), 128 << 20);
         assert_eq!(batch_bytes_for(Some(16 * mib)), 16 << 20);
         assert_eq!(batch_bytes_for(None), 256 << 20);
-        assert_eq!(kept_capacity(mib, Some(128 * mib)), 4 * mib);
-        assert_eq!(kept_capacity(33 * mib, Some(128 * mib)), 64 * mib);
-        assert_eq!(kept_capacity(100 * mib, Some(128 * mib)), 128 * mib);
-        assert_eq!(kept_capacity(128 * mib, Some(128 * mib)), 128 * mib);
-        assert_eq!(kept_capacity(129 * mib, None), 256 * mib, "no cap: as before 0023.2");
-        assert_eq!(kept_capacity(700 << 10, Some(mib)), mib, "a cap under 4 MiB: the cap");
+        assert_eq!(kept_capacity(mib, Some(128 * mib)), Some(4 * mib));
+        assert_eq!(kept_capacity(33 * mib, Some(128 * mib)), Some(64 * mib));
+        assert_eq!(kept_capacity(100 * mib, Some(128 * mib)), Some(128 * mib));
+        assert_eq!(kept_capacity(128 * mib, Some(128 * mib)), Some(128 * mib));
+        assert_eq!(kept_capacity(129 * mib, None), Some(256 * mib), "no cap: as before 0023.2");
+        assert_eq!(kept_capacity(u64::MAX, None), None, "past u64: an error, not a buffer of 0 bytes");
+        assert_eq!(kept_capacity(700 << 10, Some(mib)), Some(mib), "a cap under 4 MiB: the cap");
         let env = std::env::var("XCL_UPLOAD_STAGING_MB").ok();
         assert_eq!(staging_cap(), staging_cap_for(env.as_deref()), "this process's switch");
         assert_eq!(batch_bytes(), batch_bytes_for(staging_cap()));
@@ -1410,6 +1417,104 @@ mod tests {
         let mut executed = false;
         assert_eq!(run_all(&one, &[0, 1, 2], Vec::new(), &mut executed, |_| Err(RunError::After("lost".into()))), Err("lost".to_string()));
         assert!(executed);
+    }
+
+    /// (upstream 9db0989) A large mixed batch – a 128 MiB RGBA texture, then it with a 4 MiB BC7
+    /// one – reads back byte for byte and keeps its staging tight: under the cap (`staging_cap`,
+    /// 128 MiB by default) the 132 MiB batch goes in two runs on the kept buffer of 128 MiB, which
+    /// the repeated batch reuses; no D3D12 debug errors with XCL_D3D12_DEBUG.
+    #[test]
+    fn gpu_large_mixed_upload_keeps_tight_staging_and_exact_pixels() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory6};
+
+        unsafe {
+            if std::env::var_os("XCL_D3D12_DEBUG").is_some() {
+                match crate::gpu::agility::configuration_interface::<ID3D12Debug>(&CLSID_D3D12Debug) {
+                    Ok(debug) => debug.EnableDebugLayer(),
+                    Err(error) => println!("D3D12 debug layer unavailable: {error}"),
+                }
+            }
+            let factory: IDXGIFactory6 = CreateDXGIFactory1().expect("DXGI factory");
+            let selector = crate::gpu::adapter::Selector::from_env_or("auto");
+            let selected = crate::gpu::adapter::candidates(&factory, &selector).into_iter().find_map(|(a, desc)| {
+                crate::gpu::agility::create_device(&a, D3D_FEATURE_LEVEL_11_0).ok().map(|dev| (dev, desc))
+            });
+            let Some((dev, desc)) = selected else {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            };
+            println!("large upload adapter: {}", String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'));
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            // the default cap on this thread whatever XCL_UPLOAD_STAGING_MB says, and no uploader an
+            // earlier queue left at this queue's address
+            let _cap = cap_for_test(Some(STAGING_CAP));
+            forget_uploader(&queue);
+            let make = |width, height, format| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: width, Height: height,
+                    DepthOrArraySize: 1, MipLevels: 1, Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+                };
+                let mut out = None::<ID3D12Resource>;
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, SHADER_READ, None, &mut out).unwrap();
+                out.unwrap()
+            };
+            let pixels = |rows: usize, row_bytes: usize, seed: u8| {
+                let data = (0..rows * row_bytes).map(|i| (i as u8).wrapping_mul(31) ^ (i >> 13) as u8 ^ seed).collect();
+                vec![Subresource { depth: 1, rows, row_bytes, data }]
+            };
+            let rgba = (make(8192, 4096, DXGI_FORMAT_R8G8B8A8_UNORM), pixels(4096, 32768, 27), vec![SHADER_READ]);
+            let bc7 = (make(2048, 2048, DXGI_FORMAT_BC7_UNORM), pixels(512, 8192, 91), vec![SHADER_READ]);
+            let key = queue.as_raw() as usize;
+            let kept = || {
+                let guard = UPLOADERS.lock().unwrap();
+                let stage = guard.as_ref().unwrap()[&key].staging.as_ref().unwrap();
+                (stage.0.as_raw() as usize, stage.2)
+            };
+            let batch = [rgba, bc7];
+            assert!(upload_batch(&dev, &queue, &batch[..1]).unwrap().is_empty());
+            let first = kept();
+            let before = std::time::Instant::now();
+            assert!(upload_batch(&dev, &queue, &batch).unwrap().is_empty());
+            let growth = before.elapsed();
+            let grown = kept();
+            for (resource, bytes, _) in &batch {
+                assert!(read_back(&dev, &queue, resource, bytes) == *bytes, "mixed batch pixel mismatch");
+            }
+            let before = std::time::Instant::now();
+            assert!(upload_batch(&dev, &queue, &batch).unwrap().is_empty());
+            let repeat = before.elapsed();
+            let reused = kept();
+            for (resource, bytes, _) in &batch {
+                assert!(read_back(&dev, &queue, resource, bytes) == *bytes, "repeat pixel mismatch");
+            }
+            // Drop the test's large uploader after its last copy fence and readbacks have passed.
+            let uploader = UPLOADERS.lock().unwrap().as_mut().unwrap().remove(&key);
+            drop(uploader);
+            if let Ok(info) = dev.cast::<ID3D12InfoQueue>() {
+                let mut errors = 0;
+                for index in 0..info.GetNumStoredMessagesAllowedByRetrievalFilter() {
+                    let mut size = 0;
+                    info.GetMessage(index, None, &mut size).unwrap();
+                    let mut buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+                    let msg = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    info.GetMessage(index, Some(msg), &mut size).unwrap();
+                    if matches!((*msg).Severity, D3D12_MESSAGE_SEVERITY_ERROR | D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+                        errors += 1;
+                    }
+                }
+                println!("D3D12 debug errors or corruption messages: {errors}");
+                assert_eq!(errors, 0);
+            }
+            println!("large upload: request={} B first_capacity={} B grown_capacity={} B growth={growth:?} repeat={repeat:?} byte_exact=true",
+                (128 + 4) << 20, first.1, grown.1);
+            assert_eq!(first.1, 128 << 20);
+            assert_eq!(grown, first, "132 MiB at the cap of 128 MiB: two runs on the kept buffer, never a bigger one");
+            assert_eq!(grown, reused, "the repeated batch must reuse the staging buffer");
+        }
     }
 
     /// Mean |level `k` - level `k - 1` scaled down 2×| per channel (0..255 scale) of a texture
