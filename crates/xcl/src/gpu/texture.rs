@@ -247,10 +247,23 @@ struct SubmittedUpload {
     destinations: Vec<ID3D12Resource>,
     bytes: u64,
     signalled: bool,
+    before_copy: Option<u64>,
     trace: Option<UploadTrace>,
 }
 
 impl SubmittedUpload {
+    fn queue_progress(&self, completed: u64, target: u64) -> &'static str {
+        if completed >= target {
+            "upload completed"
+        } else {
+            match self.before_copy {
+                Some(before) if completed >= before => "queue reached upload; completion pending",
+                Some(_) => "earlier queue work pending",
+                None => "upload pending; no pre-copy marker",
+            }
+        }
+    }
+
     fn signal<E>(&mut self, enqueue: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
         if !self.signalled {
             enqueue()?;
@@ -306,9 +319,18 @@ impl Uploader {
         let trace = batch.trace.take();
         let count = batch.destinations.len();
         let bytes = batch.bytes;
+        let before = batch.before_copy;
         let mut reported = false;
         let mut slow = |done, event_timeout| {
             if let Some(t) = &trace {
+                let progress = batch.queue_progress(done, target);
+                crate::xlog_info!(
+                    "GPU progress: upload queue {key:#x}, {} ms, fence {done:#x}, before {before:x?}, after {target:#x}: {progress}",
+                    started.elapsed().as_millis()
+                );
+                if reported {
+                    return;
+                }
                 let device = dev.GetDeviceRemovedReason().err();
                 crate::xlog_warn!(
                     "texture upload slow: upload queue {key:#x}, calling queue {:#x}, {count} textures, {bytes} staging bytes, fence target {target:#x}, completed {done:#x}, event_timeout={event_timeout}, device={device:?}; pending queue waits: {}",
@@ -331,8 +353,9 @@ impl Uploader {
         if let Some(t) = trace.filter(|_| reported || result.is_err()) {
             let done = fence::completed_value(&self.fence, dev);
             let device = dev.GetDeviceRemovedReason().err();
+            let progress = done.as_ref().map_or("device removed", |&done| batch.queue_progress(done, target));
             crate::xlog_info!(
-                "texture upload wait ended: upload queue {key:#x}, calling queue {:#x}, {count} textures, {bytes} staging bytes, fence target {target:#x}, completed {done:x?}, device={device:?}, elapsed {} ms, result={result:?}; pending queue waits: {}",
+                "texture upload wait ended: upload queue {key:#x}, calling queue {:#x}, {count} textures, {bytes} staging bytes, fence target {target:#x}, completed {done:x?}, before {before:x?}, {progress}, device={device:?}, elapsed {} ms, result={result:?}; pending queue waits: {}",
                 t.caller, started.elapsed().as_millis(), (t.pending_mappings)()
             );
         }
@@ -417,10 +440,25 @@ pub(crate) unsafe fn upload_batch_traced(
     }
     up.list.Close().map_err(err)?;
     let list = windows::core::Interface::cast(&up.list).map_err(err)?;
+    // The same GPU fence brackets the copy. Its first marker is behind all prior
+    // work on this queue; the second marker is behind the copy itself.
+    let before_copy = if trace.is_some() {
+        up.value += 1;
+        match queue.Signal(&up.fence, up.value) {
+            Ok(()) => Some(up.value),
+            Err(e) => {
+                crate::xlog_warn!("GPU progress: queue {key:#x} could not signal pre-upload fence {:#x}: {e}", up.value);
+                None
+            }
+        }
+    } else {
+        None
+    };
     up.submitted = Some(SubmittedUpload {
         destinations: planned.iter().map(|&(index, _, _)| items[index].0.clone()).collect(),
         bytes: total,
         signalled: false,
+        before_copy,
         trace,
     });
     up.value += 1;
@@ -882,7 +920,7 @@ mod tests {
 
     #[test]
     fn failed_upload_signal_can_retry_without_submitting_another_copy() {
-        let mut batch = SubmittedUpload { destinations: Vec::new(), bytes: 0, signalled: false, trace: None };
+        let mut batch = SubmittedUpload { destinations: Vec::new(), bytes: 0, signalled: false, before_copy: None, trace: None };
         assert_eq!(batch.signal(|| Err("signal failed")), Err("signal failed"));
         assert!(!batch.signalled);
         assert_eq!(batch.signal(|| Ok::<_, &str>(())), Ok(()));
@@ -901,21 +939,26 @@ mod tests {
             let (staging, _) = up.staging(&dev, 256).unwrap();
             let destination = buffer(&dev, 256).unwrap();
             let address = windows::core::Interface::as_raw(&destination);
-            up.value = 1;
+            up.value = 2;
             // Model an accepted signal which the GPU has not reached. Nothing needs to hang
             // on a real GPU to exercise the timeout and the exact retained uploader.
             up.submitted = Some(SubmittedUpload {
                 destinations: vec![destination],
                 bytes: 256,
                 signalled: true,
+                before_copy: Some(1),
                 trace: Some(UploadTrace { caller: 0x1234, pending_mappings: || "synthetic mapping wait".into(), recent_submissions: || {} }),
             });
             assert!(up.finish_submitted(&dev, &queue, 1_050).unwrap_err().contains("still pending"));
             let batch = up.submitted.as_ref().expect("timeout keeps the in-flight upload");
             assert_eq!(windows::core::Interface::as_raw(&batch.destinations[0]), address);
             assert_eq!(batch.destinations[0].GetDesc().Width, 256);
+            assert_eq!(batch.queue_progress(0, 2), "earlier queue work pending");
             assert_eq!(up.staging.as_ref().unwrap().0, staging);
             up.fence.Signal(1).unwrap();
+            assert_eq!(batch.queue_progress(1, 2), "queue reached upload; completion pending");
+            assert!(up.finish_submitted(&dev, &queue, 0).is_err());
+            up.fence.Signal(2).unwrap();
             up.finish_submitted(&dev, &queue, 0).unwrap();
             assert!(up.submitted.is_none());
         }
@@ -967,7 +1010,14 @@ mod tests {
             let mut buffers = Vec::new();
             for round in 0..2u8 {
                 let items: Vec<_> = textures.iter().enumerate().map(|(i, r)| (r.clone(), subs(r, round * 16 + i as u8), vec![SHADER_READ])).collect();
-                assert!(upload_batch(&dev, &queue, &items).unwrap().is_empty(), "round {round}: an upload failed");
+                let trace = (round == 1).then_some(UploadTrace { caller: key, pending_mappings: String::new, recent_submissions: || {} });
+                assert!(upload_batch_traced(&dev, &queue, &items, trace).unwrap().is_empty(), "round {round}: an upload failed");
+                {
+                    let uploaders = UPLOADERS.lock().unwrap();
+                    let uploader = &uploaders.as_ref().unwrap()[&key];
+                    assert_eq!(uploader.value, if round == 0 { 1 } else { 3 });
+                    assert!(uploader.fence.GetCompletedValue() >= uploader.value);
+                }
                 for (i, (r, want, _)) in items.iter().enumerate() {
                     let got = read_back(&dev, &queue, r, want);
                     for (k, (g, w)) in got.iter().zip(want).enumerate() {

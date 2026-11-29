@@ -65,11 +65,11 @@ pub(crate) unsafe fn wait(
     wait_observed(fence, target, dev, event, timeout_ms, None)
 }
 
-/// For diagnostics, sample an outstanding wait at one second without changing its deadline
-/// or arming a second event. A completed sample on a slice timeout is logged before returning.
+/// For diagnostics, sample an outstanding wait every second without changing its deadline
+/// or arming another event.
 pub(crate) unsafe fn wait_observed(
     fence: &ID3D12Fence, target: u64, dev: &ID3D12Device, event: Option<HANDLE>, timeout_ms: u32,
-    mut slow: Option<&mut dyn FnMut(u64, bool)>,
+    mut observe: Option<&mut dyn FnMut(u64, bool)>,
 ) -> Result<(), FenceError> {
     const SLOW_MS: u32 = 1_000;
     if completed_value(fence, dev)? >= target {
@@ -89,9 +89,10 @@ pub(crate) unsafe fn wait_observed(
     }
     let start = Instant::now();
     let mut remaining = timeout_ms;
+    let mut next_sample = u128::from(SLOW_MS);
     loop {
-        let slice = if slow.is_some() {
-            remaining.min(SLOW_MS.saturating_sub(start.elapsed().as_millis().min(u128::from(SLOW_MS)) as u32))
+        let slice = if observe.is_some() {
+            (remaining as u128).min(next_sample.saturating_sub(start.elapsed().as_millis())) as u32
         } else {
             remaining
         };
@@ -105,9 +106,10 @@ pub(crate) unsafe fn wait_observed(
             return Err(FenceError::UnexpectedWait(status.0));
         }
         let elapsed = start.elapsed().as_millis();
-        if timeout_ms > SLOW_MS && (elapsed >= u128::from(SLOW_MS) || (status == WAIT_TIMEOUT && slice < remaining)) {
-            if let Some(report) = slow.take() {
+        if timeout_ms > SLOW_MS && (elapsed >= next_sample || (status == WAIT_TIMEOUT && slice < remaining)) {
+            if let Some(report) = observe.as_mut() {
                 report(completed, status == WAIT_TIMEOUT);
+                next_sample = elapsed.max(next_sample) + u128::from(SLOW_MS);
             }
         }
         if completed >= target {
@@ -116,7 +118,7 @@ pub(crate) unsafe fn wait_observed(
         if (status == WAIT_TIMEOUT && slice == remaining) || elapsed >= u128::from(timeout_ms) {
             return Err(dev.GetDeviceRemovedReason().err().map_or(FenceError::Timeout(timeout_ms), FenceError::Removed));
         }
-        remaining = timeout_ms - elapsed as u32;
+        remaining = u128::from(timeout_ms).saturating_sub(start.elapsed().as_millis()) as u32;
     }
 }
 
@@ -206,13 +208,13 @@ mod tests {
     }
 
     #[test]
-    fn slow_observation_does_not_rearm_or_end_the_wait_at_one_second() {
+    fn slow_observation_samples_twice_without_rearming_or_extending_the_wait() {
         let mut samples = Vec::new();
         let (result, arms) = mock_wait_observed(
-            6, 7, None, S_OK, S_OK, (1_050, Some(&mut |done, timed_out| samples.push((done, timed_out)))),
+            6, 7, None, S_OK, S_OK, (2_100, Some(&mut |done, timed_out| samples.push((done, timed_out)))),
         );
-        assert!(matches!(result, Err(FenceError::Timeout(1_050))));
-        assert_eq!(samples, [(6, true)]);
+        assert!(matches!(result, Err(FenceError::Timeout(2_100))));
+        assert_eq!(samples, [(6, true), (6, true)]);
         assert_eq!(arms, 1);
     }
 
