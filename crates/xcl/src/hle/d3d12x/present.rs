@@ -1697,11 +1697,20 @@ mod tests {
             let dummy_obj_unmapped: *const usize = &unmapped_vtable;
             assert!(backbuffer_like(dummy_obj_unmapped as usize).is_none());
 
-            // Readable vtable but truncated (less than 88 bytes, e.g. 64 bytes)
-            let truncated_vtable = [0usize; 8];
-            let vtable_ptr: usize = truncated_vtable.as_ptr() as usize;
-            let dummy_obj_truncated: *const usize = &vtable_ptr;
-            assert!(backbuffer_like(dummy_obj_truncated as usize).is_none());
+            // Readable vtable but truncated (less than 88 bytes, e.g. 64 bytes): the last 64 bytes of
+            // a page with no page after it – on the stack, the bytes past such an array are readable,
+            // and slot 10 was whatever the stack held there (a pointer into the stack, called)
+            {
+                use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+                let pages = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE) as usize;
+                assert_ne!(pages, 0);
+                assert_ne!(VirtualAlloc(pages as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) as usize, 0);
+                let vtable_ptr: usize = pages + 0x1000 - 64;
+                let dummy_obj_truncated: *const usize = &vtable_ptr;
+                assert_eq!(check_resource_desc_slot(dummy_obj_truncated as usize), Err("resource vtable is misaligned or unreadable"));
+                assert!(backbuffer_like(dummy_obj_truncated as usize).is_none());
+                VirtualFree(pages as *mut _, 0, MEM_RELEASE);
+            }
 
             // Readable vtable (>= 88 bytes) but null GetDesc function pointer at slot 10
             let mut vtable_with_null_fn = [0usize; 15];
