@@ -205,9 +205,13 @@ fn worker(queue: usize) -> Option<mpsc::Sender<Job>> {
                 let seen = job.fence.GetCompletedValue();
                 LAST_SEEN.store(seen, Ordering::Relaxed);
                 phase(2);
-                // a removed device (the fence reads all ones): its readbacks are invalid, and the
-                // title stops on the removal – the writes are not done (upstream 9db0989)
+                // a removed device (the fence reads all ones): its readbacks are invalid – the writes
+                // are not done (upstream 9db0989) – and the title is stopped here with the report,
+                // as at its next submit or present (`real::stop_if_device_removed`): a title waiting
+                // on a marker of this job would not get there. (A device that still answers: the
+                // writes are left out, as upstream does.)
                 let writes: &[Write] = if seen == u64::MAX {
+                    super::real::stop_if_device_removed();
                     static REMOVED: std::sync::Once = std::sync::Once::new();
                     REMOVED.call_once(|| crate::xlog_warn!("D3D12.X: writes after the GPU: the device was removed – the writes of its submissions are not done ({} in the first)", job.writes.len()));
                     &[]
@@ -528,6 +532,51 @@ mod tests {
             assert_eq!(second_completed, 1);
             assert_eq!(first_before_completion, 0);
             assert_eq!(fence_before_completion, 0);
+        }
+    }
+
+    /// A submission whose fence reads all ones – what a removed device's fences read – while the
+    /// device still answers (`real::stop_if_device_removed` finds nothing to stop): its writes are
+    /// not done (upstream 9db0989), its `done` fence is still signalled, so a queue that waits on
+    /// it goes on, and the queue's next job is done as usual.
+    #[test]
+    fn a_fence_at_all_ones_leaves_the_writes_out_and_still_signals_done() {
+        use std::time::{Duration, Instant};
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                crate::gpu::recomp::runner::skip_test("no GPU");
+                return;
+            }
+            let dev = dev.unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            fence.Signal(u64::MAX).unwrap();
+            assert_eq!(fence.GetCompletedValue(), u64::MAX);
+            let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let next_fence: ID3D12Fence = dev.CreateFence(1, D3D12_FENCE_FLAG_NONE).unwrap();
+            let marker = Box::leak(Box::new(AtomicU32::new(0))) as &AtomicU32;
+            let next = Box::leak(Box::new(AtomicU32::new(0))) as &AtomicU32;
+            // (the fence stands for a queue of its own: the worker's key)
+            let key = fence.as_raw() as usize;
+            let tx = worker(key).expect("no worker");
+            let job = |fence: &ID3D12Fence, at: &AtomicU32, word: u32, done: Option<ID3D12Fence>| Job {
+                queue: key,
+                fence: fence.clone(),
+                value: 1,
+                writes: vec![Write::Immediate(at.as_ptr() as usize, vec![word])],
+                done,
+                lists: Vec::new(),
+            };
+            tx.send(job(&fence, marker, 1, Some(done.clone()))).unwrap();
+            tx.send(job(&next_fence, next, 7, None)).unwrap();
+            let start = Instant::now();
+            while next.load(Ordering::Acquire) == 0 {
+                assert!(start.elapsed() < Duration::from_secs(5), "the queue's next job was never done");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(done.GetCompletedValue(), 1, "done signalled for the job at all ones");
+            assert_eq!(marker.load(Ordering::Acquire), 0, "no write for a fence at all ones");
+            assert_eq!(next.load(Ordering::Acquire), 7);
         }
     }
 
