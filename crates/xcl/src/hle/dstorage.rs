@@ -652,8 +652,9 @@ unsafe extern "system" fn factory_create_queue1(p: *mut c_void, desc: *const u8,
         static SEEN: AtomicBool = AtomicBool::new(false);
         if !SEEN.swap(true, Ordering::Relaxed) {
             crate::xlog_info!(
-                "DirectStorage: CreateQueue1 (0x20 desc), options = {extra:#x} (auto_submit_disabled = {})",
-                extra & QUEUE_OPT_AUTO_SUBMIT_DISABLED != 0
+                "DirectStorage: CreateQueue1 (0x20 desc), options = {extra:#x} (auto_submit_disabled = {}{})",
+                extra & QUEUE_OPT_AUTO_SUBMIT_DISABLED != 0,
+                if extra & QUEUE_OPT_AUTO_SUBMIT_DISABLED != 0 && !honour_auto_submit_disabled() { ", ignored: XCL_DSTORAGE_AUTO_SUBMIT_DISABLED=0" } else { "" }
             );
         }
         if extra & !QUEUE_OPT_AUTO_SUBMIT_DISABLED != 0 {
@@ -989,6 +990,21 @@ unsafe fn snapshot_page_array(ptr: u64, offset: u16, byte_len: u32) -> Result<Ve
 fn late_pages() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("XCL_DSTORAGE_LATE_PAGES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `XCL_DSTORAGE_AUTO_SUBMIT_DISABLED=0`: a queue made with AutoSubmitDisabled (CreateQueue1)
+/// submits by itself at half full as every other queue does, as before upstream 5bff7bd – the
+/// option is ignored, for a run that compares the two. Otherwise (unset, or anything but "0")
+/// such a queue waits for the title's Submit and sends by itself only when full
+/// (`QueueInner::submits_itself`). Read once.
+fn honour_auto_submit_disabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| auto_submit_disabled_switch(std::env::var("XCL_DSTORAGE_AUTO_SUBMIT_DISABLED").ok().as_deref()))
+}
+
+/// `XCL_DSTORAGE_AUTO_SUBMIT_DISABLED`'s value → whether the option is honoured: unless "0".
+fn auto_submit_disabled_switch(v: Option<&str>) -> bool {
+    v.map_or(true, |v| v.trim() != "0")
 }
 
 /// Whether `p` lies on the calling thread's stack: a page array there is gone by the request's
@@ -2125,8 +2141,8 @@ struct QueueInner {
     desc: [u8; 0x18],
     source_memory: bool,
     capacity: usize,
-    /// made with AutoSubmitDisabled (CreateQueue1): it submits by itself only when full
-    /// (`submits_itself`)
+    /// made with AutoSubmitDisabled (CreateQueue1), the option honoured
+    /// (`honour_auto_submit_disabled`): it submits by itself only when full (`submits_itself`)
     auto_submit_disabled: bool,
     pending: Mutex<Pending>,
     cancels: Mutex<Vec<CancelRule>>,
@@ -2784,7 +2800,7 @@ unsafe fn factory_create_queue_with_options(_p: *mut c_void, desc: *const u8, op
         desc: raw,
         source_memory: source == 1,
         capacity,
-        auto_submit_disabled: options & QUEUE_OPT_AUTO_SUBMIT_DISABLED != 0,
+        auto_submit_disabled: options & QUEUE_OPT_AUTO_SUBMIT_DISABLED != 0 && honour_auto_submit_disabled(),
         pending: Mutex::new(Pending::new()),
         cancels: Mutex::new(Vec::new()),
         worker: Mutex::new(None),
@@ -5409,6 +5425,15 @@ mod tests {
             queue_release(q);
             status_release(s);
         }
+    }
+
+    /// `XCL_DSTORAGE_AUTO_SUBMIT_DISABLED`: the queue option is honoured unless the switch is "0",
+    /// which lets such a queue submit by itself at half full as before upstream 5bff7bd (for a run
+    /// that compares the two).
+    #[test]
+    fn auto_submit_disabled_is_honoured_unless_switched_off() {
+        assert!(auto_submit_disabled_switch(None) && auto_submit_disabled_switch(Some("1")) && auto_submit_disabled_switch(Some("")));
+        assert!(!auto_submit_disabled_switch(Some("0")) && !auto_submit_disabled_switch(Some(" 0\n")));
     }
 
     #[test]
