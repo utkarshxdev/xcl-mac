@@ -333,7 +333,10 @@ pub unsafe extern "system" fn wait_frame_event_x(_this: *mut std::ffi::c_void, t
     };
     let mut hs = vec![internal as HANDLE];
     hs.extend(extra);
-    let r = WaitForMultipleObjects(hs.len() as u32, hs.as_ptr(), (flags & WAIT_ALL != 0) as i32, timeout_ms);
+    let r = {
+        let _held = crate::waitwatch::xcl(crate::waitwatch::X_FRAME_EVENT, ty as u64);
+        WaitForMultipleObjects(hs.len() as u32, hs.as_ptr(), (flags & WAIT_ALL != 0) as i32, timeout_ms)
+    };
     ACTIVITY[0].fetch_add(1, Ordering::Relaxed);
     if r == WAIT_TIMEOUT {
         ACTIVITY[1].fetch_add(1, Ordering::Relaxed);

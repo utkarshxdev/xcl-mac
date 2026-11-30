@@ -14,6 +14,7 @@ pub mod acphal;
 pub mod bcpack;
 pub mod d3d12_layout;
 pub mod d3d12x;
+pub mod dbghelp;
 pub mod dstorage;
 pub mod dxcompiler;
 pub mod gameinput;
@@ -44,6 +45,10 @@ pub struct HleModule {
     /// For names we do not implement: real Windows DLLs to try, in order. `"@self"` is
     /// the DLL name the title imported (when it is not our canonical name).
     pub fallback: &'static [&'static str],
+    /// The names routed here are real Windows DLLs, which need not be loaded (`dbghelp`):
+    /// GetModuleHandle answers as the system does – NULL while one is not loaded – and
+    /// LoadLibrary gives the system's module or fails, never XCL's pseudo handle.
+    pub real_dll: bool,
 }
 
 /// The real DLL a name we route here stands for.
@@ -51,7 +56,7 @@ pub const SELF: &str = "@self";
 
 impl HleModule {
     fn new(name: &'static str, list: Vec<(&'static str, usize)>, fallback: &'static [&'static str]) -> Self {
-        HleModule { name, exports: list.into_iter().collect(), ordinals: HashMap::new(), fallback }
+        HleModule { name, exports: list.into_iter().collect(), ordinals: HashMap::new(), fallback, real_dll: false }
     }
 
     /// Kernel family: the names routed here (kernel32.dll, api-ms-win-core-*) are real
@@ -116,6 +121,12 @@ fn build(config: &Config) -> Registry {
         netoff::install_system_hooks();
         let mut m = HleModule::new(netoff::NETOFF, netoff::exports(), &[SELF]);
         m.ordinals = netoff::ordinals().into_iter().collect();
+        modules.push(m);
+    }
+    if dbghelp::enabled() {
+        // the title's crash handler: Wine's MiniDumpWriteDump, kept off XCL's DWARF (`dbghelp`)
+        let mut m = HleModule::new(dbghelp::DBGHELP, dbghelp::exports(), &[SELF]);
+        m.real_dll = true;
         modules.push(m);
     }
     let idx = |n: &str| modules.iter().position(|m| m.name == n).unwrap();
@@ -186,6 +197,9 @@ fn build(config: &Config) -> Registry {
     let c = idx(DXCOMPILER);
     for p in ["dxcompiler_xs.dll", "dxcompiler_x.dll"] {
         routes.push((p.into(), Route::Hle(c)));
+    }
+    if dbghelp::enabled() {
+        routes.push(("dbghelp.dll".into(), Route::Hle(idx(dbghelp::DBGHELP))));
     }
     if offline {
         let n = idx(netoff::NETOFF);

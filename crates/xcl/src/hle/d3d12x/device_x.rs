@@ -225,6 +225,7 @@ pub(super) unsafe extern "system" fn create_shader_cache_session_x(
 /// the desc is a PC D3D12_GRAPHICS_PIPELINE_STATE_DESC with console shaders; the extensions
 /// are not modelled
 pub(super) unsafe extern "system" fn create_graphics_pso_x(this: *mut c_void, desc: *const c_void, extensions: u32, _ext: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("device_x::create_graphics_pso_x");
     static N: AtomicU64 = AtomicU64::new(0);
     if extensions != 0 && once(&N, 1) {
         crate::xlog_info!("D3D12.X: CreateGraphicsPipelineStateX with {extensions} extension(s) – not modelled");
@@ -489,6 +490,22 @@ pub(super) fn depth_bias_cache_len() -> usize {
     DEPTH_BIAS_PSOS.lock().unwrap().as_ref().map_or(0, HashMap::len)
 }
 
+/// (tests) `derived` as the cached depth-bias variant of (`base`, `bias`) – Some – or that entry
+/// taken out again without releasing it – None (a test's fake pipeline is never released).
+#[cfg(test)]
+pub(super) fn set_depth_bias_pso_for_test(base: usize, bias: DepthBias, derived: Option<usize>) {
+    let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    match derived {
+        Some(d) => {
+            m.insert((base, bias), d);
+        }
+        None => {
+            m.remove(&(base, bias));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn register_test_base(pso: usize, dynamic_depth_bias: bool, static_bias: DepthBias) {
     let base = Arc::new(Base {
@@ -657,6 +674,7 @@ pub(super) unsafe extern "system" fn create_derived_pso_x(this: *mut c_void, bas
 
 /// device #86 CreatePipelineState(stream desc, riid, pipeline)
 pub(super) unsafe extern "system" fn create_pipeline_state_x(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("device_x::create_pipeline_state_x");
     real::dev_create_pipeline_state(this, desc, riid, ppv)
 }
 
@@ -1036,6 +1054,7 @@ fn note_alias(va: usize, x: &[u8; 0x38]) {
 /// memory (placed in its UMA heap); a texture gets a PC texture kept in step with the memory
 /// (`title_textures`: detiled as the console lays it out, uploaded again after CPU writes).
 pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void, va: u64, desc: *const u8, state: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("device_x::create_placed_resource_x");
     static N: AtomicU64 = AtomicU64::new(0);
     if desc.is_null() || ppv.is_null() || !crate::gpu::shader::readable(desc as usize, 0x38) {
         return E_INVALIDARG;
@@ -1043,6 +1062,16 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
     let d = pc_resource_desc(&x);
     let buffer = u32::from_le_bytes(d[0..4].try_into().unwrap()) == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32;
+    if crate::hle::kernelx::traced_range(va as usize, 1) {
+        let u64at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+        crate::xlog_info!(
+            "[trace] CreatePlacedResourceX at {va:#x}: dimension {}, width {}, state {state:#x}; console desc {:02x?}; from {}",
+            u32::from_le_bytes(d[0..4].try_into().unwrap()),
+            u64at(0x10),
+            &x[..0x38],
+            crate::hle::kernelx::callers(1)
+        );
+    }
     note_alias(va as usize, &x);
     // console-only state bits (Unicorn Overlord's 4K display target: 0x100000) are not the
     // PC's: the PC refused the resource (E_INVALIDARG) and the title threw
@@ -1059,12 +1088,15 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
         }
     }
     // render targets, depth buffers, UAV textures: in video memory, aliased by address (`vram`);
-    // sampled textures: on the same shared 64 KiB pages when tiled resources allow, else committed
+    // sampled textures: on the same shared 64 KiB pages when tiled resources allow, else – in a
+    // GPU view, `lazy_tex` – reserved with tiles where the title's memory is, else committed
     let flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
     let mut placed_hr = None;
+    let mut made = Made::Committed;
+    let mut pc_bytes = 0u64;
+    let console_bytes = if buffer { None } else { crate::hle::xg::Texture::new(&x).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && s != 0) };
     if !buffer {
         let pc = std::ptr::read_unaligned(d.as_ptr() as *const D3D12_RESOURCE_DESC);
-        let console_bytes = crate::hle::xg::Texture::new(&x).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && s != 0);
         if super::vram::gpu_owned(flags) {
             if let Some(hr) = super::vram::place(this, va as usize, &pc, state, clear, console_bytes, riid, ppv) {
                 if hr >= 0 && !(*ppv).is_null() {
@@ -1072,11 +1104,29 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                         super::title_textures::retire_overlapping(va as usize, bytes as usize);
                     }
                     real::note_title_address(*ppv as usize, va as usize);
+                    note_made(Made::Arena, console_bytes.unwrap_or(0), 0);
+                    made_as(MadeAs { how: Made::Arena, pc: 0, kept: false });
                 }
                 return hr;
             }
+            made = Made::OwnedCommitted;
+            if super::title_textures::census_on() {
+                pc_bytes = real::pc_size(this, &d);
+            }
         } else {
             placed_hr = super::vram::place_pages(this, va as usize, &pc, state, clear, console_bytes, riid, ppv);
+            if placed_hr.is_some() {
+                made = Made::Pages;
+            } else {
+                // (the PC's size: what a lazy texture's tiles are weighed against, and the census)
+                if super::lazy_tex::enabled() || super::title_textures::census_on() {
+                    pc_bytes = real::pc_size(this, &d);
+                }
+                placed_hr = super::lazy_tex::create(this, va as usize, &pc, &x, pc_bytes, state, clear, riid, ppv, &|a, n| super::title_textures::pages_present(a, n));
+                if placed_hr.is_some() {
+                    made = Made::Lazy;
+                }
+            }
         }
     }
     let hr = match placed_hr {
@@ -1088,24 +1138,34 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     };
     if hr >= 0 && !buffer && !(*ppv).is_null() {
         static M: AtomicU64 = AtomicU64::new(0);
-        match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32)) {
+        note_made(made, console_bytes.unwrap_or(0), pc_bytes);
+        match super::title_textures::register(this, *ppv, va as usize, &x, D3D12_RESOURCE_STATES(state as i32), pc_bytes) {
             Ok(()) => {
                 real::note_title_address(*ppv as usize, va as usize);
+                note_source(console_bytes.unwrap_or(0));
+                made_as(MadeAs { how: made, pc: pc_bytes, kept: true });
                 return hr;
             }
-            Err(e) if once(&M, 4) => {
-                let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
-                crate::xlog_warn!(
-                    "D3D12.X: CreatePlacedResourceX texture at {va:#x} (dimension {} {}x{}x{}, {} mips, format {}, {} samples, layout {:#x}, flags {:#x}): not kept in step with the memory ({e})",
-                    u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
-                    u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()), u(0x20), u(0x24), u(0x2C), u(0x30)
-                )
+            Err(e) => {
+                note_made(Made::NotKept, console_bytes.unwrap_or(0), pc_bytes);
+                made_as(MadeAs { how: made, pc: pc_bytes, kept: false });
+                if once(&M, 4) {
+                    let u = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
+                    crate::xlog_warn!(
+                        "D3D12.X: CreatePlacedResourceX texture at {va:#x} (dimension {} {}x{}x{}, {} mips, format {}, {} samples, layout {:#x}, flags {:#x}): not kept in step with the memory ({e})",
+                        u(0), u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()), u(0x18), u16::from_le_bytes(x[0x1C..0x1E].try_into().unwrap()),
+                        u16::from_le_bytes(x[0x1E..0x20].try_into().unwrap()), u(0x20), u(0x24), u(0x2C), u(0x30)
+                    )
+                }
             }
-            Err(_) => {}
         }
     }
     if hr >= 0 && !(*ppv).is_null() {
         real::note_title_address(*ppv as usize, va as usize);
+        // (a buffer reaches this point only with a PC resource of its own: the census, `outside`)
+        if buffer {
+            super::outside::note_placed(*ppv as usize, va as usize, &d);
+        }
     }
     if hr < 0 || once(&N, 4) {
         let w = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
@@ -1124,8 +1184,126 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
 /// device #133 (a retail game): CreatePlacedResourceX with a barrier layout (D3D12_BARRIER_LAYOUT, seen:
 /// 0xFFFFFFFF = undefined for a buffer) in the initial state's place.
 pub(super) unsafe extern "system" fn create_placed_resource_layout_x(this: *mut c_void, va: u64, desc: *const u8, layout: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _xcl_api = crate::waitwatch::api("device_x::create_placed_resource_layout_x");
     real::note_newer_device_method(133);
-    create_placed_resource_x(this, va, desc, layout_state(layout), clear, riid, ppv)
+    with_source(Source::Layout, || create_placed_resource_x(this, va, desc, layout_state(layout), clear, riid, ppv))
+}
+
+/// How a title texture placed in its memory was made (`creation_stats`; the view census).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Made {
+    /// sampled: committed
+    Committed,
+    /// sampled: reserved with tiles where the title's memory is (`lazy_tex`)
+    Lazy,
+    /// sampled: on shared pages (`vram::place_pages`)
+    Pages,
+    /// GPU-owned: in an arena (`vram::place`)
+    Arena,
+    /// GPU-owned: committed (no arena for it)
+    OwnedCommitted,
+    /// of those above, not kept in step with the memory (`title_textures::register` refused it:
+    /// render targets, depth buffers, the console's 116 / 117 floats)
+    NotKept,
+}
+
+/// Which method of the title's made a resource (`with_source`).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Source {
+    /// device #44 CreatePlacedResourceX
+    Placed,
+    /// device #133, the same with a barrier layout
+    Layout,
+    /// a view by address (device #70 / #71, `real::resource_at`)
+    ViewAt,
+    /// CreateCommittedResource of a texture in console memory (`real::place_console_texture`)
+    Committed,
+}
+
+thread_local! {
+    static SOURCE: std::cell::Cell<Source> = const { std::cell::Cell::new(Source::Placed) };
+    /// how the last texture `create_placed_resource_x` made on this thread was made, while the view
+    /// census is on (`made_as`): `real::resource_at` takes it after its call (beside `SOURCE`, on
+    /// the same path)
+    static LAST_MADE: std::cell::Cell<Option<MadeAs>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` making resources for the title's method `s`.
+pub(super) fn with_source<R>(s: Source, f: impl FnOnce() -> R) -> R {
+    let was = SOURCE.with(|c| c.replace(s));
+    let r = f();
+    SOURCE.with(|c| c.set(was));
+    r
+}
+
+/// How `create_placed_resource_x` made a texture (the view census: what a views-by-address one
+/// is, `real::ViewTexture`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MadeAs {
+    pub how: Made,
+    /// the PC's committed size of it (0: not known – arenas, pages)
+    pub pc: u64,
+    /// kept in step with the memory (`title_textures::register` took it)
+    pub kept: bool,
+}
+
+/// The texture just made was made as `m`: kept for this thread's caller while the view census is
+/// on – nothing otherwise (no thread-local on the title's creation path then).
+fn made_as(m: MadeAs) {
+    if super::view_census::on() {
+        LAST_MADE.with(|c| c.set(Some(m)));
+    }
+}
+
+/// How the texture `create_placed_resource_x` last made on this thread was made – taken: the next
+/// take gives None until another is made (None: none since, or the view census is off).
+pub(super) fn take_last_made() -> Option<MadeAs> {
+    LAST_MADE.with(|c| c.take())
+}
+
+/// (count, console bytes, PC bytes) by `Made`
+static MADE: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
+/// (count, console bytes) of the textures kept in step by `Source`
+static SOURCES: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+fn note_made(m: Made, console: u64, pc: u64) {
+    let k = &MADE[m as usize];
+    k[0].fetch_add(1, Ordering::Relaxed);
+    k[1].fetch_add(console, Ordering::Relaxed);
+    k[2].fetch_add(pc, Ordering::Relaxed);
+}
+
+fn note_source(console: u64) {
+    let k = &SOURCES[SOURCE.with(|c| c.get()) as usize];
+    k[0].fetch_add(1, Ordering::Relaxed);
+    k[1].fetch_add(console, Ordering::Relaxed);
+}
+
+/// The title textures placed in its memory so far by how they were made and by the method that
+/// made them, as text (`XCL_ACTIVITY`).
+pub fn creation_stats() -> String {
+    let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let m = |k: Made| {
+        let x = &MADE[k as usize];
+        format!("{} ({} MB, {} MB on the PC)", l(&x[0]), l(&x[1]) >> 20, l(&x[2]) >> 20)
+    };
+    let s = |k: Source| {
+        let x = &SOURCES[k as usize];
+        format!("{} ({} MB)", l(&x[0]), l(&x[1]) >> 20)
+    };
+    format!(
+        "title textures made: sampled committed {}, lazy {}, on pages {}; GPU-owned in arenas {}, committed {}; of those not kept in step {}; kept in step from #44 {}, #133 {}, views by address {}, committed by the title {}",
+        m(Made::Committed),
+        m(Made::Lazy),
+        m(Made::Pages),
+        m(Made::Arena),
+        m(Made::OwnedCommitted),
+        m(Made::NotKept),
+        s(Source::Placed),
+        s(Source::Layout),
+        s(Source::ViewAt),
+        s(Source::Committed)
+    )
 }
 
 /// The resource state (D3D12_RESOURCE_STATES) of a D3D12_BARRIER_LAYOUT (undefined: COMMON).
@@ -1201,6 +1379,27 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
                 super::indirect::register(sig, stride, &list);
             } else if matches!(list.as_slice(), [a] if a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u32) {
                 super::bind::note_dispatch_mesh_signature(sig, stride);
+            } else if matches!(list.as_slice(), [a] if a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32) {
+                // (its group counts are checked before the GPU runs them: `indirect::sanitize`)
+                super::indirect::note_plain_dispatch(sig, stride);
+                super::indirect::warm_up(this as usize);
+            } else if let [a] = list.as_slice() {
+                // (a translated draw's arguments outside unified memory are checked before the GPU
+                // runs them: `indirect::draw_check`)
+                let indexed = a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 as u32;
+                if indexed || a[0] == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32 {
+                    super::indirect::note_plain_draw(sig, stride, indexed);
+                    super::indirect::warm_up(this as usize);
+                }
+            } else if list.iter().any(|a| a[0] <= D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 as u32) {
+                // a draw with vertex or index buffer views among its arguments: not checked (the first 8 told)
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_info!(
+                        "D3D12.X: a draw command signature with other arguments (stride {stride}, argument types {:?}): its ExecuteIndirect are not checked",
+                        list.iter().map(|a| a[0]).collect::<Vec<_>>()
+                    );
+                }
             }
         } else if needs_root {
             super::bind::note_root_changing_signature(sig);
@@ -1212,6 +1411,26 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How a texture was made goes to this thread's caller once (`take_last_made`: a second take
+    /// gives none – a later creation that says nothing never hands over an older one), and only
+    /// while the view census is on (`made_as`; the census-on case in a process of its own with
+    /// `EXTRA_ENV=XCL_ACTIVITY=1`) (M17).
+    #[test]
+    fn a_creations_made_record_is_handed_to_its_caller_once() {
+        let m = MadeAs { how: Made::Lazy, pc: 0x7A1E_4000, kept: true };
+        let _ = take_last_made();
+        LAST_MADE.with(|c| c.set(Some(m)));
+        assert_eq!(take_last_made(), Some(m));
+        assert_eq!(take_last_made(), None, "taken: none left");
+        made_as(MadeAs { kept: false, ..m });
+        assert_eq!(take_last_made(), super::super::view_census::on().then_some(MadeAs { kept: false, ..m }), "kept only with the census on");
+        assert_eq!(take_last_made(), None);
+        // (another thread's is its own)
+        LAST_MADE.with(|c| c.set(Some(m)));
+        assert_eq!(std::thread::spawn(take_last_made).join().unwrap(), None);
+        assert_eq!(take_last_made(), Some(m));
+    }
 
     #[test]
     fn slot_73_preserves_a_null_initial_pipeline_for_command_lists() {
@@ -1430,5 +1649,61 @@ mod tests {
         assert!(is_shader_cache_session_guid(&IID_SHADER_CACHE_SESSION1));
         assert!(!is_shader_cache_session_guid(&IID_XBOX_DMA_COMMAND_LIST));
         assert!(!is_shader_cache_session_guid(&IID_GRAPHICS_COMMAND_LIST));
+    }
+
+    /// The title's plain draw signatures (one DRAW, or one DRAW_INDEXED) are noted when it makes
+    /// them – the draw check reads their commands – and forgotten with them (`gone`); a draw
+    /// signature with a vertex buffer view among its arguments is none.
+    #[test]
+    fn plain_draw_signatures_are_noted_when_made() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        if !crate::util::mac_host() {
+            return;
+        }
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            }
+            let dev = dev.unwrap();
+            // (XCL's device: `real::dev_create_command_signature` calls the driver through its table)
+            real::adopt(dev.as_raw(), real::Kind::Device);
+            let iid = GUID::from_u128(ID3D12CommandSignature::IID.to_u128());
+            // a console desc (stride, count, the arguments, node mask); null: refused
+            let make = |stride: u32, args: &[[u32; 4]]| -> *mut c_void {
+                let mut desc = [0u8; 24];
+                desc[0..4].copy_from_slice(&stride.to_le_bytes());
+                desc[4..8].copy_from_slice(&(args.len() as u32).to_le_bytes());
+                desc[8..16].copy_from_slice(&(args.as_ptr() as u64).to_le_bytes());
+                let mut out: *mut c_void = std::ptr::null_mut();
+                if create_command_signature_x(dev.as_raw(), desc.as_ptr(), 0, &iid, &mut out) < 0 {
+                    return std::ptr::null_mut();
+                }
+                out
+            };
+            let (draw, indexed) = (D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 as u32);
+            let vertex_buffer = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW.0 as u32;
+            let sigs = [
+                (make(16, &[[draw, 0, 0, 0]]), Some((16, false))),
+                (make(20, &[[indexed, 0, 0, 0]]), Some((20, true))),
+                (make(32, &[[indexed, 0, 0, 0]]), Some((32, true))),
+                (make(32, &[[vertex_buffer, 0, 0, 0], [draw, 0, 0, 0]]), None),
+            ];
+            for (k, &(sig, want)) in sigs.iter().enumerate() {
+                if sig.is_null() {
+                    // (the driver may refuse the last one: its branch only logs)
+                    assert_eq!(k, 3, "signature {k} was not made");
+                    crate::gpu::recomp::runner::skip_config("its last case only: the driver refused a draw signature with a vertex buffer view");
+                    continue;
+                }
+                assert_eq!(super::super::indirect::plain_draw(sig as usize), want, "signature {k}");
+            }
+            for (sig, _) in sigs.into_iter().filter(|s| !s.0.is_null()) {
+                // (what `gone` calls when the title releases it)
+                super::super::bind::forget_mac_signatures(sig as usize);
+                assert_eq!(super::super::indirect::plain_draw(sig as usize), None, "forgotten with it");
+                drop(ID3D12CommandSignature::from_raw(sig));
+            }
+        }
     }
 }

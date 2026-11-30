@@ -137,9 +137,17 @@ fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String>
         let code: Vec<(u32, u32)> = pe.sections.iter().filter(|s| s.characteristics & 0x2000_0000 != 0).map(|s| (s.va, s.mapped_size())).collect();
         let ex = pe.dir(pe::DIR_EXCEPTION);
         unsafe { replace_masked_stores(base, size, &code, (ex.rva, ex.size), &name) };
+        // after the masked stores (their calls are in the bytes this walks), before the
+        // runtime copies' entry points (`replace_runtime_copies` writes an address there)
+        if wide_store_helpers() {
+            unsafe { replace_wide_stores(base, size, &code, (ex.rva, ex.size), &name) };
+        }
     }
 
     let exports = OwnedExports::from_pe(&pe).unwrap_or_default();
+    if runtime_copies() && RUNTIME_COPY_DLLS.contains(&name.as_str()) {
+        unsafe { replace_runtime_copies(base, size, &exports, &name) };
+    }
     let module = Arc::new(MappedModule {
         name: name.clone(),
         path: path.to_path_buf(),
@@ -246,6 +254,298 @@ fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String>
 /// Whether a title's AVX masked stores are replaced by calls to helpers (`maskmov`):
 /// Enabled where the title's code runs through Rosetta 2, unless disabled by
 /// `XCL_MASKED_STORES=0`.
+/// The title runtimes whose memcpy / memmove / memset are replaced on a Rosetta host.
+const RUNTIME_COPY_DLLS: [&str; 2] = ["vcruntime140.dll", "vcruntime140d.dll"];
+
+fn runtime_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::util::rosetta() && std::env::var("XCL_RUNTIME_COPIES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Rosetta cannot resume a 256-bit store that faults past its first half: it stores the two
+/// halves apart, and when the second one faults after the first has landed it prints "rosetta
+/// error: unexpectedly need to EmulateForward on a synchronous exception" and the faulting
+/// thread never gets its exception. Rosetta's exception server stays with it, so every later
+/// exception of the process – XCL's own emulation, Wine's write-watch faults, the title's –
+/// waits for ever too. The title runtime's memmove (= memcpy) and memset copy with unaligned
+/// 32-byte VMOVDQU, and one of them crossing into a write-watched page of unified memory
+/// (`gpu::uma`, `title_textures`) is enough: GTA VI 1.0.2.1 froze 5-10 s into its first
+/// loading screen at vcruntime140.dll+0x1597 in every run. On a Rosetta host their entry points
+/// jump to `title_memmove` / `title_memset` instead: `rep movsb` / `rep stosb`, which stop at
+/// the exact byte that faults and go on from it. Done while the image is mapped and none of its
+/// code has run. `XCL_RUNTIME_COPIES=0` leaves them.
+unsafe fn replace_runtime_copies(base: usize, size: usize, exports: &OwnedExports, name: &str) {
+    let targets: [(&str, usize); 3] = [("memmove", title_memmove as usize), ("memcpy", title_memmove as usize), ("memset", title_memset as usize)];
+    let mut done: Vec<String> = Vec::new();
+    let mut patched: Vec<u32> = Vec::new();
+    for (export, to) in targets {
+        let Some(pe::ExportTarget::Rva(rva)) = exports.by_name.get(export) else { continue };
+        if patched.contains(rva) {
+            done.push(export.to_string());
+            continue;
+        }
+        let at = base + *rva as usize;
+        if *rva as usize + 14 > size {
+            continue;
+        }
+        // jmp qword [rip + 0]; dq to
+        let mut jump = [0u8; 14];
+        jump[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        jump[6..].copy_from_slice(&(to as u64).to_le_bytes());
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
+        patched.push(*rva);
+        done.push(export.to_string());
+    }
+    if !done.is_empty() {
+        crate::xlog_info!(
+            "{name}: {} go to XCL's rep movsb / rep stosb – Rosetta cannot resume the runtime's 32-byte stores when one faults past its first half (XCL_RUNTIME_COPIES=0 leaves them)",
+            done.join(", ")
+        );
+    }
+}
+
+/// memmove / memcpy for a title runtime on Rosetta (`replace_runtime_copies`): forward, or
+/// backward when the destination overlaps the source from above.
+pub(crate) unsafe extern "C" fn title_memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if (dst as usize).wrapping_sub(src as usize) >= n {
+        core::arch::asm!("rep movsb", inout("rdi") dst => _, inout("rsi") src => _, inout("rcx") n => _, options(nostack, preserves_flags));
+    } else {
+        core::arch::asm!(
+            "std",
+            "rep movsb",
+            "cld",
+            inout("rdi") dst.add(n - 1) => _,
+            inout("rsi") src.add(n - 1) => _,
+            inout("rcx") n => _,
+            options(nostack),
+        );
+    }
+    dst
+}
+
+/// memset for a title runtime on Rosetta (`replace_runtime_copies`).
+pub(crate) unsafe extern "C" fn title_memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+    core::arch::asm!("rep stosb", inout("rdi") dst => _, inout("rcx") n => _, in("al") c as u8, options(nostack, preserves_flags));
+    dst
+}
+
+/// `XCL_WIDE_STORES=0` leaves the title's 256-bit stores and VCVTPS2PH as they are (`widestore`).
+fn wide_store_helpers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::util::rosetta() && std::env::var("XCL_WIDE_STORES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The unwind data's entries of a mapped image: (start, end, flags) – flags bit 0: the
+/// function (or the one its entry is chained to) has an exception or termination handler,
+/// bit 1: its unwind data could not be read.
+pub(crate) unsafe fn unwind_entries(base: usize, size: usize, unwind: (u32, u32)) -> Vec<(u32, u32, u8)> {
+    let image = std::slice::from_raw_parts(base as *const u8, size);
+    let word = |at: usize| image.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    image
+        .get(unwind.0 as usize..(unwind.0 as usize).saturating_add(unwind.1 as usize))
+        .unwrap_or_default()
+        .chunks_exact(12)
+        .map(|e| {
+            let (begin, end) = (u32::from_le_bytes([e[0], e[1], e[2], e[3]]), u32::from_le_bytes([e[4], e[5], e[6], e[7]]));
+            let mut info = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+            let mut flags = 2u8;
+            // UNWIND_INFO: version | flags << 3, prologue, code count, frame; codes (even count);
+            // then the handler, or the chained RUNTIME_FUNCTION
+            for _ in 0..8 {
+                let Some(&[vf, _, n, _]) = image.get(info..info + 4).map(|b| <&[u8; 4]>::try_from(b).unwrap()) else { break };
+                let f = vf >> 3;
+                if f & 3 != 0 {
+                    flags = 1;
+                    break;
+                }
+                if f & 4 == 0 {
+                    flags = 0;
+                    break;
+                }
+                let chained = info + 4 + 2 * ((n as usize + 1) & !1);
+                let Some(next) = word(chained + 8) else { break };
+                info = next as usize;
+            }
+            (begin, end, flags)
+        })
+        .collect()
+}
+
+/// Replaces the 256-bit stores and VCVTPS2PH of the image mapped at `base` (relocated, its
+/// sections still writable, none of its code run yet) as `widestore` says, and says how many.
+/// The helpers get memory of their own within a call's reach of the image, with unwind data,
+/// read-only once written; four-byte stores left to a trap are known to `wide_store_trap`.
+unsafe fn replace_wide_stores(base: usize, size: usize, code: &[(u32, u32)], unwind: (u32, u32), name: &str) -> usize {
+    use crate::widestore::{self, Frame, Kind, Patch};
+    use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, RtlAddFunctionTable, IMAGE_RUNTIME_FUNCTION_ENTRY};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let started = std::time::Instant::now();
+    let image = std::slice::from_raw_parts(base as *const u8, size);
+    let functions = unwind_entries(base, size, unwind);
+    let plan = widestore::plan(image, base as u64, code, &functions);
+    for (rva, why) in plan.skipped.iter().take(16) {
+        crate::xlog_warn!("{name}: a 256-bit store at +{rva:#x} is left as it is ({why:?}) – one that faults on a write-watched page freezes the process on this host");
+    }
+    if plan.sites.is_empty() {
+        return 0;
+    }
+    // helpers, the two kinds of unwind data, one function entry each
+    let leaf_at = (plan.code.len() + 15) & !15;
+    let f16c_at = leaf_at + 16;
+    let table_at = f16c_at + 16;
+    let entry = std::mem::size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+    let pool_size = (table_at + plan.helpers.len() * entry + 0xFFFF) & !0xFFFF;
+    let pool = crate::eh::alloc_near(base + size, pool_size);
+    if pool == 0 {
+        crate::xlog_error!("{name}: no memory near the image for the helpers of {} 256-bit stores – they stay, and one that faults on a write-watched page freezes the process on this host", plan.sites.len());
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(plan.code.as_ptr(), pool as *mut u8, plan.code.len());
+    // RIP-relative displacements of moved instructions, now that the helpers have an address
+    for &(d, end, target) in &plan.fixups {
+        let rel = target as i64 - (pool as i64 + end as i64);
+        let Ok(rel) = i32::try_from(rel) else {
+            VirtualFree(pool as *mut c_void, 0, MEM_RELEASE);
+            crate::xlog_error!("{name}: a moved RIP-relative operand is out of reach of its helper – the 256-bit stores stay");
+            return 0;
+        };
+        ((pool + d as usize) as *mut [u8; 4]).write_unaligned(rel.to_le_bytes());
+    }
+    std::ptr::copy_nonoverlapping(widestore::UNWIND_INFO_LEAF.as_ptr(), (pool + leaf_at) as *mut u8, widestore::UNWIND_INFO_LEAF.len());
+    std::ptr::copy_nonoverlapping(widestore::UNWIND_INFO_F16C.as_ptr(), (pool + f16c_at) as *mut u8, widestore::UNWIND_INFO_F16C.len());
+    let table = (pool + table_at) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
+    for (k, &(start, end, frame)) in plan.helpers.iter().enumerate() {
+        let e = &mut *table.add(k);
+        (e.BeginAddress, e.EndAddress) = (start, end);
+        e.Anonymous.UnwindInfoAddress = if frame == Frame::F16c { f16c_at } else { leaf_at } as u32;
+    }
+    // every patch's bytes, before any is written: a site whose call or jump cannot reach stays
+    let mut patches: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut traps: Vec<(usize, usize)> = Vec::new();
+    let mut far = 0usize;
+    let mut done = [0usize; 4];
+    for s in &plan.sites {
+        let helper = (pool + s.helper as usize) as u64;
+        let site = base + s.rva as usize;
+        match s.patch {
+            Patch::Call { start, len } => {
+                let Some(b) = widestore::call_site((base + start as usize) as u64, len as usize, helper) else {
+                    far += 1;
+                    continue;
+                };
+                patches.push((base + start as usize, b));
+            }
+            Patch::Slot { slot } => {
+                let slot = base + slot as usize;
+                let (Some(call), Some(jump)) = (widestore::call_site(slot as u64, 5, helper), widestore::short_jump(site as u64, slot as u64)) else {
+                    far += 1;
+                    continue;
+                };
+                patches.push((slot, call));
+                patches.push((site, jump.to_vec()));
+            }
+            // an anchored store: the anchor's call does it (below); a branch into the run that
+            // lands on the store traps
+            Patch::Trap | Patch::Anchored { .. } => {
+                patches.push((site, vec![0xCC; 4]));
+                traps.push((site, helper as usize));
+            }
+        }
+        done[Kind::ALL.iter().position(|&k| k == s.store.kind).unwrap_or(0)] += 1;
+    }
+    for &(start, len, h) in &plan.anchors {
+        let Some(b) = widestore::call_site((base + start as usize) as u64, len as usize, (pool + h as usize) as u64) else {
+            far += 1;
+            continue;
+        };
+        patches.push((base + start as usize, b));
+    }
+    let mut old = 0u32;
+    if VirtualProtect(pool as *const c_void, pool_size, PAGE_EXECUTE_READ, &mut old) == 0
+        || FlushInstructionCache(GetCurrentProcess(), pool as *const c_void, pool_size) == 0
+        || !RtlAddFunctionTable(table, plan.helpers.len() as u32, pool as u64)
+    {
+        VirtualFree(pool as *mut c_void, 0, MEM_RELEASE);
+        crate::xlog_warn!("{name}: failed to prepare executable 256-bit store helpers and their unwind data");
+        return 0;
+    }
+    // The helpers, their unwind entries and the traps' table must be in place before any title
+    // byte points at them.
+    WIDE_STORE_HELPERS.lock().unwrap().push((pool, pool + plan.code.len()));
+    if !traps.is_empty() {
+        add_wide_store_traps(&traps);
+    }
+    for (at, b) in &patches {
+        std::ptr::copy_nonoverlapping(b.as_ptr(), *at as *mut u8, b.len());
+    }
+    let kinds: Vec<String> = Kind::ALL.iter().zip(done).filter(|(_, n)| *n != 0).map(|(k, n)| format!("{n} {}", k.name())).collect();
+    let [slot, anchored, merged, trap] = plan.short;
+    crate::xlog_info!(
+        "{name}: {} stores ({}) call {} helpers at {pool:#x}..{:#x} that store in parts Rosetta resumes – it cannot resume a 256-bit store that faults past its first half, nor a VCVTPS2PH store (XCL_WIDE_STORES=0 leaves them); four-byte ones: {slot} through padding, {anchored} by the helper of an instruction before them, {merged} with a moved neighbour, {trap} by trap; {} on the stack or in the image left{}{}; {} ms",
+        done.iter().sum::<usize>(),
+        kinds.join(", "),
+        plan.helpers.len(),
+        pool + plan.code.len(),
+        plan.safe_place,
+        if plan.skipped.is_empty() { String::new() } else { format!("; {} left as they are", plan.skipped.len()) },
+        if far != 0 { format!("; {far} out of reach and left") } else { String::new() },
+        started.elapsed().as_millis()
+    );
+    done.iter().sum()
+}
+
+/// The 256-bit store helpers' memory, per image: (start, end).
+static WIDE_STORE_HELPERS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Whether `addr` is in a 256-bit store helper.
+pub fn in_wide_store_helper(addr: usize) -> bool {
+    WIDE_STORE_HELPERS.try_lock().is_ok_and(|g| g.iter().any(|r| (r.0..r.1).contains(&addr)))
+}
+
+/// Four-byte stores left to a trap: (site, stub, times reached), by site.
+static WIDE_STORE_TRAPS: std::sync::RwLock<Vec<(usize, usize, std::sync::atomic::AtomicU64)>> = std::sync::RwLock::new(Vec::new());
+
+fn add_wide_store_traps(traps: &[(usize, usize)]) {
+    static HANDLER: std::sync::Once = std::sync::Once::new();
+    {
+        let mut t = WIDE_STORE_TRAPS.write().unwrap();
+        t.extend(traps.iter().map(|&(s, h)| (s, h, std::sync::atomic::AtomicU64::new(0))));
+        t.sort_unstable_by_key(|e| e.0);
+    }
+    HANDLER.call_once(|| unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(wide_store_trap));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn add_wide_store_traps_for_test(traps: &[(usize, usize)]) {
+    add_wide_store_traps(traps)
+}
+
+/// A thread at a trapped four-byte store (`int3` there): on to its stub, which does the store
+/// in two halves and jumps back past it. Sites reached often are logged: each one costs an
+/// exception round trip.
+unsafe extern "system" fn wide_store_trap(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() || (*info).ExceptionRecord.is_null() || (*info).ContextRecord.is_null() || (*(*info).ExceptionRecord).ExceptionCode as u32 != 0x8000_0003 {
+        return 0;
+    }
+    let ctx = &mut *(*info).ContextRecord;
+    let Ok(t) = WIDE_STORE_TRAPS.try_read() else { return 0 };
+    let rip = ctx.Rip as usize;
+    let find = |a: usize| t.binary_search_by_key(&a, |e| e.0).ok();
+    let Some(k) = find(rip).or_else(|| find(rip.wrapping_sub(1))) else { return 0 };
+    let (site, stub, hits) = (&t[k].0, t[k].1, &t[k].2);
+    ctx.Rip = stub as u64;
+    let n = hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n == 1000 || n == 100_000 {
+        crate::log::try_write(
+            crate::log::Level::Warn,
+            format_args!("256-bit store at {} reached by trap {n} time(s) – each costs an exception", crate::modules::describe_address(*site)),
+        );
+    }
+    -1 // EXCEPTION_CONTINUE_EXECUTION
+}
+
 fn masked_store_helpers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -543,6 +843,58 @@ pub fn on_tls_event(reason: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime's copies on Rosetta: memmove forward and backward over every overlap and
+    /// length up to 300 bytes (as `copy` would do it), memset, and the value both return.
+    #[test]
+    fn title_memmove_and_memset_match_the_runtime_semantics() {
+        for n in [0usize, 1, 7, 31, 32, 33, 255, 300] {
+            for (from, to) in [(0usize, 400usize), (400, 0), (10, 20), (20, 10), (50, 50), (0, 1), (1, 0)] {
+                let mut want: Vec<u8> = (0..800u32).map(|i| (i * 7 + 3) as u8).collect();
+                let mut got = want.clone();
+                want.copy_within(from..from + n, to);
+                let p = got.as_mut_ptr();
+                let r = unsafe { title_memmove(p.add(to), p.add(from), n) };
+                assert_eq!(r, unsafe { p.add(to) });
+                assert_eq!(got, want, "n {n}, {from} -> {to}");
+            }
+            let mut buf = vec![0xA5u8; 400];
+            let r = unsafe { title_memset(buf.as_mut_ptr().add(9), 0x1C3, n) };
+            assert_eq!(r, unsafe { buf.as_mut_ptr().add(9) });
+            assert!(buf[..9].iter().all(|&b| b == 0xA5) && buf[9..9 + n].iter().all(|&b| b == 0xC3) && buf[9 + n..].iter().all(|&b| b == 0xA5));
+        }
+    }
+
+    /// The exports' entry points become `jmp [rip + 0]` to XCL's copies (memcpy shares
+    /// memmove's code: patched once); the bytes around them are left as they were.
+    #[test]
+    fn runtime_copy_entry_points_jump_to_xcls() {
+        let mut image = vec![0xCCu8; 0x100];
+        let base = image.as_mut_ptr() as usize;
+        let mut exports = OwnedExports::default();
+        exports.by_name.insert("memmove".into(), pe::ExportTarget::Rva(0x10));
+        exports.by_name.insert("memcpy".into(), pe::ExportTarget::Rva(0x10));
+        exports.by_name.insert("memset".into(), pe::ExportTarget::Rva(0x40));
+        exports.by_name.insert("memchr".into(), pe::ExportTarget::Rva(0x80));
+        unsafe { replace_runtime_copies(base, image.len(), &exports, "vcruntime140.dll") };
+        // (a function's address is not unique in Rust: what the jumps reach is run instead)
+        let target = |at: usize| {
+            assert_eq!(image[at..at + 6], [0xFF, 0x25, 0, 0, 0, 0]);
+            u64::from_le_bytes(image[at + 6..at + 14].try_into().unwrap()) as usize
+        };
+        let (mv, set) = (target(0x10), target(0x40));
+        assert!(image[..0x10].iter().chain(&image[0x1E..0x40]).chain(&image[0x4E..]).all(|&b| b == 0xCC));
+        unsafe {
+            let mv: unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8 = std::mem::transmute(mv);
+            let set: unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8 = std::mem::transmute(set);
+            let mut b: Vec<u8> = (0..64).collect();
+            let p = b.as_mut_ptr();
+            assert_eq!(mv(p.add(4), p, 40), p.add(4));
+            assert_eq!(b[4..44], (0..40).collect::<Vec<u8>>()[..]);
+            assert_eq!(set(p, 0xEE, 3), p);
+            assert_eq!(b[..5], [0xEE, 0xEE, 0xEE, 3, 0]);
+        }
+    }
 
     #[test]
     fn masked_store_override_cannot_enable_rewriting_without_rosetta() {

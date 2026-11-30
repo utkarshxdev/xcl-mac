@@ -590,6 +590,20 @@ type MemoKey = (u64, u64, Option<u64>, usize, Option<u64>, Vec<u64>);
 /// leaves at its next iteration and the program runs to its end.
 const LOOP_GUARD: &str = "if (xcl_budget == 0u) break; xcl_budget--;";
 
+/// `LOOP_GUARD` of a compute program with the dispatch-wide trip (`emit::Em::trip`): a wave
+/// whose budget is spent counts once for its dispatch (`xcl_budget_spent`), then leaves as
+/// before.
+const LOOP_GUARD_TRIP: &str = "if (xcl_budget == 0u) { xcl_budget_spent(); break; } xcl_budget--;";
+
+/// The loop guard `em`'s program gets.
+fn loop_guard(em: &emit::Em) -> &'static str {
+    if em.trip() {
+        LOOP_GUARD_TRIP
+    } else {
+        LOOP_GUARD
+    }
+}
+
 /// The loops the translator emits: ranges spanned by backward jumps (far jumps included),
 /// partly overlapping ones merged until they nest, sorted. `x64_masks` uses them for the
 /// exits through `LOOP_GUARD`.
@@ -942,7 +956,7 @@ fn emit_structured(
         }
         let raised: BTreeSet<u64> = match it {
             Item::Loop { a, b, latch, entry } => {
-                body.push_str(&format!("{ipad}[loop] for (;;) {{\n{ipad}    {LOOP_GUARD}\n"));
+                body.push_str(&format!("{ipad}[loop] for (;;) {{\n{ipad}    {}\n", loop_guard(em)));
                 let (lcont, lin) = if entry.is_none() { (Some(a), &inner) } else { (None, &none) };
                 let mut r = emit_structured(c, em, body, entry.unwrap_or(a), latch, None, nest + 1, lcont, lin, d + 1, blocks, flags);
                 for &t in &r {
@@ -1047,7 +1061,7 @@ fn emit_range(c: &Ctx, em: &mut emit::Em, body: &mut String, lo: u64, hi: u64, d
         let start = c.leaders[i];
         let inner = c.loops.iter().filter(|&&(a, b)| a == start && b <= hi && (a, b) != (lo, hi)).max_by_key(|x| x.1).copied();
         if let Some((a, b)) = inner {
-            body.push_str(&format!("{pad}[loop] while (pc >= {a}u && pc < {b}u) {{\n{pad}    {LOOP_GUARD}\n"));
+            body.push_str(&format!("{pad}[loop] while (pc >= {a}u && pc < {b}u) {{\n{pad}    {}\n", loop_guard(em)));
             emit_range(c, em, body, a, b, depth + 1, blocks, flags);
             body.push_str(&format!("{pad}}}\n"));
             i = c.leaders.partition_point(|&l| l < b);

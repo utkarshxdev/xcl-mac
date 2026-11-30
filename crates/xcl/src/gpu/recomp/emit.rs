@@ -64,6 +64,9 @@ pub(super) struct Em {
     /// LDS arrival barrier (`xcl_s_barrier`) so RDNA2 early `s_endpgm`, `LOOP_GUARD` exits,
     /// or split-wave64 desyncs cannot permanently hang an NVIDIA SM at `bar.sync`.
     safe_barrier: bool,
+    /// a multi-wave Compute/Mesh program whose `s_barrier` stays a group barrier that waits
+    /// for every wave (`XCL_SAFE_BARRIER=0`): no dispatch-wide budget trip (`trip`)
+    real_group_barriers: bool,
 }
 
 /// Instructions without an effect in this execution model.
@@ -490,6 +493,7 @@ impl Em {
             has_f64_round_op: false,
             dynamic_f16_rm: false,
             safe_barrier: false,
+            real_group_barriers: false,
         }
     }
 
@@ -551,6 +555,19 @@ impl Em {
         self.safe_barrier = has_s_barrier
             && self.compute_or_mesh_hw_waves().is_some_and(|w| w > 1)
             && std::env::var("XCL_SAFE_BARRIER").map_or(true, |v| v.trim() != "0");
+        self.real_group_barriers = has_s_barrier && self.compute_or_mesh_hw_waves().is_some_and(|w| w > 1) && !self.safe_barrier;
+    }
+
+    /// The dispatch-wide trip on the loop budget (`PRELUDE_TRIP`, `TRIP_AT_START`,
+    /// `LOOP_GUARD_TRIP`): a compute program counts its waves whose `xcl_budget` ran out, and
+    /// once a dispatch has `budget_trip_waves` of them its waves that start later skip their
+    /// loops. A lane's budget bounds one wave; a dispatch of thousands of groups whose loops
+    /// all run to it can keep a GPU busy for minutes. Not where a group barrier waits for every
+    /// wave – split wave64 halves meeting at barriers (`XCL_WAVE64_SPIN=0`), group barriers
+    /// without the safe form (`XCL_SAFE_BARRIER=0`): a wave that skipped its loops and one that
+    /// did not would wait there for each other. Off with `XCL_BUDGET_TRIP_WAVES=0`.
+    pub(super) fn trip(&self) -> bool {
+        matches!(self.opt.mode, Mode::Compute(_)) && budget_trip_waves() != 0 && !(self.x64() && !self.x64_spin()) && !self.real_group_barriers
     }
 
     pub fn take(&mut self) -> String {
@@ -4405,6 +4422,11 @@ impl Em {
                     }
                 }
                 self.safe_barrier_prelude(&mut h);
+                // (a program without loops has nothing to trip: no atomic for each of its waves)
+                let trip = self.trip() && body.contains("xcl_budget_spent()");
+                if trip {
+                    h.push_str(PRELUDE_TRIP);
+                }
                 let _ = writeln!(
                     h,
                     "[WaveSize({hw_lanes})]\n[numthreads({x}, {y}, {z})]\nvoid main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)\n{{"
@@ -4451,6 +4473,9 @@ impl Em {
                         _ => "0u",
                     };
                     let _ = writeln!(h, "    uint v{v} = {init};");
+                }
+                if trip {
+                    h.push_str(TRIP_AT_START);
                 }
                 h.push_str(body);
                 if self.safe_barrier {
@@ -5557,6 +5582,49 @@ void xcl_s_barrier() {
     GroupMemoryBarrier();
 }
 "#;
+
+/// Waves of a dispatch of a compute program whose own loop budget (`xcl_budget`) may run out
+/// before its waves that start later skip their loops (`Em::trip`): `XCL_BUDGET_TRIP_WAVES`,
+/// 64 by default; 0: no trip (the HLSL as before). Counted in hardware waves; XCL writes it
+/// into each dispatch's `res` block (word 2), so it is not part of the translation.
+pub fn budget_trip_waves() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("XCL_BUDGET_TRIP_WAVES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64))
+}
+
+/// The dispatch-wide budget (`Em::trip`): `res` word 0 counts the waves whose budget ran out –
+/// an add from the first lane of the lanes that find it spent together at a guard
+/// (`LOOP_GUARD_TRIP`): one a wave when its lanes loop alike, more when lanes that left earlier
+/// loops apart run out at different guards; word 2 is how many may (XCL writes it, and a
+/// serial of the dispatch into word 1: the window uploads leave a chunk alone whose bytes are
+/// as they were, so a count the GPU left at that address would otherwise carry over to a later
+/// dispatch). Only in programs with loops.
+pub(super) const PRELUDE_TRIP: &str = r#"
+static bool xcl_spent = false;
+void xcl_budget_spent() {
+    if (!xcl_spent) {
+        xcl_spent = true;
+        if (WaveIsFirstLane()) { uint o; res.InterlockedAdd(0u, 1u, o); }
+    }
+}
+"#;
+
+/// At the start of `main` (`Em::trip`): a wave that starts once its dispatch has its count of
+/// spent waves skips its loops – each leaves at its first guard, as a spent one does. A wave
+/// decides as a whole (its first lane reads the count, one atomic); the halves of a split
+/// console wave may decide apart – their exchanges then time out once (`xcl_x_meet`,
+/// bounded) and the wave goes on with its own half's values.
+pub(super) const TRIP_AT_START: &str = "    {
+        uint xcl_trip = 0u;
+        if (WaveIsFirstLane()) {
+            uint n = 0u;
+            uint w = res.Load(8u);
+            res.InterlockedAdd(0u, 0u, n);
+            xcl_trip = (w != 0u && n >= w) ? 1u : 0u;
+        }
+        if (WaveReadLaneFirst(xcl_trip) != 0u) { xcl_budget = 0u; xcl_spent = true; }
+    }
+";
 
 const PRELUDE: &str = r#"
 static uint lane_id;

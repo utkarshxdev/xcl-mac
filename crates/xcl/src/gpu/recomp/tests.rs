@@ -7631,3 +7631,196 @@ fn fspx_containers_translate_and_compile() {
     println!("FSPX: {ok} / {n} translated and compiled");
     assert_eq!(ok, n);
 }
+
+/// The dispatch-wide budget trip (`emit::Em::trip`) is in compute programs only: one check at
+/// the start of `main`, the counting guard in each of the program's loops (none of the plain
+/// guard), in the native and the split wave64 forms; a kernel's loops keep the plain guard.
+/// Where DXC is there, the compute forms compile.
+#[test]
+fn budget_trip_is_in_compute_loops_only() {
+    if super::emit::budget_trip_waves() == 0 {
+        println!("XCL_BUDGET_TRIP_WAVES=0 – nothing to check");
+        return;
+    }
+    // two loops: s0 counts down to 0, then s1 does
+    let code = prog(&[
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 133)], None),
+        ("S_SUB_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 0), ("SSRC1", 129)], None),
+        ("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None),
+        ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFFD)], None), // back to s_sub
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 1), ("SSRC0", 133)], None),
+        ("S_SUB_U32", "ENC_SOP2", &[("SDST", 1), ("SSRC0", 1), ("SSRC1", 129)], None),
+        ("S_CMP_LG_U32", "ENC_SOPC", &[("SSRC0", 1), ("SSRC1", 128)], None),
+        ("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", 0xFFFD)], None), // back to the second s_sub
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)], None),
+    ]);
+    let cs = super::CsInterface { threads: [64, 1, 1], user_sgprs: 2, ..Default::default() };
+    for (wave64, split) in [(false, false), (true, false), (true, true)] {
+        let t = translate(&code, &Options { mode: Mode::Compute(cs.clone()), wave64, split_wave64: split, ..Default::default() }).unwrap();
+        assert!(t.complete(), "{:?}", t.unsupported);
+        let h = &t.hlsl;
+        assert_eq!(h.matches(super::LOOP_GUARD_TRIP).count(), 2, "wave64 {wave64} split {split}:\n{h}");
+        assert_eq!(h.matches(super::LOOP_GUARD).count(), 0, "wave64 {wave64} split {split}:\n{h}");
+        assert_eq!(h.matches("void xcl_budget_spent()").count(), 1, "{h}");
+        assert_eq!(h.matches("if (WaveReadLaneFirst(xcl_trip) != 0u) { xcl_budget = 0u; xcl_spent = true; }").count(), 1, "{h}");
+        // the check comes before the program's first loop
+        assert!(h.find("xcl_trip").unwrap() < h.find("[loop] for (;;)").unwrap(), "{h}");
+        if super::dxc::location().is_ok() {
+            super::dxc::compile(h, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("wave64 {wave64} split {split}: {e}\n{h}"));
+        }
+    }
+    let t = translate(&code, &Options::default()).unwrap();
+    assert_eq!(t.hlsl.matches(super::LOOP_GUARD).count(), 2, "{}", t.hlsl);
+    assert!(!t.hlsl.contains("xcl_budget_spent") && !t.hlsl.contains("xcl_trip"), "{}", t.hlsl);
+    // a compute program without loops has nothing to trip: no atomic for each of its waves
+    let flat = prog(&[
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 133)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 128)], None),
+    ]);
+    let t = translate(&flat, &Options { mode: Mode::Compute(cs.clone()), ..Default::default() }).unwrap();
+    assert!(!t.hlsl.contains("xcl_budget_spent") && !t.hlsl.contains("xcl_trip"), "{}", t.hlsl);
+}
+
+/// The trip on the GPU, with the translator's own pieces (`PRELUDE_TRIP`, `TRIP_AT_START`,
+/// `LOOP_GUARD_TRIP`) around a loop that never ends by itself: 16384 groups of 64 threads; once
+/// 64 waves have spent their budget, the groups that start later skip their loop (those the GPU
+/// holds already run theirs – some hundreds on an M5 Pro, more on bigger GPUs). Without the trip
+/// (word 2 = 0) 1024 groups all run theirs to the budget. Bounded either way: each loop stops at
+/// its own budget (2^16 iterations) – 16384 x 64 x 2^16 trivial iterations at worst, a few
+/// seconds.
+#[test]
+fn budget_trip_stops_a_runaway_dispatch_on_the_gpu() {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let hlsl = format!(
+        "RWByteAddressBuffer res : register(u1);\nRWByteAddressBuffer outb : register(u2);\nstatic uint xcl_budget = 1u << 16;\n{}\n[numthreads(64, 1, 1)]\nvoid main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)\n{{\n{}    uint n = 0u;\n    [loop] for (;;) {{\n        {}\n        n++;\n        if (outb.Load(12u) == 0xC0FFEEu) break;\n    }}\n    if (gi == 0u) {{ uint o; outb.InterlockedAdd(n == 0u ? 0u : 4u, 1u, o); }}\n}}\n",
+        super::emit::PRELUDE_TRIP,
+        super::emit::TRIP_AT_START,
+        super::LOOP_GUARD_TRIP
+    );
+    let dxil = match super::dxc::location() {
+        Ok(_) => super::dxc::compile(&hlsl, "main", "cs_6_6", &[]).unwrap_or_else(|e| panic!("{e}\n{hlsl}")),
+        Err(e) => {
+            runner::skip_test("no DXC");
+            println!("no DXC ({e}) – skipping");
+            return;
+        }
+    };
+    unsafe {
+        let mut dev: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_err() {
+            runner::skip_test("no GPU");
+            return;
+        }
+        let dev = dev.unwrap();
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let allocator: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        let buffer = |bytes: u64, heap, state, flags| -> ID3D12Resource {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
+            };
+            let mut out = None;
+            dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out).unwrap();
+            out.unwrap()
+        };
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let transition = |r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+            let b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }) },
+                ..Default::default()
+            };
+            list.ResourceBarrier(std::slice::from_ref(&b));
+            let mut t = std::mem::ManuallyDrop::into_inner(b.Anonymous.Transition);
+            std::mem::ManuallyDrop::drop(&mut t.pResource);
+        };
+        // res blocks: [count, serial, waves] – the trip at 64 waves, then none (0)
+        let upload = buffer(1024, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+        let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut mapped)).unwrap();
+        std::ptr::write_bytes(mapped.cast::<u8>(), 0, 1024);
+        let w = mapped.cast::<u32>();
+        *w.add(1) = 1;
+        *w.add(2) = 64;
+        *w.add(64 + 1) = 2;
+        upload.Unmap(0, None);
+        let res: Vec<ID3D12Resource> = (0..2).map(|_| buffer(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, uav)).collect();
+        let outs: Vec<ID3D12Resource> = (0..2).map(|_| buffer(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, uav)).collect();
+        let readback = buffer(512, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+        for k in 0..2 {
+            list.CopyBufferRegion(&res[k], 0, &upload, 256 * k as u64, 256);
+            list.CopyBufferRegion(&outs[k], 0, &upload, 512, 256);
+            transition(&res[k], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            transition(&outs[k], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        let descriptor = |reg| D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: reg, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let params = [descriptor(1), descriptor(2)];
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+        let mut blob = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let root: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())).unwrap();
+        let mut pdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&pdesc).unwrap();
+        std::mem::ManuallyDrop::drop(&mut pdesc.pRootSignature);
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&pso);
+        for (k, groups) in [(0usize, 16384u32), (1, 1024)] {
+            list.SetComputeRootUnorderedAccessView(0, res[k].GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(1, outs[k].GetGPUVirtualAddress());
+            list.Dispatch(groups, 1, 1);
+        }
+        for k in 0..2 {
+            transition(&outs[k], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(&res[k], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.CopyBufferRegion(&readback, 128 * k as u64, &outs[k], 0, 16);
+            list.CopyBufferRegion(&readback, 256 + 128 * k as u64, &res[k], 0, 16);
+        }
+        list.Close().unwrap();
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let event = CreateEventW(None, false, false, None).unwrap();
+        let t0 = std::time::Instant::now();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        queue.Signal(&fence, 1).unwrap();
+        fence.SetEventOnCompletion(1, event).unwrap();
+        let waited = WaitForSingleObject(event, 60_000);
+        CloseHandle(event).unwrap();
+        assert_eq!(waited, WAIT_OBJECT_0, "the dispatches did not finish in 60 s");
+        let took = t0.elapsed();
+        readback.Map(0, None, Some(&mut mapped)).unwrap();
+        let r = |at: usize| mapped.cast::<u8>().add(at).cast::<u32>().read();
+        let (skipped, ran, spent) = (r(0), r(4), r(256));
+        let (skipped0, ran0, spent0) = (r(128), r(132), r(384));
+        readback.Unmap(0, None);
+        println!("trip at 64 waves: {ran} groups ran their loop, {skipped} skipped it, {spent} waves spent; without: {ran0} ran, {skipped0} skipped, {spent0} spent; {:.2} s", took.as_secs_f64());
+        assert_eq!(ran + skipped, 16384);
+        // the groups that start after 64 waves spent their budget skip their loop
+        assert!(ran >= 1 && skipped >= 1, "the trip did not happen: {ran} ran, {skipped} skipped");
+        // each wave counts once; a group's two waves decide apart only when they start as the
+        // count reaches 64 (a group whose first wave skipped and whose second ran is counted
+        // as skipped above): a few such groups at most
+        assert!(spent >= 64 && spent <= 2 * ran + 64, "{spent} waves spent for {ran} groups");
+        assert_eq!((ran0, skipped0), (1024, 0));
+        assert!(spent0 == 1024 || spent0 == 2048, "every wave of the dispatch without the trip spends its budget once: {spent0}");
+    }
+}

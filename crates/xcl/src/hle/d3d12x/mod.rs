@@ -11,17 +11,42 @@
 
 mod alloc_pool;
 pub mod bind;
+pub mod compose;
 pub mod console_heap;
 pub mod console_list;
 pub mod device_x;
 pub mod dxgi_device;
 mod cpu_writes;
+/// local diagnostic (see `cpu_writes::probe_line`)
+pub fn cpu_writes_probe() -> String {
+    cpu_writes::probe_line()
+}
 mod fence_x;
 pub mod frame;
 pub mod gpu_views;
 pub mod guard;
 pub mod indirect;
 mod late_release;
+mod lazy_tex;
+pub(crate) mod outside;
+pub(crate) mod skip_roots;
+mod stall;
+
+/// The deferred releases' counters (references held so far, let go so far, held now).
+pub(crate) fn deferred_releases() -> (u64, u64, usize) {
+    late_release::stats()
+}
+
+/// The lazy title textures' line for the activity log (None: off, none made).
+pub(crate) fn lazy_stats() -> Option<String> {
+    lazy_tex::stats()
+}
+pub(crate) mod view_census;
+
+/// The views' census lines for the activity log (`view_census::lines`: every 10 s).
+pub(crate) fn view_census_lines() -> Vec<String> {
+    view_census::lines()
+}
 pub mod layout;
 pub mod list_x;
 pub mod null;
@@ -250,4 +275,179 @@ pub unsafe extern "system" fn D3D12ConfigureVirtualMemoryX(config: *const c_void
         crate::xlog_info!("D3D12ConfigureVirtualMemoryX: {w:x?} – accepted (nothing to configure on the PC)");
     }
     S_OK
+}
+
+/// (diagnostic `XCL_WATCH_WAITS`) title fences whose completed value lags what a queue was told.
+pub fn fences_pending() -> String {
+    fence_x::pending_summary()
+}
+
+/// (`XCL_ACTIVITY`, every 30 s) the buffers the title placed outside unified memory, when that
+/// changed (`outside`).
+pub(crate) fn outside_census() -> Option<String> {
+    outside::census_line()
+}
+
+/// (`XCL_ACTIVITY`) translated compute ExecuteIndirect so far and how many had their group
+/// counts checked (`indirect::Sanitize`), dispatches not recorded (`XCL_SKIP_CS`),
+/// ExecuteIndirect recorded and in lists submitted by kind and with arguments outside unified
+/// memory (`indirect_lists`), views given an empty descriptor by kind (`outside`), acceleration
+/// structures outside unified memory, views by address, buffer V#s new in the heaps outside
+/// unified memory.
+pub fn gpu_work_line() -> String {
+    let (_, rtas) = real::outside_uma_views();
+    let census = indirect::census_on().then(indirect::census_snapshot);
+    work_line(stall::counts(), indirect_lists(census.as_ref(), stall::indirect_counts()), &outside::views(), rtas)
+}
+
+/// ExecuteIndirect of translated pipelines (compute, draws) by place of their arguments
+/// (`stall::Args::index`): recorded into lists, and in lists submitted. Recorded is the census's
+/// (`indirect::census`: every one of a translated pipeline, counted with its fate) of those checked
+/// first or sent as they were – the ones that entered a list, the same event the lists count for
+/// their submissions (`stall::indirect_counts`); one that failed or that `XCL_INDIRECT_OWN=skip`
+/// kept back never did. Err: either half is not counted (`census`: None – `XCL_INDIRECT_CENSUS=0`;
+/// the other's switch).
+fn indirect_lists(census: Option<&indirect::CensusSnapshot>, submitted: Result<[[u64; 4]; 2], &'static str>) -> Result<([[u64; 4]; 2], [[u64; 4]; 2]), &'static str> {
+    use indirect::Fate;
+    let c = census.ok_or("XCL_INDIRECT_CENSUS=0")?;
+    let recorded = std::array::from_fn(|k| std::array::from_fn(|p| c.n[k][p][Fate::Checked as usize] + c.n[k][p][Fate::AsIs as usize]));
+    Ok((recorded, submitted?))
+}
+
+/// The line itself. Its start is what the run scripts read, and it must not change:
+/// "GPU work so far: N translated compute ExecuteIndirect (N with".
+fn work_line(c: [u64; 3], indirect: Result<([[u64; 4]; 2], [[u64; 4]; 2]), &'static str>, v: &outside::Views, rtas: u64) -> String {
+    let own = stall::Args::Own.index();
+    let sum = |m: &[[u64; 4]; 2], g: usize| m[g].iter().sum::<u64>();
+    let lists = match indirect {
+        Ok((r, s)) => format!(
+            "ExecuteIndirect recorded / in lists submitted: compute {} / {} ({} / {} with arguments outside unified memory), draws {} / {} ({} / {} outside)",
+            sum(&r, 0), sum(&s, 0), r[0][own], s[0][own], sum(&r, 1), sum(&s, 1), r[1][own], s[1][own]
+        ),
+        Err(why) => format!("ExecuteIndirect recorded / in lists submitted: not counted ({why})"),
+    };
+    let mut line = format!(
+        "GPU work so far: {} translated compute ExecuteIndirect ({} with their group counts checked), {} dispatches not recorded (XCL_SKIP_CS); {lists}; views given an empty descriptor: {}, {rtas} acceleration structures outside unified memory (an empty BVH descriptor each); {}",
+        c[0], c[1], c[2], v.empty_clause(), v.by_address_clause()
+    );
+    if let Some(h) = v.heap_clause() {
+        line.push_str("; ");
+        line.push_str(&h);
+    }
+    line
+}
+
+/// (diagnostic `XCL_WATCH_WAITS`) pipelines built and failed.
+pub fn pso_probe() -> String {
+    pso_async::probe_line()
+}
+
+/// Local experiment (`XCL_SERIALIZE_TILES=1`, off by default; a Mac only): XCL's tile mappings
+/// (`vram`, `sparse`) and its submissions to D3DMetal (sparse uploads and readbacks, title
+/// texture uploads, the title's ExecuteCommandLists) one at a time. GTA VI 1.0.2.1 stopped at
+/// its first loading screen with its render thread inside D3DMetal on the sparse readback
+/// queue and its streaming thread inside D3DMetal unmapping tiles, both held for good in a
+/// wait of D3DMetal's own. Serializing these did not keep it from stopping (it stopped with
+/// both threads outside them): kept as a switch. Reentrant on a thread; CPU waits for the GPU
+/// stay outside.
+pub(crate) struct D3dOps(Option<std::sync::MutexGuard<'static, ()>>, bool);
+
+impl Drop for D3dOps {
+    fn drop(&mut self) {
+        if self.1 {
+            D3D_OPS_DEPTH.with(|d| d.set(d.get() - 1));
+        }
+    }
+}
+
+thread_local! {
+    static D3D_OPS_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn d3d_ops() -> D3dOps {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if !*ON.get_or_init(|| crate::util::mac_host() && std::env::var("XCL_SERIALIZE_TILES").is_ok_and(|v| v.trim() == "1")) {
+        return D3dOps(None, false);
+    }
+    let outer = D3D_OPS_DEPTH.with(|d| {
+        let v = d.get();
+        d.set(v + 1);
+        v == 0
+    });
+    D3dOps(outer.then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner())), true)
+}
+
+#[cfg(test)]
+mod work_line_tests {
+    use super::*;
+
+    /// The figures of `outside`'s test of its clauses.
+    fn views() -> outside::Views {
+        outside::Views { all: 3713, kinds: [3500, 100, 0, 113, 0], no_address: 12, shapeless_buffers: [110, 104], pages: Some((412, false)), by_address: [7, 2, 0], heap: Some((52, 3, 31, false)) }
+    }
+
+    /// The `GPU work so far` line as run 65's tools read it: every field in its place, and 0022's
+    /// start – what run64_events.sh and E's status match, and the `XCL_SKIP_CS` that keeps the
+    /// line out of the events – unchanged before the new clauses.
+    #[test]
+    fn the_gpu_work_line_keeps_the_prefix_the_run_scripts_read() {
+        let lists = Ok(([[16, 0, 300, 13], [6, 0, 26, 0]], [[3, 0, 38, 0], [1, 0, 9, 0]]));
+        let line = work_line([329, 329, 4], lists, &views(), 5);
+        assert_eq!(
+            line,
+            "GPU work so far: 329 translated compute ExecuteIndirect (329 with their group counts checked), 4 dispatches not recorded (XCL_SKIP_CS); ExecuteIndirect recorded / in lists submitted: compute 329 / 41 (300 / 38 with arguments outside unified memory), draws 32 / 10 (26 / 9 outside); views given an empty descriptor: 3713 (outside unified memory: 3500 buffer SRVs, 100 buffer UAVs, 0 CBVs, 12 of them of no title address – they name 412 pages of 64 KiB; shapes XCL cannot describe: 113 SRVs, 0 UAVs, 110 of them of buffers, 104 of those in unified memory), 5 acceleration structures outside unified memory (an empty BVH descriptor each); views by address: 7 buffers outside unified memory (2 below 4 GiB: read from window 0, written nowhere), 0 textures XCL could not make; buffer V#s new in the heaps at submits: 52 outside unified memory (3 below 4 GiB), their bases on 31 pages of 64 KiB"
+        );
+        // 0022's line with the same figures
+        let old = format!(
+            "GPU work so far: {} translated compute ExecuteIndirect ({} with their group counts checked), {} dispatches not recorded (XCL_SKIP_CS); views given an empty descriptor: {} (buffers outside unified memory, shapes XCL cannot describe), {} acceleration structures outside unified memory (an empty BVH descriptor each)",
+            329, 329, 4, 3713, 5
+        );
+        let to = |s: &str, end: &str| s[..s.find(end).unwrap() + end.len()].to_string();
+        assert_eq!(to(&line, "(329 with"), to(&old, "(329 with"), "the start the run scripts read");
+        assert_eq!(to(&line, "(XCL_SKIP_CS); "), to(&old, "(XCL_SKIP_CS); "), "0022's fields before the new ones");
+        let off = work_line([329, 329, 4], Err("XCL_INDIRECT_SUBMITTED=0"), &views(), 5);
+        assert!(off.contains("; ExecuteIndirect recorded / in lists submitted: not counted (XCL_INDIRECT_SUBMITTED=0); views given"), "{off}");
+        let none = work_line([329, 329, 4], lists, &outside::Views { heap: None, ..views() }, 5);
+        assert!(none.ends_with("textures XCL could not make"), "{none}");
+    }
+
+    /// "Recorded" is what entered a list – the census's ExecuteIndirect checked first or sent as
+    /// they were, not those that failed or that XCL_INDIRECT_OWN=skip kept back – the same event the
+    /// lists count for their submissions; either half not counted says which switch, on the line
+    /// too.
+    #[test]
+    fn recorded_is_what_entered_a_list() {
+        use indirect::Fate;
+        let mut c = indirect::CensusSnapshot::default();
+        for k in 0..2 {
+            for p in 0..4 {
+                let unit = (1 + p + 4 * k) as u64;
+                c.n[k][p][Fate::AsIs as usize] = unit;
+                c.n[k][p][Fate::Checked as usize] = 10 * unit;
+                c.n[k][p][Fate::SkippedOwn as usize] = 100 * unit;
+                c.n[k][p][Fate::Failed as usize] = 1000 * unit;
+            }
+        }
+        let submitted = [[1, 2, 3, 4], [5, 6, 7, 8]];
+        let recorded: [[u64; 4]; 2] = std::array::from_fn(|k| std::array::from_fn(|p| 11 * (1 + p + 4 * k) as u64));
+        assert_eq!(indirect_lists(Some(&c), Ok(submitted)), Ok((recorded, submitted)), "checked and as they were, by kind and place");
+        assert_eq!(indirect_lists(None, Ok(submitted)), Err("XCL_INDIRECT_CENSUS=0"));
+        assert_eq!(indirect_lists(Some(&c), Err("XCL_INDIRECT_SUBMITTED=0")), Err("XCL_INDIRECT_SUBMITTED=0"));
+        // the line of this process: the switch that keeps a half from being counted
+        let line = gpu_work_line();
+        let why = if !indirect::census_on() {
+            Some("XCL_INDIRECT_CENSUS=0")
+        } else if !stall::on() {
+            Some("XCL_GPU_STALL_WATCH=0")
+        } else if !stall::indirect_on() {
+            Some("XCL_INDIRECT_SUBMITTED=0")
+        } else {
+            None
+        };
+        match why {
+            Some(w) => assert!(line.contains(&format!("; ExecuteIndirect recorded / in lists submitted: not counted ({w}); ")), "{line}"),
+            None => assert!(line.contains("; ExecuteIndirect recorded / in lists submitted: compute "), "{line}"),
+        }
+    }
 }

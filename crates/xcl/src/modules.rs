@@ -180,6 +180,9 @@ pub fn describe_address(addr: usize) -> String {
     if crate::loader::in_masked_store_helper(addr) {
         return format!("{addr:#x} (a masked-store helper)");
     }
+    if crate::loader::in_wide_store_helper(addr) {
+        return format!("{addr:#x} (a 256-bit store helper)");
+    }
     format!("{addr:#x}")
 }
 

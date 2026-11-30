@@ -1857,6 +1857,7 @@ unsafe fn try_gpu_wait(queue: *mut c_void, w: &PendingWait, list_writes: &[(u64,
         (pre_ok.0, pre_ok.1, pre_ok.2, wait_seq)
     };
 
+    crate::waitwatch::note_gpu_wait("Wait64 (title memory value)", q_raw as usize, &fence, w.value);
     if let Err(e) = q.Wait(&fence, w.value) {
         let mut g = SYNC_GRAPH.lock().unwrap();
         if let Some(cell) = g.as_mut().and_then(|gr| gr.cells.get_mut(&w.va)) {
@@ -2056,6 +2057,7 @@ pub(super) unsafe fn execute_with_waits(lists: &[*mut c_void], submit: impl FnMu
 
 /// command list #60 CopyMemoryToMemoryX(destination, source, size, flags)
 pub(super) unsafe extern "system" fn copy_memory_x(this: *mut c_void, dst: u64, src: u64, size: u64, _flags: u32) {
+    let _xcl_api = crate::waitwatch::api("list_x::copy_memory_x");
     static N: AtomicU64 = AtomicU64::new(0);
     const W: &str = "CopyMemoryToMemoryX";
     if size == 0 || !size.is_multiple_of(4) {
@@ -2063,12 +2065,23 @@ pub(super) unsafe extern "system" fn copy_memory_x(this: *mut c_void, dst: u64, 
     }
     let (Some((d, doff)), Some((s, soff))) = (real::uma_window_buffer(dst as usize, size as usize), real::uma_window_buffer(src as usize, size as usize)) else {
         note_gpu_write("CopyMemoryToMemoryX", dst as usize, size);
+        note_view_copy(dst as usize, src as usize, size as usize);
+        if readback_copy(this, dst as usize, src as usize, size as usize) {
+            return;
+        }
         if crate::util::mac_host() && cpu_copy(this, dst as usize, src as usize, size as usize) {
             return;
         }
         return warn(&N, W, format_args!("{src:#x} → {dst:#x} ({size:#x} bytes) is not in unified memory"));
     };
     note_gpu_write("CopyMemoryToMemoryX", dst as usize, size);
+    {
+        static U: AtomicU64 = AtomicU64::new(0);
+        let k = U.fetch_add(1, Ordering::Relaxed);
+        if k < 6 || k.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: [diag] CopyMemoryToMemoryX #{k} in unified memory: {src:#x} → {dst:#x} ({size:#x} B, flags {_flags:#x})");
+        }
+    }
     if d == s && dst < src + size && src < dst + size {
         return warn(&N, W, format_args!("{src:#x} → {dst:#x} ({size:#x} bytes) overlap"));
     }
@@ -2119,6 +2132,222 @@ unsafe fn cpu_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -> boo
         );
     }
     true
+}
+
+/// Whether `[src, src + len)` is in a GPU view of the title's memory (its page pool's: what the
+/// title streams in, through the CPU's view of the same pages).
+fn in_gpu_view(src: usize, len: usize) -> bool {
+    crate::hle::kernelx::mirrors::source(src).is_some() || super::gpu_views::in_range(src, len)
+}
+
+/// Local diagnostic: a CopyMemoryToMemoryX out of a GPU view of the title's memory – the
+/// physical page the GPU sees there, where the CPU has it and what is there now, the CPU-view
+/// address paired with it and its page, and the DirectStorage request that last wrote either.
+unsafe fn note_view_copy(dst: usize, src: usize, len: usize) {
+    if in_gpu_view(dst, len) {
+        static M: AtomicU64 = AtomicU64::new(0);
+        if M.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_info!("D3D12.X: [diag] CopyMemoryToMemoryX into a GPU view: {src:#x} → {dst:#x} ({len:#x} B); from {}", crate::hle::kernelx::callers(2));
+        }
+    }
+    if !in_gpu_view(src, len) {
+        return;
+    }
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let phys = super::gpu_views::physical_page_at(src);
+    let place = super::gpu_views::memory_at(src);
+    let paired = crate::hle::kernelx::mirrors::source(src);
+    let nonzero = |a: Option<usize>| a.filter(|&a| crate::gpu::shader::readable(a, len)).map(|a| std::slice::from_raw_parts(a as *const u8, len).iter().filter(|&&b| b != 0).count());
+    let (seen, all) = super::title_textures::read_memory(src, len);
+    let dst_nonzero = crate::gpu::shader::readable(dst, len).then(|| std::slice::from_raw_parts(dst as *const u8, len).iter().filter(|&&b| b != 0).count());
+    let dst_head: String = if crate::gpu::shader::readable(dst, len) { std::slice::from_raw_parts(dst as *const u8, len.min(128)).iter().map(|b| format!("{b:02x}")).collect() } else { String::new() };
+    crate::xlog_info!("D3D12.X: [diag] that copy's other end {dst:#x} holds {dst_nonzero:?} non-zero bytes of {len:#x} now: {dst_head}; called from {}", crate::hle::kernelx::callers(2));
+    crate::xlog_info!(
+        "D3D12.X: [diag] copy out of a GPU view {src:#x} → {dst:#x} ({len:#x} B): the GPU's page {} ({}); the CPU has it at {:x?}: {:?} non-zero bytes, last written by {}; the paired CPU address {:x?} (page there {:x?}): {:?} non-zero bytes, last written by {}; as the GPU would read it: {} non-zero (all there {all}); textures over it {:x?}; {}",
+        phys.map_or("none".into(), |p| format!("{p:#x}")),
+        phys.map_or(String::new(), crate::hle::kernelx::describe_physical_page),
+        place,
+        nonzero(place),
+        place.map_or("-".into(), crate::hle::dstorage::last_write_at),
+        paired,
+        paired.and_then(crate::hle::kernelx::page_at),
+        nonzero(paired),
+        paired.map_or("-".into(), crate::hle::dstorage::last_write_at),
+        seen.iter().filter(|&&b| b != 0).count(),
+        super::title_textures::overlapping(src, len),
+        crate::hle::dstorage::probe_line()
+    );
+}
+
+/// Local fix (`XCL_GPU_READBACK_COPY`, on unless "0"): CopyMemoryToMemoryX into the title's own
+/// writable memory from a buffer the title placed at its own address that has a PC resource of
+/// its own (`real::title_buffer_at`). What the GPU wrote there (ResolveQueryData, copies, UAVs)
+/// is only in that PC resource – the title's memory at that address holds nothing (GTA VI
+/// 1.0.2.1 copied 16 KiB of zeros at its first loading screen and waited for ever). The copy is
+/// recorded on the GPU at this point of the list, into a READBACK buffer, and the worker writes
+/// the bytes to `dst` once the queue is past it (`cpu_writes`, ordered before the title's own
+/// later signals). Whether the copy was taken.
+unsafe fn readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("XCL_GPU_READBACK_COPY").map_or(true, |v| v.trim() != "0")) {
+        return false;
+    }
+    if len == 0 || !super::cpu_writes::writable(dst, len) {
+        return false;
+    }
+    // a GPU view of the title's memory (its page pool: streamed data) is read where the CPU has
+    // its pages (`cpu_copy`, as upstream), unless the GPU wrote a texture there –
+    // `XCL_GPU_VIEW_READBACK=1`: read back the PC texture over it instead
+    static VIEW_READBACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if in_gpu_view(src, len) && !super::title_textures::gpu_written_over(src, len) && !*VIEW_READBACK.get_or_init(|| std::env::var("XCL_GPU_VIEW_READBACK").is_ok_and(|v| v.trim() == "1")) {
+        return false;
+    }
+    if let Some(done) = texture_readback_copy(list, dst, src, len) {
+        return done;
+    }
+    // (the copy source comes with a reference of its own: the job keeps it until the copy ran)
+    let Some((src_res, off)) = real::title_buffer_at(src, len) else {
+        static DIAG: AtomicU64 = AtomicU64::new(0);
+        if DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::xlog_info!(
+                "D3D12.X: [diag] copy source {src:#x} ({len:#x} B): no placed buffer covers it; textures over it {:x?}; {}",
+                super::title_textures::overlapping(src, len),
+                real::describe_near(src)
+            );
+        }
+        return false;
+    };
+    let Some(dev) = device_of(list) else { return false };
+    let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let rd = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: len as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut rb: Option<ID3D12Resource> = None;
+    if dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).is_err() {
+        return false;
+    }
+    let Some(rb) = rb else { return false };
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    if rb.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+        return false;
+    }
+    let rb_raw = rb.as_raw() as usize;
+    let res = src_res.as_raw() as usize;
+    {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return false };
+        s.cpu_writes.push(super::cpu_writes::Write::ReadbackCopy { dst, src: mapped as usize, len, _buf: rb, _src: src_res });
+    }
+    transition(list, res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy_buffer_region(list, rb_raw, 0, res, off, len as u64);
+    transition(list, res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 4 || n.is_power_of_two() {
+        crate::xlog_info!("D3D12.X: CopyMemoryToMemoryX: {src:#x} → {dst:#x} ({len:#x} bytes): the source is a title buffer with a PC resource of its own – copied on the GPU and read back (#{n})");
+    }
+    true
+}
+
+/// Local fix: CopyMemoryToMemoryX out of a title texture's memory (`title_textures::covering`).
+/// On the console the bytes there are what the GPU drew; here they are in the PC texture. Its
+/// subresources are copied on the GPU (at this point of the list) into a READBACK buffer and
+/// the worker lays them out as the console has the texture, writing the copied range to `dst`.
+/// None: not a texture (the caller goes on); Some(taken).
+unsafe fn texture_readback_copy(list: *mut c_void, dst: usize, src: usize, len: usize) -> Option<bool> {
+    let (tres, tva, tex) = super::title_textures::covering(src, len)?;
+    let surf = tex.texels()?;
+    let desc = crate::gpu::texture::copyable_desc(&tres);
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return Some(false);
+    }
+    let (mips, array) = (desc.MipLevels.max(1) as u32, desc.DepthOrArraySize.max(1) as u32);
+    let n = (mips * array) as usize;
+    if n == 0 || n > 512 {
+        return Some(false);
+    }
+    let dev = device_of(list)?;
+    let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
+    let mut total = 0u64;
+    dev.GetCopyableFootprints(&desc, 0, n as u32, 0, Some(fps.as_mut_ptr()), None, None, Some(&mut total));
+    if total == 0 || total > 64 << 20 {
+        return Some(false);
+    }
+    let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let rd = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: total,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut rb: Option<ID3D12Resource> = None;
+    if dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).is_err() {
+        return Some(false);
+    }
+    let rb = rb?;
+    let mut mapped: *mut c_void = std::ptr::null_mut();
+    if rb.Map(0, None, Some(&mut mapped)).is_err() || mapped.is_null() {
+        return Some(false);
+    }
+    {
+        let mut g = LISTS.lock().unwrap();
+        let Some(s) = g.as_mut().and_then(|m| m.get_mut(&(list as usize))) else { return Some(false) };
+        s.cpu_writes.push(super::cpu_writes::Write::TextureReadback {
+            dst,
+            len,
+            skip: src - tva,
+            mapped: mapped as usize,
+            footprints: fps.clone(),
+            mips,
+            array,
+            side: surf.side,
+            tex: std::sync::Arc::clone(&tex),
+            _buf: rb.clone(),
+            // (the texture stays until the copy out of it ran, the list's reference to it the
+            // only one otherwise)
+            _src: tres.clone(),
+        });
+    }
+    let tres_raw = tres.as_raw() as usize;
+    transition(list, tres_raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    type Ctr = unsafe extern "system" fn(*mut c_void, *const D3D12_TEXTURE_COPY_LOCATION, u32, u32, u32, *const D3D12_TEXTURE_COPY_LOCATION, *const D3D12_BOX);
+    for (k, fp) in fps.iter().enumerate() {
+        let d = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&rb),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp },
+        };
+        let s = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&tres),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: k as u32 },
+        };
+        pc::<Ctr>(list, PC_COPY_TEXTURE_REGION)(list, &d, 0, 0, 0, &s, std::ptr::null());
+    }
+    transition(list, tres_raw, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    static N: AtomicU64 = AtomicU64::new(0);
+    let k = N.fetch_add(1, Ordering::Relaxed);
+    if k < 4 || k.is_power_of_two() {
+        crate::xlog_info!(
+            "D3D12.X: CopyMemoryToMemoryX: {src:#x} → {dst:#x} ({len:#x} bytes) out of a title texture at {tva:#x} ({}x{}, {mips} mips, {array} slices, format {}) – copied on the GPU and read back (#{k})",
+            desc.Width, desc.Height, desc.Format.0
+        );
+    }
+    Some(true)
 }
 
 unsafe fn device_of(list: *mut c_void) -> Option<ID3D12Device> {
@@ -2647,9 +2876,10 @@ pub(super) unsafe extern "system" fn set_depth_bounds_x(this: *mut c_void, min: 
     pc::<unsafe extern "system" fn(*mut c_void, f32, f32)>(this, PC_OM_SET_DEPTH_BOUNDS)(this, min, max);
 }
 
-/// command list #78 DispatchX(x, y, z, flags)
-pub(super) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, _flags: u32) {
-    super::bind::dispatch(this, x, y, z);
+/// command list #78 DispatchX(x, y, z, flags): a Dispatch – its flags are named, not applied
+/// (`bind::dispatch_x`)
+pub(super) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
+    super::bind::dispatch_x(this, x, y, z, flags);
 }
 
 /// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
@@ -2839,6 +3069,7 @@ pub unsafe extern "system" fn set_predication_buffer_x(this: *mut c_void, desc: 
 /// # Safety
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
 pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
+    let _xcl_api = crate::waitwatch::api("list_x::kickoff_x");
     static NO_QUEUE: AtomicU64 = AtomicU64::new(0);
     static ERR: AtomicU64 = AtomicU64::new(0);
     let ty = list_type(this);
@@ -2901,6 +3132,9 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
 
     let q_raw = queue as *mut c_void;
+    // (a recording run again: its dispatch blocks start afresh before the CPU's writes go up)
+    super::bind::before_submit(&[this]);
+    sync_view_mirrors();
     super::title_textures::refresh(q_raw);
     type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let exec: ExecFn = transmute_copy(&real::orig_fn(q_raw, PC_QUEUE_EXECUTE_COMMAND_LISTS));
@@ -2911,7 +3145,10 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if let Some((_, ref prior, _)) = kickoff_split {
         if !prior.is_empty() {
             execute_with_waits_on(q_raw, prior, |chunk| {
-                exec(q_raw, chunk.len() as u32, chunk.as_ptr());
+                super::stall::submitted(q_raw, chunk);
+                // (KickoffX goes past the queue hook: the value deferred releases wait for is
+                // reserved and signalled here – `late_release`)
+                super::late_release::submit(q_raw, || exec(q_raw, chunk.len() as u32, chunk.as_ptr()));
                 super::alloc_pool::executed(q_raw, chunk);
                 signal_write64_fences(q_raw, chunk);
                 readback_sparse_writes(q_raw, chunk);
@@ -2929,7 +3166,10 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
 
     let one = [this];
-    exec(q_raw, 1, one.as_ptr());
+    super::stall::submitted(q_raw, &one);
+    super::late_release::submit(q_raw, || exec(q_raw, 1, one.as_ptr()));
+    // (it records anew after the PC Reset below)
+    super::bind::kicked_off(this);
     super::alloc_pool::executed(q_raw, &one);
     signal_write64_pairs(q_raw, &write64_signals);
     // what ran is in the textures' states; the list records anew after its Reset below
@@ -2988,6 +3228,9 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     real::preserve_vtable(target, ext_closed);
     if reset_hr < 0 {
         return warn(&ERR, "KickoffX", format_args!("Reset after kickoff failed ({reset_hr:#x})"));
+    }
+    if target != this {
+        super::bind::kicked_off(target);
     }
     let bindings = LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(target as usize))).map(|s| s.bindings.clone());
     if let Some(b) = bindings {
@@ -3140,6 +3383,14 @@ pub(super) unsafe extern "system" fn set_depth_bias_x(this: *mut c_void, depth_b
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// (tests) Called with the depth-bias variant between `prepare_draw`'s two looks at it –
+    /// after `resolve_for_bind` gave its stand-in, before `standin_state` – where a worker's build
+    /// of it can complete.
+    static TEST_BETWEEN_LOOKS: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Apply a pending fallback `RSSetDepthBiasX` override before a draw call on `list`.
 pub(super) unsafe fn prepare_draw(list: *mut c_void) {
     if !DEPTH_BIAS_USED.load(Ordering::Acquire) {
@@ -3162,6 +3413,16 @@ pub(super) unsafe fn prepare_draw(list: *mut c_void) {
     let (target, is_fallback) = match bias {
         Some(b) => {
             static MISS: AtomicU64 = AtomicU64::new(0);
+            // (run 64 did not tell whether GTA VI calls RSSetDepthBiasX: the fallback logged only failures)
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                crate::xlog_info!(
+                    "D3D12.X: RSSetDepthBiasX – the title draws with a depth bias ({}, clamp {}, slope {} on pipeline {bound_pso:#x}): drawn with pipelines derived for each bias (the patched-PSO fallback, no native dynamic depth bias)",
+                    b.depth_bias(),
+                    b.depth_bias_clamp(),
+                    b.slope_scaled_depth_bias()
+                )
+            });
             let Some(dev) = device_of(list) else { return };
             match device_x::depth_bias_pso(dev.as_raw(), bound_pso, b) {
                 Some(derived) => (derived, true),
@@ -3175,7 +3436,42 @@ pub(super) unsafe fn prepare_draw(list: *mut c_void) {
         }
         None => (bound_pso, false),
     };
-    let resolved = super::pso_async::resolve_for_bind(target);
+    let mut resolved = super::pso_async::resolve_for_bind(target);
+    // A variant made of a translated pipeline is a stand-in until a worker builds it (`resolve` sent
+    // it): the PC list keeps the base pipeline `bind` set with XCL's root signature – a valid pair,
+    // only the bias missing –, never the stand-in, whose shaders are XCL's on the title's root
+    // signature (the pair `bind`'s gate keeps off the PC). The next draw looks again; a variant
+    // whose build is over without a pipeline (failed, refused) is not looked for again.
+    if is_fallback && resolved == target {
+        #[cfg(test)]
+        TEST_BETWEEN_LOOKS.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(target)
+            }
+        });
+        match super::pso_async::standin_state(target) {
+            Some(st) if !st.built => {
+                if !st.done {
+                    if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
+                        s.pso_dirty = true;
+                    }
+                }
+                static UNBUILT: AtomicU64 = AtomicU64::new(0);
+                let n = UNBUILT.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    crate::xlog_info!(
+                        "D3D12.X: RSSetDepthBiasX – a draw with the depth-bias variant {target:#x} of pipeline {bound_pso:#x} {}: drawn with the base pipeline, without the bias ({n} such draws so far)",
+                        if st.done { "whose build failed or was refused" } else { "not built yet" }
+                    );
+                }
+                return;
+            }
+            // built since `resolve_for_bind` looked (a worker's `complete` came in between): the
+            // built variant `resolve` gives now is set, not the stand-in that look gave
+            Some(_) => resolved = super::pso_async::resolve(target),
+            None => {}
+        }
+    }
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
     if let Some(s) = LISTS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&(list as usize))) {
         s.using_fallback_pso = is_fallback;
@@ -3254,6 +3550,86 @@ unsafe fn gpu_va(list: *mut c_void, va: u64, bytes: usize, what: &str, mirror: b
 static MIRRORS: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
 /// bytes of mirrors made (never freed)
 static MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Local fix (`XCL_VIEW_MIRRORS=1`, off by default): buffer views the title made of its own
+/// memory outside unified memory (SRVs, CBVs) read through a mirror (`mirror_of`), refreshed
+/// from the title's memory before every submit (`sync_view_mirrors`). Translated shaders reach
+/// buffers through unified memory only; these got an empty V# before and read zeros (GTA VI
+/// 1.0.2.1: over 64 such buffers by its first loading screen, up to 5.7 MB each).
+static VIEW_MIRRORS: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::new());
+
+pub(super) fn view_mirrors_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_VIEW_MIRRORS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The mirror address standing for the title's buffer `[va, va + bytes)` in a view (made and
+/// filled the first time, refreshed before each submit), if mirrors are on and it is readable.
+pub(super) unsafe fn view_mirror(va: u64, bytes: usize, what: &str) -> Option<usize> {
+    if !view_mirrors_on() || va == 0 || bytes == 0 || !crate::gpu::shader::readable(va as usize, bytes) {
+        return None;
+    }
+    let p = mirror_of(va, bytes, what)?;
+    let range = MIRRORS.lock().unwrap().iter().find(|&&(s, l, _)| va >= s && va + bytes as u64 <= s + l as u64).copied();
+    if let Some(r) = range {
+        let mut g = VIEW_MIRRORS.lock().unwrap();
+        if !g.iter().any(|&(s, _, _)| s == r.0) {
+            g.push(r);
+            let total: usize = g.iter().map(|&(_, l, _)| l).sum();
+            if g.len() <= 4 || g.len().is_power_of_two() {
+                crate::xlog_info!("D3D12.X: buffer views outside unified memory read through mirrors: {} range(s), {} KB refreshed before each submit", g.len(), total >> 10);
+            }
+        }
+    }
+    Some(p)
+}
+
+/// Before a title submit: the mirrors of buffer views refreshed from the title's memory.
+pub(super) unsafe fn sync_view_mirrors() {
+    if !view_mirrors_on() {
+        return;
+    }
+    let v = VIEW_MIRRORS.lock().unwrap().clone();
+    if v.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut bytes = 0usize;
+    for (s, l, m) in v {
+        if crate::gpu::shader::readable(s as usize, l) {
+            bytes += refresh_changed(s as usize, m, l);
+        }
+    }
+    // (what it costs: every 2^k-th refresh logs the totals)
+    static N: AtomicU64 = AtomicU64::new(0);
+    static NANOS: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    let ns = NANOS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed) + t0.elapsed().as_nanos() as u64;
+    if n.is_power_of_two() && n >= 16 {
+        crate::xlog_info!("D3D12.X: view mirrors refreshed {n} times, {} KB written this time, {:.2} ms on average", bytes >> 10, ns as f64 / n as f64 / 1e6);
+    }
+}
+
+/// `[m, m + len)` made equal to `[s, s + len)`, page by page, writing only the pages that differ
+/// (a mirror is in write-watched unified memory: every page written faults once after each look
+/// for CPU writes and is uploaded again – 576 KiB written whole before each submit cost 13 ms
+/// a submit under Wine). Returns the bytes written.
+unsafe fn refresh_changed(s: usize, m: usize, len: usize) -> usize {
+    const PAGE: usize = 0x1000;
+    let mut written = 0;
+    let mut at = 0;
+    while at < len {
+        let n = (PAGE - (m + at) % PAGE).min(len - at);
+        let src = std::slice::from_raw_parts((s + at) as *const u8, n);
+        let dst = std::slice::from_raw_parts_mut((m + at) as *mut u8, n);
+        if src != &*dst {
+            dst.copy_from_slice(src);
+            written += n;
+        }
+        at += n;
+    }
+    written
+}
 
 /// Where `[va, va + bytes)` is in a mirror, if it is in one.
 fn mirrored(va: u64, bytes: usize) -> Option<usize> {
@@ -3499,6 +3875,17 @@ pub(super) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, vi
     set_index_buffer(this, Some(&v));
 }
 
+/// The index buffer view bound on `list` for the PC (`ia_set_index_buffer_x`: its address made the
+/// PC's), if any: the indices an indexed ExecuteIndirect may read (`indirect::draw_check`).
+pub(super) fn bound_index_buffer(list: *mut c_void) -> Option<D3D12_INDEX_BUFFER_VIEW> {
+    LISTS.lock().unwrap().as_ref()?.get(&(list as usize))?.index_buffer
+}
+
+#[cfg(test)]
+pub(super) fn bound_pso_for_test(list: *mut c_void) -> usize {
+    LISTS.lock().unwrap().as_ref().and_then(|m| m.get(&(list as usize))).map_or(0, |s| s.bound_pso)
+}
+
 /// command list #81 DrawIndexedX(index address, index format, index count, flags): one
 /// instance of `count` indices read from that address; the bound index buffer stays
 pub(super) unsafe extern "system" fn draw_indexed_x(this: *mut c_void, va: u64, format: DXGI_FORMAT, count: u32, _flags: u32) {
@@ -3543,6 +3930,7 @@ type QueryFn = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u
 /// # Safety
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
 pub unsafe extern "system" fn reset_x(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
+    let _xcl_api = crate::waitwatch::api("list_x::reset_x");
     // A failed native Reset leaves the old recording alive. Do not discard its tracked state or
     // transfer its allocations until the driver accepts the new recording.
     let ext = *(this as *const usize);
@@ -3697,6 +4085,7 @@ unsafe fn is_buffer(res: usize) -> bool {
 
 /// DMA list #9 Close: as on the PC; a failure is logged (the title stops on it)
 pub(super) unsafe extern "system" fn dma_close_x(this: *mut c_void) -> i32 {
+    let _xcl_api = crate::waitwatch::api("list_x::dma_close_x");
     let ext = *(this as *const usize);
     let hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(this, 9)(this);
     real::preserve_vtable(this, ext);
@@ -3735,6 +4124,9 @@ fn note_gpu_write(what: &str, va: usize, n: u64) {
 }
 
 pub(super) unsafe extern "system" fn copy_buffer_region_x(this: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
+    if real::traced_res(dst).is_some() || real::traced_res(src).is_some() {
+        crate::xlog_info!("[trace] CopyBufferRegion {src:#x}+{src_off:#x} (at {:x?}) → {dst:#x}+{dst_off:#x} (at {:x?}), {n:#x} bytes; from {}", real::traced_res(src), real::traced_res(dst), crate::hle::kernelx::callers(1));
+    }
     if super::present::trace_frame() {
         if let Some(a) = real::title_address(dst) {
             note_gpu_write("CopyBufferRegion", a + dst_off as usize, n);
@@ -3770,6 +4162,12 @@ unsafe fn trace_watched_copy(what: &str, dst: usize, src: usize) {
 
 /// CopyTextureRegion(dst, x, y, z, src, box) (PC #16; DMA list #12)
 pub(super) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
+    if let (Some(d), Some(sl)) = (dst.as_ref(), src.as_ref()) {
+        let (dr, sr): (usize, usize) = (transmute_copy(&d.pResource), transmute_copy(&sl.pResource));
+        if real::traced_res(dr).is_some() || real::traced_res(sr).is_some() {
+            crate::xlog_info!("[trace] CopyTextureRegion {sr:#x} (at {:x?}, type {}) → {dr:#x} (at {:x?}, type {}); from {}", real::traced_res(sr), sl.Type.0, real::traced_res(dr), d.Type.0, crate::hle::kernelx::callers(1));
+        }
+    }
     if let Some(d) = dst.as_ref() {
         let r: usize = transmute_copy(&d.pResource);
         super::present::note_use(r, super::present::USE_COPY);
@@ -3907,6 +4305,8 @@ unsafe fn trace_resolve(what: &str, dst: usize, src: usize, format: i32, extra: 
 /// command list #19 ResolveSubresource(dst, dst sub, src, src sub, format) (PC #19)
 pub(super) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, dst: usize, dst_sub: u32, src: usize, src_sub: u32, format: i32) {
     super::present::note_use(dst, super::present::USE_COPY);
+    // (a lazy title texture gets tiles for all of it before this list runs)
+    super::title_textures::note_gpu_write_lazy(dst);
     trace_resolve("ResolveSubresource", dst, src, format, "");
     pc::<unsafe extern "system" fn(*mut c_void, usize, u32, usize, u32, i32)>(this, PC_RESOLVE_SUBRESOURCE)(this, dst, dst_sub, src, src_sub, format)
 }
@@ -3916,6 +4316,7 @@ pub(super) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, ds
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_void, dst: usize, dst_sub: u32, x: u32, y: u32, src: usize, src_sub: u32, rect: *const windows::Win32::Foundation::RECT, format: i32, mode: i32) {
     super::present::note_use(dst, super::present::USE_COPY);
+    super::title_textures::note_gpu_write_lazy(dst);
     if super::present::trace_frame() {
         trace_resolve("ResolveSubresourceRegion", dst, src, format, &format!(" mode {mode} at ({x}, {y}) rect {:?}", rect.as_ref().map(|r| (r.left, r.top, r.right, r.bottom))));
     }
@@ -3925,6 +4326,9 @@ pub(super) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_v
 /// CopyResource(dst, src) (PC #17; DMA list #13): buffers placed below their console address
 /// are copied as their own bytes (the PC resources also hold what lies before them)
 pub(super) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usize, src: usize) {
+    if real::traced_res(dst).is_some() || real::traced_res(src).is_some() {
+        crate::xlog_info!("[trace] CopyResource {src:#x} (at {:x?}) → {dst:#x} (at {:x?}); from {}", real::traced_res(src), real::traced_res(dst), crate::hle::kernelx::callers(1));
+    }
     super::present::note_use(dst, super::present::USE_COPY);
     super::title_textures::note_gpu_write(dst);
     if super::present::trace_frame() {
@@ -3990,6 +4394,13 @@ pub(super) unsafe extern "system" fn end_query_x(this: *mut c_void, heap: usize,
 /// `buffer_delta(dest)` to the destination offset.
 pub(super) unsafe extern "system" fn resolve_query_data_x(this: *mut c_void, heap: usize, ty: D3D12_QUERY_TYPE, first: u32, count: u32, dest: usize, offset: u64) {
     let pc_offset = offset.saturating_add(real::buffer_delta(dest));
+    {
+        static DIAG: AtomicU64 = AtomicU64::new(0);
+        let k = DIAG.fetch_add(1, Ordering::Relaxed);
+        if k < 6 || k.is_power_of_two() {
+            crate::xlog_info!("D3D12.X: [diag] ResolveQueryData #{k}: type {} first {first} count {count} → dest title address {:x?} + {offset:#x}", ty.0, real::title_address(dest));
+        }
+    }
     type F = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32, u32, usize, u64);
     // (8 bytes a query; pipeline statistics, the largest, are 11 values)
     note_copy_into(this as usize, dest, offset, count as u64 * if ty == D3D12_QUERY_TYPE_PIPELINE_STATISTICS { 88 } else { 8 });
@@ -4537,6 +4948,206 @@ mod tests {
         device_x::forget_base(pso_dyn_zero);
         device_x::forget_base(pso_dyn_static);
         device_x::forget_base(pso_static_only);
+    }
+
+    /// A draw with a depth bias on the patched-PSO fallback whose variant of a translated pipeline is
+    /// a stand-in still being built keeps the pipeline `bind` set on the PC – the base, its pair
+    /// with XCL's root signature valid, only the bias missing – never the stand-in, and the next draw
+    /// looks again; once the variant is built, it is set (PB-3). A variant whose build is over
+    /// without a pipeline (refused) keeps the base too, and is not looked for again. A list, device
+    /// and pipelines of the test's own: 0x7A0C_40xx.
+    #[test]
+    fn a_depth_bias_variant_not_built_yet_never_reaches_the_pc() {
+        #[repr(C)]
+        struct FakeCom {
+            vt: *const usize,
+        }
+        static DEVICE: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            /// the pipelines the PC's SetPipelineState got on this thread
+            static SET: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn query_interface(this: *mut c_void, _riid: *const windows::core::GUID, ppv: *mut *mut c_void) -> windows::core::HRESULT {
+            *ppv = this;
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
+            2
+        }
+        unsafe extern "system" fn release(_this: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "system" fn get_device(_this: *mut c_void, _riid: *const windows::core::GUID, ppv: *mut *mut c_void) -> windows::core::HRESULT {
+            *ppv = DEVICE.load(Ordering::Acquire) as *mut c_void;
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn set_pipeline_state(_this: *mut c_void, pso: usize) {
+            SET.with(|s| s.borrow_mut().push(pso));
+        }
+        let device_vt = [query_interface as usize, add_ref as usize, release as usize];
+        let mut device = FakeCom { vt: device_vt.as_ptr() };
+        DEVICE.store(&mut device as *mut FakeCom as usize, Ordering::Release);
+        let mut orig = Box::new([0usize; 96]);
+        orig[0] = query_interface as usize;
+        orig[1] = add_ref as usize;
+        orig[2] = release as usize;
+        orig[7] = get_device as usize;
+        orig[PC_SET_PIPELINE_STATE] = set_pipeline_state as usize;
+        let (_ext, vt) = real::test_ext_table(&orig[..]);
+        let mut object = FakeCom { vt };
+        let list = &mut object as *mut FakeCom as *mut c_void;
+        let key = list as usize;
+        let (base, variant, built) = (0x7A0C_4001usize, 0x7A0C_4002usize, 0x7A0C_40F1usize);
+        let bias = DepthBias::new(-100.0, 0.0, 1.5);
+        // the variant: a stand-in a worker builds once its first bind sends it, held at a gate
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        super::super::pso_async::submit_lazy(
+            variant,
+            false,
+            Box::new(move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                built
+            }),
+            0,
+        );
+        device_x::set_depth_bias_pso_for_test(base, bias, Some(variant));
+        unsafe { on_create(list, 0x7A0C_4100, base, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        let arm = |bias: DepthBias| {
+            let mut g = LISTS.lock().unwrap();
+            let s = g.as_mut().unwrap().get_mut(&key).unwrap();
+            s.depth_bias = Some(bias);
+            s.pso_dirty = true;
+            DEPTH_BIAS_USED.store(true, Ordering::Release);
+        };
+        let dirty = || LISTS.lock().unwrap().as_ref().unwrap().get(&key).unwrap().pso_dirty;
+        arm(bias);
+        unsafe { prepare_draw(list) };
+        let not_built = SET.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let retry = dirty();
+        // built (by a worker, or here if none took it yet): the next draw sets it
+        drop(open);
+        let resolved = super::super::pso_async::resolve_wait(variant);
+        arm(bias);
+        unsafe { prepare_draw(list) };
+        let once_built = SET.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let fallback = LISTS.lock().unwrap().as_ref().unwrap().get(&key).unwrap().using_fallback_pso;
+        // a variant of another bias refused when made: its build is over, with no pipeline
+        let (refused, other) = (0x7A0C_4003usize, DepthBias::new(-200.0, 0.0, 1.5));
+        let prog = super::super::pso_async::Program { hash: 0x7A0C_40A3, kind: b'G', dxil: 16 << 10, ..Default::default() };
+        super::super::pso_async::submit_refused(refused, false, 0, prog);
+        device_x::set_depth_bias_pso_for_test(base, other, Some(refused));
+        arm(other);
+        unsafe { prepare_draw(list) };
+        let over = SET.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let again = dirty();
+        device_x::set_depth_bias_pso_for_test(base, other, None);
+        let _ = super::super::pso_async::released(refused);
+        device_x::set_depth_bias_pso_for_test(base, bias, None);
+        on_release(key);
+        // (built: no release of the test's fake pipeline)
+        let _ = super::super::pso_async::released(variant);
+        assert_eq!(not_built, Vec::<usize>::new(), "an unbuilt variant's stand-in must not reach the PC");
+        assert!(retry, "the next draw looks for the variant again");
+        assert_eq!(resolved, built);
+        assert_eq!(once_built, vec![built], "a built variant is set");
+        assert!(fallback);
+        assert_eq!(over, Vec::<usize>::new(), "a refused variant's stand-in must not reach the PC");
+        assert!(!again, "a variant whose build is over is not looked for again");
+    }
+
+    /// A depth-bias variant whose build completes between `prepare_draw`'s two looks at it – after
+    /// `resolve_for_bind` gave its stand-in, before `standin_state` says it is built – is set built
+    /// on the PC, never as the stand-in that first look gave (GR-1: the draw went on with the
+    /// stand-in). A list, device and pipelines of the test's own: 0x7A0D_40xx.
+    #[test]
+    fn a_depth_bias_variant_built_between_the_two_looks_is_set_built() {
+        #[repr(C)]
+        struct FakeCom {
+            vt: *const usize,
+        }
+        static DEVICE: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            /// the pipelines the PC's SetPipelineState got on this thread
+            static SET: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        unsafe extern "system" fn query_interface(this: *mut c_void, _riid: *const windows::core::GUID, ppv: *mut *mut c_void) -> windows::core::HRESULT {
+            *ppv = this;
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn add_ref(_this: *mut c_void) -> u32 {
+            2
+        }
+        unsafe extern "system" fn release(_this: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "system" fn get_device(_this: *mut c_void, _riid: *const windows::core::GUID, ppv: *mut *mut c_void) -> windows::core::HRESULT {
+            *ppv = DEVICE.load(Ordering::Acquire) as *mut c_void;
+            windows::core::HRESULT(0)
+        }
+        unsafe extern "system" fn set_pipeline_state(_this: *mut c_void, pso: usize) {
+            SET.with(|s| s.borrow_mut().push(pso));
+        }
+        let device_vt = [query_interface as usize, add_ref as usize, release as usize];
+        let mut device = FakeCom { vt: device_vt.as_ptr() };
+        DEVICE.store(&mut device as *mut FakeCom as usize, Ordering::Release);
+        let mut orig = Box::new([0usize; 96]);
+        orig[0] = query_interface as usize;
+        orig[1] = add_ref as usize;
+        orig[2] = release as usize;
+        orig[7] = get_device as usize;
+        orig[PC_SET_PIPELINE_STATE] = set_pipeline_state as usize;
+        let (_ext, vt) = real::test_ext_table(&orig[..]);
+        let mut object = FakeCom { vt };
+        let list = &mut object as *mut FakeCom as *mut c_void;
+        let key = list as usize;
+        let (base, variant, built) = (0x7A0D_4001usize, 0x7A0D_4002usize, 0x7A0D_40F1usize);
+        let bias = DepthBias::new(-300.0, 0.0, 2.5);
+        // the variant: a stand-in a worker builds once its first bind sends it, held at a gate
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        super::super::pso_async::submit_lazy(
+            variant,
+            false,
+            Box::new(move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                built
+            }),
+            0,
+        );
+        device_x::set_depth_bias_pso_for_test(base, bias, Some(variant));
+        unsafe { on_create(list, 0x7A0D_4100, base, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        {
+            let mut g = LISTS.lock().unwrap();
+            let s = g.as_mut().unwrap().get_mut(&key).unwrap();
+            s.depth_bias = Some(bias);
+            s.pso_dirty = true;
+            DEPTH_BIAS_USED.store(true, Ordering::Release);
+        }
+        // between the two looks the gate opens and the build is waited for (by a worker, or here if
+        // none took it yet): it completes after `resolve_for_bind` gave the stand-in and sent it
+        let between = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (seen, mut open) = (between.clone(), Some(open));
+        TEST_BETWEEN_LOOKS.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |pso| {
+                if pso == variant {
+                    drop(open.take());
+                    seen.set(Some(super::super::pso_async::resolve_wait(variant)));
+                }
+            }))
+        });
+        unsafe { prepare_draw(list) };
+        TEST_BETWEEN_LOOKS.with(|h| *h.borrow_mut() = None);
+        let set = SET.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        let fallback = LISTS.lock().unwrap().as_ref().unwrap().get(&key).unwrap().using_fallback_pso;
+        device_x::set_depth_bias_pso_for_test(base, bias, None);
+        on_release(key);
+        // (built – waited for here too, should the hook not have run: dropping it opened the gate,
+        // and a stand-in released while its build still runs has the build's end release the
+        // test's fake pipeline, a page fault that ends the test process)
+        let _ = super::super::pso_async::resolve_wait(variant);
+        let _ = super::super::pso_async::released(variant);
+        assert_eq!(between.get(), Some(built), "the build completed between the two looks");
+        assert_eq!(set, vec![built], "a variant built between the two looks is set built, never as its stand-in");
+        assert!(fallback);
     }
 
     #[test]

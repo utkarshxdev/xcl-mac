@@ -74,6 +74,7 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         SetThreadpoolAffinityMask,
         SetThreadAffinityMask,
         SetThreadGroupAffinity,
+        SetThreadPriority,
         QueryProcessorSchedulingStatistics,
         GetConsoleType,
         OutputDebugStringA,
@@ -226,6 +227,34 @@ pub mod mirrors {
 /// pages – GPU-visible on the console like all title memory.
 const MEM_64K_PAGES: u32 = 0x2040_0000;
 
+/// `XCL_SPARSE_64K_MAX_MB` (per title; unset: no limit): a reservation of 64 KiB pages made with no
+/// commit, and a block of physical pages (`AllocateTitlePhysicalPages`), of more than this many MB
+/// are plain memory, outside the sparse windows. GTA VI on Series S reserves its physical-page
+/// pool so (one 3.9 GB reservation; its pages' homes one block): in the windows each page of it got
+/// a 64 KiB tile of video memory the GPU never reads there – its streamed textures are kept in step
+/// from the CPU view – about 4 GB of Metal private memory, and a tile mapping and a clear for each
+/// page that moved while it loaded. On Series X the same pool lies outside the windows already.
+fn sparse_64k_max() -> usize {
+    #[cfg(test)]
+    if let Some(m) = TEST_SPARSE_64K_MAX.with(|c| c.get()) {
+        return m;
+    }
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("XCL_SPARSE_64K_MAX_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(usize::MAX, |mb| mb.saturating_mul(1 << 20));
+        if max != usize::MAX {
+            crate::xlog_info!("kernelx: reservations of 64 KiB pages and blocks of physical pages over {} MB are plain memory, outside the sparse windows (XCL_SPARSE_64K_MAX_MB)", max >> 20);
+        }
+        max
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `sparse_64k_max` for this test thread
+    static TEST_SPARSE_64K_MAX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Commit `[a, a + n)` of a sparse window (the title's reservations there) and give it video
 /// memory (`d3d12x::sparse`).
 unsafe fn commit_sparse(a: usize, n: usize, p: u32) -> *mut c_void {
@@ -248,8 +277,13 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
         trace_mem("VirtualAlloc (sparse commit)", addr as usize, size, t as u64, p, q as usize);
         return q;
     }
-    // the title's own reservations of 64 KiB pages: in a sparse window, so the GPU sees them
-    if addr.is_null() && t & 0x2000 != 0 && t & MEM_64K_PAGES == MEM_64K_PAGES {
+    // the title's own reservations of 64 KiB pages: in a sparse window, so the GPU sees them –
+    // but one made with no commit over `sparse_64k_max`, which is plain memory below
+    let over = t & 0x1000 == 0 && size > sparse_64k_max();
+    if over && addr.is_null() && t & MEM_64K_PAGES == MEM_64K_PAGES {
+        crate::xlog_info!("kernelx: a reservation of {size:#x} bytes of 64 KiB pages is plain memory, outside the sparse windows (XCL_SPARSE_64K_MAX_MB)");
+    }
+    if addr.is_null() && t & 0x2000 != 0 && t & MEM_64K_PAGES == MEM_64K_PAGES && !over {
         if let Some(q) = uma.and_then(|u| u.sparse_reserve(size)) {
             if t & 0x1000 != 0 && commit_sparse(q, size, p).is_null() {
                 uma.map(|u| u.sparse_release(q));
@@ -303,6 +337,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
                 GRAPHICS_RESERVATIONS.lock().unwrap().insert(q as usize, size);
                 GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
             }
+            note_plain_gpu(PlainGpu { base: q as usize, bytes: size, by: "VirtualAlloc, a graphics reservation", flags: u64::from(t), protect: p });
             return q;
         }
     }
@@ -341,6 +376,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
         let q = if watched { reserve_watched(size, t, p) } else { mem::VirtualAlloc(std::ptr::null(), size, sanitize_alloc_type(t) & !MEM_WRITE_WATCH, sanitize_protect(p)) };
         if !q.is_null() {
             mirrors::reserved(q as usize, size, t, p);
+            note_plain_gpu(PlainGpu { base: q as usize, bytes: size, by: "VirtualAlloc, GPU-visible", flags: u64::from(t), protect: p });
             trace_mem(if watched { "VirtualAlloc (GPU-visible, write-watched)" } else { "VirtualAlloc (GPU-visible, plain)" }, addr as usize, size, t as u64, p, q as usize);
             return q;
         }
@@ -367,6 +403,80 @@ unsafe fn reserve_watched(size: usize, t: u32, p: u32) -> *mut c_void {
         GRAPHICS_RESERVATIONS_GEN.fetch_add(1, Ordering::Release);
     }
     q
+}
+
+/// GPU-visible title memory outside unified memory's windows – the plain-memory fallbacks of
+/// VirtualAlloc (`gpu_visible_fallback`, a graphics reservation the windows had no room for) and
+/// of XMem's graphics memory: base → what it is. What the census of placed buffers outside unified
+/// memory groups them by (`d3d12x::outside`), and what XCL_SKIP_CS's root views say of memory there
+/// (`d3d12x::skip_roots`); kept while the census is on (`XCL_ACTIVITY`), each entry gone with its
+/// MEM_RELEASE.
+static PLAIN_GPU: std::sync::Mutex<std::collections::BTreeMap<usize, PlainGpu>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// its entries (a release looks at the lock only when there are some)
+static PLAIN_GPU_N: AtomicUsize = AtomicUsize::new(0);
+
+/// GPU-visible title memory outside the windows, as the title asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlainGpu {
+    pub(crate) base: usize,
+    pub(crate) bytes: usize,
+    /// the call that made it
+    pub(crate) by: &'static str,
+    /// the title's allocation type (VirtualAlloc: MEM_GRAPHICS, 64 KiB or large pages …) or its
+    /// XALLOC attributes (XMemAlloc)
+    pub(crate) flags: u64,
+    /// the title's protection (VirtualAlloc: a PAGE_GRAPHICS_* one …; XMemAlloc: the
+    /// PAGE_READWRITE XCL gave it)
+    pub(crate) protect: u32,
+}
+
+/// `p` is GPU-visible title memory outside the windows (the title's last error as it was: this
+/// runs inside its VirtualAlloc).
+fn note_plain_gpu(p: PlainGpu) {
+    keep_last_error(|| {
+        if crate::hle::d3d12x::outside::on() {
+            let mut g = PLAIN_GPU.lock().unwrap_or_else(|e| e.into_inner());
+            g.insert(p.base, p);
+            PLAIN_GPU_N.store(g.len(), Ordering::Release);
+        }
+    })
+}
+
+fn forget_plain_gpu(base: usize) {
+    if PLAIN_GPU_N.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut g = PLAIN_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    g.remove(&base);
+    PLAIN_GPU_N.store(g.len(), Ordering::Release);
+}
+
+/// The GPU-visible title memory outside the windows `va` lies in: (base, bytes). Blocks on a leaf
+/// lock – not for a crash's report (there: `eh::try_lock_within`).
+pub(crate) fn plain_gpu_at(va: usize) -> Option<(usize, usize)> {
+    plain_gpu_info(va).map(|p| (p.base, p.bytes))
+}
+
+/// `plain_gpu_at` with what the title asked for (the call, its flags, its protection).
+pub(crate) fn plain_gpu_info(va: usize) -> Option<PlainGpu> {
+    if PLAIN_GPU_N.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let g = PLAIN_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let (&b, &p) = g.range(..=va).next_back()?;
+    (va - b < p.bytes).then_some(p)
+}
+
+#[cfg(test)]
+pub(crate) fn note_plain_gpu_for_test(base: usize, size: usize) {
+    let mut g = PLAIN_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(base, PlainGpu { base, bytes: size, by: "a test", flags: 0, protect: 0 });
+    PLAIN_GPU_N.store(g.len(), Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn forget_plain_gpu_for_test(base: usize) {
+    forget_plain_gpu(base)
 }
 
 /// Whether GPU-visible title memory that reaches the plain-memory fallback is write-watched:
@@ -492,6 +602,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
         if watched || crate::util::mac_host() {
             mirrors::released(addr as usize);
         }
+        forget_plain_gpu(addr as usize);
     }
     ok
 }
@@ -505,7 +616,11 @@ pub unsafe extern "system" fn VirtualFreeEx(proc_: HANDLE, addr: *mut c_void, si
             return VirtualFree(addr, size, t);
         }
     }
-    mem::VirtualFreeEx(proc_, addr, size, t)
+    let ok = mem::VirtualFreeEx(proc_, addr, size, t);
+    if ok != 0 && t & 0x8000 != 0 && proc_ == thr::GetCurrentProcess() {
+        forget_plain_gpu(addr as usize);
+    }
+    ok
 }
 
 pub unsafe extern "system" fn VirtualAllocEx(proc_: HANDLE, addr: *const c_void, size: usize, t: u32, p: u32) -> *mut c_void {
@@ -611,7 +726,11 @@ pub unsafe extern "system" fn XMemAllocDefault(size: usize, attrs: u64) -> *mut 
         trace_mem("XMemAlloc (graphics, UMA)", 0, rounded, attrs, 0, q as usize);
         return q as *mut c_void;
     }
-    mem::VirtualAlloc(std::ptr::null(), rounded, mem::MEM_COMMIT | mem::MEM_RESERVE, mem::PAGE_READWRITE)
+    let q = mem::VirtualAlloc(std::ptr::null(), rounded, mem::MEM_COMMIT | mem::MEM_RESERVE, mem::PAGE_READWRITE);
+    if !q.is_null() {
+        note_plain_gpu(PlainGpu { base: q as usize, bytes: rounded, by: "XMemAlloc, graphics memory", flags: attrs, protect: mem::PAGE_READWRITE });
+    }
+    q
 }
 
 pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
@@ -621,7 +740,9 @@ pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
     if XAllocAttrs::decode(attrs).memory_type == 0 {
         aligned_heap_free(p);
     } else if !crate::hle::d3d12x::sparse::free(p as usize) && !crate::gpu::uma::get().is_some_and(|u| u.free(p as usize)) {
-        mem::VirtualFree(p, 0, mem::MEM_RELEASE);
+        if mem::VirtualFree(p, 0, mem::MEM_RELEASE) != 0 {
+            forget_plain_gpu(p as usize);
+        }
     }
 }
 
@@ -883,6 +1004,77 @@ struct Away {
 }
 static AWAY: std::sync::Mutex<Option<Away>> = std::sync::Mutex::new(None);
 
+/// Local diagnostic `XCL_TRACE_PAGES=a,b,…` (hex): every mapping, unmapping, move, allocation and
+/// free of these 64 KiB pages, and the DirectStorage writes and GPU-view mappings that reach
+/// them, is logged with what the page holds – an entry above 4 GiB is an address, any other a
+/// physical page number. Pages the GPU view of a traced address shows are traced too.
+static TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+fn trace_init() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let l: Vec<usize> = std::env::var("XCL_TRACE_PAGES").ok().map(|v| v.split(',').filter_map(|s| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+        if !l.is_empty() {
+            crate::xlog_info!("[trace] pages traced: {l:x?}");
+            *TRACED.lock().unwrap() = l;
+            TRACE_ON.store(true, Ordering::Release);
+        }
+    });
+}
+
+/// Whether `XCL_TRACE_PAGES` is on (every trace hook returns at once when it is not).
+pub fn tracing() -> bool {
+    trace_init();
+    TRACE_ON.load(Ordering::Acquire)
+}
+
+/// Whether `x` (an address above 4 GiB, or a physical page number) is traced.
+pub fn traced(x: usize) -> bool {
+    trace_init();
+    if !TRACE_ON.load(Ordering::Acquire) || x == 0 {
+        return false;
+    }
+    let va = x > 0xFFFF_FFFF;
+    TRACED.lock().unwrap().iter().any(|&t| if va { t > 0xFFFF_FFFF && t & !(PHYS_PAGE - 1) == x & !(PHYS_PAGE - 1) } else { t <= 0xFFFF_FFFF && t == x })
+}
+
+/// Whether `[va, va + len)` touches a traced address's 64 KiB page.
+pub fn traced_range(va: usize, len: usize) -> bool {
+    trace_init();
+    if !TRACE_ON.load(Ordering::Acquire) || va == 0 {
+        return false;
+    }
+    let end = va.saturating_add(len.max(1));
+    TRACED.lock().unwrap().iter().any(|&t| t > 0xFFFF_FFFF && t < end && va < (t & !(PHYS_PAGE - 1)) + PHYS_PAGE)
+}
+
+/// (diagnostic) The return addresses above the caller, as `module+offset`.
+pub fn callers(skip: u32) -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut::<c_void>(); 10];
+    let n = unsafe { RtlCaptureStackBackTrace(skip, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    frames[..n as usize].iter().map(|&f| crate::modules::describe_address(f as usize)).collect::<Vec<_>>().join(" < ")
+}
+
+/// `x` traced from now on (while tracing is on).
+pub fn trace_add(x: usize) {
+    if x != 0 && TRACE_ON.load(Ordering::Acquire) && !traced(x) {
+        TRACED.lock().unwrap().push(if x > 0xFFFF_FFFF { x & !(PHYS_PAGE - 1) } else { x });
+        crate::xlog_info!("[trace] now also tracing {x:#x}");
+    }
+}
+
+/// Non-zero bytes of the 64 KiB page at `a`, if it is committed (and where the first is).
+pub fn page_nonzero(a: usize) -> Option<(usize, Option<usize>)> {
+    let a = a & !(PHYS_PAGE - 1);
+    if !committed_page(a) {
+        return None;
+    }
+    let b = unsafe { std::slice::from_raw_parts(a as *const u8, PHYS_PAGE) };
+    Some((b.iter().filter(|&&x| x != 0).count(), b.iter().position(|&x| x != 0)))
+}
+
 /// The physical page (its number) the title mapped at the 64 KiB page of `view`: the one that
 /// is there now, or the last one that was there before the title mapped it somewhere else
 /// (on the console it would still show there).
@@ -914,6 +1106,130 @@ pub fn page_address(page: usize) -> Option<usize> {
 /// or not yet (`lazy`: a page never used is committed at its first access).
 pub fn physical_page_at(va: usize) -> bool {
     AWAY.lock().unwrap().as_ref().is_some_and(|a| a.at.contains_key(&(va & !(PHYS_PAGE - 1))))
+}
+
+/// What has its data at a 64 KiB page of the address space: a physical page the title mapped
+/// there, a page at its home there – or the home of a page mapped elsewhere now (what is there is
+/// not that page's data).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageHere {
+    Mapped(usize),
+    Home(usize),
+    HomeOf(usize, usize),
+}
+
+/// `PageHere` of the 64 KiB page at `a` (aligned), from the page map and the blocks (their locks
+/// held). The blocks are not kept by home: the one whose homes hold `a` is looked for in all of
+/// them (GTA VI's pool is one; the allocations before it are others).
+fn page_here(away: Option<&Away>, blocks: &std::collections::BTreeMap<usize, (usize, usize, usize)>, a: usize) -> Option<PageHere> {
+    if let Some(&p) = away.and_then(|w| w.at.get(&a)) {
+        return Some(PageHere::Mapped(p));
+    }
+    let page = blocks.iter().find_map(|(&first, &(count, live, home))| {
+        let bytes = count.checked_mul(PHYS_PAGE)?;
+        (live > 0 && a >= home && a - home < bytes).then(|| page_number(first + (a - home) / PHYS_PAGE))
+    })?;
+    Some(match away.and_then(|w| w.page.get(&page)) {
+        Some(&at) => PageHere::HomeOf(page, at),
+        None => PageHere::Home(page),
+    })
+}
+
+/// What has its data at each 64 KiB page from `first` (aligned), `count` of them. The kernel's
+/// locks are waited for, the page map's first and then the blocks' (`map_pages`' order: it calls
+/// `page_home` with `AWAY` held); the blocks only for pages with no page mapped there. Not in a
+/// crash's report.
+pub fn pages_here(first: usize, count: usize) -> Vec<Option<PageHere>> {
+    let g = AWAY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<Option<PageHere>> = (0..count).map(|i| g.as_ref().and_then(|w| w.at.get(&(first + i * PHYS_PAGE))).map(|&p| PageHere::Mapped(p))).collect();
+    if out.iter().any(Option::is_none) {
+        let blocks = PHYS_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, o) in out.iter_mut().enumerate() {
+            if o.is_none() {
+                *o = page_here(g.as_ref(), &blocks, first + i * PHYS_PAGE);
+            }
+        }
+    }
+    out
+}
+
+/// What has its data at `addr`'s 64 KiB page (`pages_here`).
+pub fn page_of_address(addr: usize) -> Option<PageHere> {
+    pages_here(addr & !(PHYS_PAGE - 1), 1).pop().flatten()
+}
+
+/// `page_of_address` for a crash's report: the kernel's locks only tried while `left_ms` lasts
+/// (`eh::try_lock_within`). Err: one stayed busy.
+pub(crate) fn page_of_address_within(addr: usize, left_ms: &AtomicU32) -> Result<Option<PageHere>, ()> {
+    let a = addr & !(PHYS_PAGE - 1);
+    let g = crate::eh::try_lock_within(&AWAY, left_ms).ok_or(())?;
+    if let Some(&p) = g.as_ref().and_then(|w| w.at.get(&a)) {
+        return Ok(Some(PageHere::Mapped(p)));
+    }
+    let blocks = crate::eh::try_lock_within(&PHYS_BLOCKS, left_ms).ok_or(())?;
+    Ok(page_here(g.as_ref(), &blocks, a))
+}
+
+/// Where physical page `page`'s data is (the page a DirectStorage entry named before it changed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagePlace {
+    /// the title mapped it at this address (away from its home)
+    Mapped(usize),
+    /// at its home, which holds memory: it was used there
+    Home(usize),
+    /// at its home, which holds none (never used, or given back): zeros
+    Unused,
+    /// not a page of a live allocation
+    NotAPage,
+}
+
+/// `PagePlace` of each of `pages`: the page map's lock waited for (`describe_physical_page` only
+/// tries it) – one look for all of them, let go – then their homes (the blocks' lock, a
+/// working-set or VirtualQuery look each).
+pub fn page_places(pages: &[usize]) -> Vec<PagePlace> {
+    let away: Vec<Option<usize>> = {
+        let g = AWAY.lock().unwrap_or_else(|e| e.into_inner());
+        pages.iter().map(|p| g.as_ref().and_then(|a| a.page.get(p).copied())).collect()
+    };
+    pages
+        .iter()
+        .zip(away)
+        .map(|(&p, at)| match (page_home(p), at) {
+            (None, _) => PagePlace::NotAPage,
+            (Some(_), Some(at)) => PagePlace::Mapped(at),
+            (Some(h), None) if committed_page(h) => PagePlace::Home(h),
+            (Some(_), None) => PagePlace::Unused,
+        })
+        .collect()
+}
+
+/// (tests) The page map held by another thread until this is dropped, or 2 s at most: what a
+/// worker or a crash's report meets while the title maps pages. The helper never panics while it
+/// holds the lock (a poisoned page map would fail every later test).
+#[cfg(test)]
+pub(crate) struct PageMapHold(Option<std::sync::mpsc::Sender<()>>, Option<std::thread::JoinHandle<()>>);
+
+#[cfg(test)]
+pub(crate) fn hold_page_map() -> PageMapHold {
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        let _g = AWAY.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = held.send(());
+        let _ = gone.recv_timeout(std::time::Duration::from_secs(2));
+    });
+    let _ = is_held.recv();
+    PageMapHold(Some(go), Some(t))
+}
+
+#[cfg(test)]
+impl Drop for PageMapHold {
+    fn drop(&mut self) {
+        drop(self.0.take()); // (its sender gone: the helper lets go at once)
+        if let Some(t) = self.1.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// Counts the calls that map or unmap physical pages in a GPU view (`mirrors`): what
@@ -1027,25 +1343,36 @@ pub unsafe fn write_physical_pages(pages: &[usize], offset: usize, src: &[u8]) -
     })
 }
 
-/// Visit the writable chunks of a physical-page range. All page numbers are resolved before
-/// the first write, and the addresses stay mapped until the callback has returned.
-pub(super) unsafe fn write_physical_pages_with(
+/// `write_physical_pages_with`, giving the address each page's bytes landed at (its home, or where
+/// the title mapped it) – None: nothing written.
+pub(super) unsafe fn write_physical_pages_landing(
     pages: &[usize], offset: usize, len: usize, mut write: impl FnMut(*mut u8, usize, usize),
-) -> bool {
+) -> Option<Vec<usize>> {
     if len == 0 {
-        return offset < PHYS_PAGE;
+        return (offset < PHYS_PAGE).then(Vec::new);
     }
     let g = AWAY.lock().unwrap();
-    let Some(addrs) = resolve_physical_pages(g.as_ref(), pages, offset, len) else { return false };
+    let addrs = resolve_physical_pages(g.as_ref(), pages, offset, len)?;
     let mut done = 0;
     let mut page_off = offset;
-    for addr in addrs {
+    for &addr in &addrs {
         let chunk = (PHYS_PAGE - page_off).min(len - done);
         write((addr + page_off) as *mut u8, done, chunk);
         done += chunk;
         page_off = 0;
     }
-    true
+    Some(addrs)
+}
+
+/// Visit the writable chunks of a physical-page range. All page numbers are resolved before
+/// the first write, and the addresses stay mapped until the callback has returned.
+pub(super) unsafe fn write_physical_pages_with(pages: &[usize], offset: usize, len: usize, write: impl FnMut(*mut u8, usize, usize)) -> bool {
+    write_physical_pages_landing(pages, offset, len, write).is_some()
+}
+
+/// `write_physical_pages`, giving where each page's bytes landed (DirectStorage's record).
+pub unsafe fn write_physical_pages_at(pages: &[usize], offset: usize, src: &[u8]) -> Option<Vec<usize>> {
+    write_physical_pages_landing(pages, offset, src.len(), |dst, done, len| std::ptr::copy_nonoverlapping(src.as_ptr().add(done), dst, len))
 }
 
 /// A page's data went from `home` to another address: a home in a sparse window is
@@ -1207,6 +1534,9 @@ thread_local! {
 /// never used, or none mapped at `at`, leaves it as it was).
 unsafe fn unmap_away(away: &mut Away, at: usize, committed: &std::ops::Range<usize>) -> bool {
     if let Some(page) = away.at.remove(&at) {
+        if traced(at) || traced(page) {
+            crate::xlog_info!("[trace] unmap page {page:#x} at {at:#x}: {:?} non-zero bytes there; its home {:x?} (lazy here: {})", page_nonzero(at), page_home(page), lazy::is_marked(at));
+        }
         away.page.remove(&page);
         // never used where it was mapped: its home still holds the page (zeros)
         if lazy::unmark(at) {
@@ -1265,6 +1595,9 @@ unsafe fn move_away(away: &mut Away, old: usize, at: usize, page: usize, in_uma:
     }
     away.at.remove(&old);
     away.page.remove(&page);
+    if traced(old) || traced(at) || traced(page) {
+        crate::xlog_info!("[trace] move page {page:#x} from {old:#x} to {at:#x}: {:?} non-zero bytes moved", page_nonzero(old));
+    }
     std::ptr::copy_nonoverlapping(old as *const u8, at as *mut u8, PHYS_PAGE);
     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) {
         crate::hle::d3d12x::sparse::committed(at, PHYS_PAGE);
@@ -1312,10 +1645,20 @@ pub unsafe extern "system" fn AllocateTitlePhysicalPages(_p: HANDLE, _t: u32, nu
     // (a sparse or plain home is committed when it is used: `home_again`); without room in
     // unified memory plain memory (pages mapped into the title's own reservations never use
     // their home: a retail game's 6.1 GB of them did not fit next to its GPU heaps)
-    let block = u.sparse_alloc(bytes, PHYS_PAGE).map(|(p, _)| p).or_else(|| u.alloc(bytes, PHYS_PAGE).map(|p| p as usize)).or_else(|| {
+    // (a block over `sparse_64k_max`: plain memory whatever the room)
+    let over = bytes > sparse_64k_max();
+    let in_uma = if over {
+        crate::xlog_info!("AllocateTitlePhysicalPages({n}): over XCL_SPARSE_64K_MAX_MB – their home is plain memory");
+        None
+    } else {
+        u.sparse_alloc(bytes, PHYS_PAGE).map(|(p, _)| p).or_else(|| u.alloc(bytes, PHYS_PAGE).map(|p| p as usize))
+    };
+    let block = in_uma.or_else(|| {
         let p = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| crate::xlog_info!("AllocateTitlePhysicalPages({n}): no room in unified memory – their home is plain memory"));
+        if !over {
+            ONCE.call_once(|| crate::xlog_info!("AllocateTitlePhysicalPages({n}): no room in unified memory – their home is plain memory"));
+        }
         (p != 0).then_some(p)
     });
     let Some(block) = block else {
@@ -1326,6 +1669,9 @@ pub unsafe extern "system" fn AllocateTitlePhysicalPages(_p: HANDLE, _t: u32, nu
     let first = NEXT_PAGE_INDEX.fetch_add(n, Ordering::Relaxed);
     for i in 0..n {
         *arr.add(i) = page_number(first + i);
+        if traced(page_number(first + i)) {
+            crate::xlog_info!("[trace] page {:#x} allocated (page {i} of {n}, home {:#x})", page_number(first + i), block + i * PHYS_PAGE);
+        }
     }
     PHYS_BLOCKS.lock().unwrap().insert(first, (n, n, block));
     1
@@ -1337,11 +1683,21 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    for i in 0..n {
+        let p = *arr.add(i);
+        if traced(p) {
+            crate::xlog_info!("[trace] page {p:#x} freed (mapped at {:x?})", AWAY.lock().unwrap().as_ref().and_then(|a| a.page.get(&p).copied()));
+        }
+    }
     // freed pages mapped elsewhere: that address keeps whatever it holds, the mapping goes
     if let Some(away) = AWAY.lock().unwrap().as_mut() {
         for i in 0..n {
             if let Some(at) = away.page.remove(&*arr.add(i)) {
                 away.at.remove(&at);
+                // (a page never used there leaves the address only reserved, unmarked: a page the
+                // title maps there later with its bytes would be taken for one never used there
+                // when it moves on or goes home, and arrive without them)
+                lazy::unmark(at);
                 note_mapping_at(at);
             }
         }
@@ -1437,6 +1793,20 @@ unsafe fn map_pages(away: &mut Away, va: *mut c_void, n: usize, arr: *mut usize)
     let (mut at_run, mut home_run) = (StateRun::default(), StateRun::default());
     for (i, &p) in pages.iter().enumerate() {
         let at = base + i * PHYS_PAGE;
+        if traced(at) || traced(p) {
+            let prev = away.at.get(&at).copied();
+            let old = if p != 0 { away.page.get(&p).copied() } else { None };
+            crate::xlog_info!(
+                "[trace] map page {p:#x} at {at:#x}: there was page {prev:x?} ({:?} non-zero bytes, first at); the page was at {old:x?} ({:?}), its home {:x?}",
+                page_nonzero(at),
+                old.and_then(page_nonzero),
+                (p != 0).then(|| page_home(p)).flatten()
+            );
+            if p != 0 {
+                trace_add(p);
+                trace_add(at);
+            }
+        }
         if unmap_away(away, at, &(0..0)) {
             (at_run, home_run) = Default::default();
         }
@@ -1677,6 +2047,126 @@ pub unsafe extern "system" fn SetThreadGroupAffinity(h: HANDLE, a: *const GROUP_
     let mut fit = *a;
     fit.Mask = fitted_affinity(fit.Mask, "SetThreadGroupAffinity");
     thr::SetThreadGroupAffinity(h, &fit, prev)
+}
+
+/// The title's SetThreadPriority, passed through as it is – the same arguments, answer and last
+/// error – and noted (`note_priority`). CrossOver's wineserver maps a thread's priority onto Mach
+/// QoS tiers, IDLE and LOWEST onto the background class's; cool_fox's notes found six of GTA VI's
+/// threads at IDLE, its streaming pager among them, running about once in 4 s while every core
+/// was busy. The log says which of the title's threads it puts where.
+pub unsafe extern "system" fn SetThreadPriority(h: HANDLE, priority: i32) -> BOOL {
+    let ok = thr::SetThreadPriority(h, priority);
+    keep_last_error(|| note_priority(h, priority, ok));
+    ok
+}
+
+/// lines the title's priorities got so far (the cheap look once `PRIORITY_LINES_MAX` are out)
+static PRIORITY_LINES: AtomicU32 = AtomicU32::new(0);
+const PRIORITY_LINES_MAX: u32 = 64;
+/// calls on a thread's handle other than GetCurrentThread()'s noted so far: each asks Wine the
+/// thread's id (GetThreadId, a wineserver call) – after `PRIORITY_CALLS_MAX` such calls they are
+/// not noted any more (a title that keeps setting priorities through handles, with fewer than 64
+/// lines to give, would ask on every call)
+static PRIORITY_CALLS: AtomicU32 = AtomicU32::new(0);
+const PRIORITY_CALLS_MAX: u32 = 4096;
+/// the lines given, by thread id (`PriorityLog`)
+static PRIORITIES: std::sync::Mutex<Option<PriorityLog>> = std::sync::Mutex::new(None);
+
+/// Which of the title's priority changes are logged: once per (thread, THREAD_PRIORITY_IDLE /
+/// THREAD_PRIORITY_LOWEST), once per thread for any other value, `max` lines in all.
+#[derive(Default)]
+struct PriorityLog {
+    seen: std::collections::HashSet<(u32, Option<i32>)>,
+    lines: u32,
+}
+
+impl PriorityLog {
+    fn admit(&mut self, tid: u32, priority: i32, max: u32) -> bool {
+        if self.lines >= max || !self.seen.insert((tid, priority_key(priority))) {
+            return false;
+        }
+        self.lines += 1;
+        true
+    }
+}
+
+/// IDLE and LOWEST each count on their own (the background tiers); the other values as one.
+fn priority_key(priority: i32) -> Option<i32> {
+    matches!(priority, thr::THREAD_PRIORITY_IDLE | thr::THREAD_PRIORITY_LOWEST).then_some(priority)
+}
+
+fn priority_name(priority: i32) -> &'static str {
+    match priority {
+        thr::THREAD_PRIORITY_IDLE => "THREAD_PRIORITY_IDLE",
+        thr::THREAD_PRIORITY_LOWEST => "THREAD_PRIORITY_LOWEST",
+        thr::THREAD_PRIORITY_BELOW_NORMAL => "THREAD_PRIORITY_BELOW_NORMAL",
+        thr::THREAD_PRIORITY_NORMAL => "THREAD_PRIORITY_NORMAL",
+        thr::THREAD_PRIORITY_ABOVE_NORMAL => "THREAD_PRIORITY_ABOVE_NORMAL",
+        thr::THREAD_PRIORITY_HIGHEST => "THREAD_PRIORITY_HIGHEST",
+        thr::THREAD_PRIORITY_TIME_CRITICAL => "THREAD_PRIORITY_TIME_CRITICAL",
+        0x1_0000 => "THREAD_MODE_BACKGROUND_BEGIN",
+        0x2_0000 => "THREAD_MODE_BACKGROUND_END",
+        _ => "a value Windows does not name",
+    }
+}
+
+/// "SetThreadPriority: thread 476 \"StreamingPager\" to THREAD_PRIORITY_IDLE (-15)" – the thread's
+/// id (0: not known: its handle instead), its name if it has one, the value; a failed call says so.
+fn priority_line(tid: u32, handle: usize, name: Option<&str>, priority: i32, failed: Option<u32>) -> String {
+    let thread = if tid != 0 { format!("thread {tid}") } else { format!("thread ? (handle {handle:#x})") };
+    let name = name.map_or_else(|| "(no name)".to_string(), |n| format!("{n:?}"));
+    let failed = failed.map_or_else(String::new, |e| format!(" – the call failed (error {e})"));
+    format!("SetThreadPriority: {thread} {name} to {} ({priority}){failed}", priority_name(priority))
+}
+
+/// The title set thread `h` to `priority` (`ok`: its answer): logged per `PriorityLog`, by the
+/// thread's id – asked first, never the handle's value: Wine hands a closed handle's value to the
+/// next handle made (the lowest free one), so a later thread set through the same value would
+/// look like the earlier one. The id of a thread other than the caller is a wineserver call
+/// (`PRIORITY_CALLS`). No lock is held across a Wine call.
+unsafe fn note_priority(h: HANDLE, priority: i32, ok: BOOL) {
+    if PRIORITY_LINES.load(Ordering::Relaxed) >= PRIORITY_LINES_MAX {
+        return;
+    }
+    let failed = (ok == 0).then(|| fnd::GetLastError());
+    // (GetCurrentThread()'s pseudo handle is every thread's: the caller's own id is its)
+    let current = h as isize == -2;
+    if !current && PRIORITY_CALLS.fetch_add(1, Ordering::Relaxed) >= PRIORITY_CALLS_MAX {
+        return;
+    }
+    let tid = if current { thr::GetCurrentThreadId() } else { thr::GetThreadId(h) };
+    {
+        let mut g = PRIORITIES.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.get_or_insert_with(Default::default).admit(tid, priority, PRIORITY_LINES_MAX) {
+            return;
+        }
+        PRIORITY_LINES.fetch_add(1, Ordering::Relaxed);
+    }
+    let name = thread_description(h);
+    let line = priority_line(tid, h as usize, name.as_deref(), priority, failed);
+    crate::xlog_info!("{line}");
+    #[cfg(test)]
+    PRIORITY_LINES_SEEN.with(|l| l.borrow_mut().push(line));
+}
+
+/// Thread `h`'s description (SetThreadDescription, the title's SetThreadName), its first 64
+/// characters; None: none, or the handle may not ask.
+unsafe fn thread_description(h: HANDLE) -> Option<String> {
+    let mut p: *mut u16 = std::ptr::null_mut();
+    if thr::GetThreadDescription(h, &mut p) < 0 || p.is_null() {
+        return None;
+    }
+    let n = (0..256).take_while(|&i| *p.add(i) != 0).count();
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+    fnd::LocalFree(p as *mut c_void);
+    let s: String = s.chars().take(64).collect();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (tests) the priority lines this thread logged
+    static PRIORITY_LINES_SEEN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub unsafe extern "system" fn QueryProcessorSchedulingStatistics(out: *mut [u64; 3]) {
@@ -1947,7 +2437,7 @@ fn module_handle_in(reg: &crate::hle::Registry, name: &str) -> usize {
                 // minappmodelx) fall back to the HLE pseudo handle, matching LoadLibrary.
                 // SAFETY: `wide(name)` produces a valid NUL-terminated UTF-16 string.
                 let real = unsafe { ll::GetModuleHandleW(crate::util::wide(name).as_ptr()) as usize };
-                if real != 0 {
+                if real != 0 || m.real_dll {
                     return real;
                 }
             }
@@ -2152,6 +2642,121 @@ mod tests {
         .unwrap();
     }
 
+    /// The title's priorities are logged once per (thread, IDLE / LOWEST) and once per thread for
+    /// any other value, 64 lines at most; a line names the thread, its name and the value.
+    #[test]
+    fn thread_priorities_are_logged_once_per_thread_and_kind() {
+        use thr::{THREAD_PRIORITY_ABOVE_NORMAL as ABOVE, THREAD_PRIORITY_HIGHEST as HIGHEST, THREAD_PRIORITY_IDLE as IDLE, THREAD_PRIORITY_LOWEST as LOWEST, THREAD_PRIORITY_NORMAL as NORMAL};
+        let mut log = PriorityLog::default();
+        assert!(log.admit(7, IDLE, 64));
+        assert!(!log.admit(7, IDLE, 64), "the same thread at IDLE again");
+        assert!(log.admit(7, LOWEST, 64), "LOWEST: a line of its own");
+        assert!(log.admit(7, NORMAL, 64), "the thread's first other value");
+        assert!(!log.admit(7, HIGHEST, 64), "any other value: once per thread");
+        assert!(!log.admit(7, LOWEST, 64));
+        assert!(log.admit(8, HIGHEST, 64), "another thread");
+        assert!(!log.admit(8, ABOVE, 64));
+        assert!(log.admit(8, IDLE, 64));
+        let mut log = PriorityLog::default();
+        assert_eq!((0..100u32).filter(|&t| log.admit(t, IDLE, PRIORITY_LINES_MAX)).count(), 64, "64 lines at most");
+        assert!(!log.admit(1000, LOWEST, PRIORITY_LINES_MAX));
+        assert_eq!(priority_line(476, 0x1234, Some("StreamingPager"), IDLE, None), "SetThreadPriority: thread 476 \"StreamingPager\" to THREAD_PRIORITY_IDLE (-15)");
+        assert_eq!(
+            priority_line(0, 0x1234, None, 0x1_0000, Some(6)),
+            "SetThreadPriority: thread ? (handle 0x1234) (no name) to THREAD_MODE_BACKGROUND_BEGIN (65536) – the call failed (error 6)"
+        );
+        assert_eq!(priority_line(9, 0, None, 3, None), "SetThreadPriority: thread 9 (no name) to a value Windows does not name (3)");
+    }
+
+    /// The title's SetThreadPriority reaches Wine as it is – the same answer and last error, the
+    /// priority set, a refused call refused alike – and each thread's IDLE, LOWEST and first other
+    /// value are logged once.
+    #[test]
+    fn set_thread_priority_passes_through_unchanged() {
+        use thr::{THREAD_PRIORITY_BELOW_NORMAL as BELOW, THREAD_PRIORITY_HIGHEST as HIGHEST, THREAD_PRIORITY_IDLE as IDLE, THREAD_PRIORITY_LOWEST as LOWEST, THREAD_PRIORITY_NORMAL as NORMAL};
+        // (a thread of its own: the test runner's keeps its priority)
+        let (lines, tid, name, refused) = std::thread::Builder::new()
+            .name("xcl-priority-test".into())
+            .spawn(|| unsafe {
+                let me = thr::GetCurrentThread();
+                for p in [IDLE, IDLE, LOWEST, NORMAL, HIGHEST, BELOW] {
+                    fnd::SetLastError(0x7F0F);
+                    let real = thr::SetThreadPriority(me, p);
+                    let real_error = fnd::GetLastError();
+                    fnd::SetLastError(0x7F0F);
+                    assert_eq!(SetThreadPriority(me, p), real, "{p}: Wine's answer");
+                    assert_eq!(fnd::GetLastError(), real_error, "{p}: the last error as Wine left it");
+                    assert_eq!(thr::GetThreadPriority(me), p, "{p}: set");
+                }
+                fnd::SetLastError(0);
+                let real = thr::SetThreadPriority(std::ptr::null_mut(), NORMAL);
+                let real_error = fnd::GetLastError();
+                fnd::SetLastError(0);
+                assert_eq!((SetThreadPriority(std::ptr::null_mut(), NORMAL), fnd::GetLastError()), (real, real_error), "a call Wine refuses");
+                assert_eq!(real, 0);
+                (PRIORITY_LINES_SEEN.with(|l| std::mem::take(&mut *l.borrow_mut())), thr::GetCurrentThreadId(), thread_description(me), real_error)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("xcl-priority-test"), "the thread's name, as Rust's std gave it to Windows");
+        let line = |p: i32| priority_line(tid, 0, name.as_deref(), p, None);
+        let mut want = vec![line(IDLE), line(LOWEST), line(NORMAL)];
+        // (the refused call's line: unless an earlier one of an unknown thread was logged)
+        if lines.len() == 4 {
+            want.push(priority_line(0, 0, None, NORMAL, Some(refused)));
+        }
+        assert_eq!(lines, want);
+        // a handle's value used again for another thread – Wine gives a closed handle's value to the
+        // next handle made –: that thread's priority is logged too, by its id (F-3). Threads that
+        // never run anything of XCL's, with small stacks (threads made by the hundred move where
+        // later tests' memory lands).
+        unsafe extern "system" fn returns(_: *mut c_void) -> u32 {
+            0
+        }
+        let (reused, lines) = std::thread::spawn(|| unsafe {
+            let make = || thr::CreateThread(std::ptr::null(), 0x1_0000, Some(returns), std::ptr::null(), thr::CREATE_SUSPENDED | thr::STACK_SIZE_PARAM_IS_A_RESERVATION, std::ptr::null_mut());
+            let end = |h: HANDLE| {
+                thr::ResumeThread(h);
+                thr::WaitForSingleObject(h, 5000);
+                fnd::CloseHandle(h);
+            };
+            let a = make();
+            assert!(!a.is_null(), "a thread");
+            let tid_a = thr::GetThreadId(a);
+            assert_ne!(SetThreadPriority(a, IDLE), 0);
+            end(a);
+            // (the suite's other threads make handles meanwhile: up to 64 tries, the others closed after)
+            let (mut b, mut others) = (None, Vec::new());
+            for _ in 0..64 {
+                let h = make();
+                if h.is_null() {
+                    break;
+                }
+                if h == a {
+                    b = Some(h);
+                    break;
+                }
+                others.push(h);
+            }
+            for h in others {
+                end(h);
+            }
+            let Some(b) = b else { return (None, Vec::new()) };
+            let tid_b = thr::GetThreadId(b);
+            assert_ne!(SetThreadPriority(b, IDLE), 0);
+            end(b);
+            (Some((tid_a, tid_b)), PRIORITY_LINES_SEEN.with(|l| std::mem::take(&mut *l.borrow_mut())))
+        })
+        .join()
+        .unwrap();
+        let Some((tid_a, tid_b)) = reused else {
+            return crate::gpu::recomp::runner::skip_config("no thread got a closed thread handle's value back in 64 tries");
+        };
+        assert_ne!(tid_a, tid_b, "two threads");
+        assert_eq!(lines, vec![priority_line(tid_a, 0, None, IDLE, None), priority_line(tid_b, 0, None, IDLE, None)], "the second thread, set through the same handle value");
+    }
+
     /// Tracing keeps the last error of the call it traces: a lookup of an unset environment
     /// variable (what trace_mem's first call does) sets 203, which reached the title instead of
     /// the call's own error (xmem_and_physical_page_overflows_fail_cleanly, when it ran first).
@@ -2322,6 +2927,65 @@ mod tests {
         }
     }
 
+    /// `XCL_SPARSE_64K_MAX_MB`: a reservation of 64 KiB pages with no commit and a block of
+    /// physical pages over it are plain memory (no tile of video memory); its pages mapped into
+    /// the reservation, moved, sent home and mapped again keep their bytes.
+    #[test]
+    fn a_page_pool_over_the_limit_is_plain_memory_and_keeps_its_pages() {
+        unsafe {
+            let Some(u) = crate::gpu::uma::get() else { return };
+            if !u.has_sparse() {
+                return;
+            }
+            TEST_SPARSE_64K_MAX.with(|c| c.set(Some(4 * PHYS_PAGE)));
+            let t = MEM_64K_PAGES | mem::MEM_RESERVE;
+            let pool = VirtualAlloc(std::ptr::null(), 8 * PHYS_PAGE, t, mem::PAGE_READWRITE) as usize;
+            let small = VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, t, mem::PAGE_READWRITE) as usize;
+            assert!(pool != 0 && !u.is_sparse(pool) && !u.contains(pool), "a reservation over the limit is plain memory");
+            assert!(small != 0 && u.is_sparse(small), "one under it is in a sparse window");
+            let mut n = 8usize;
+            let mut pages = [0usize; 8];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let home = page_home(pages[0]).unwrap();
+            assert!(!u.is_sparse(home) && !u.contains(home), "so are the homes of a block over it");
+            let mut two = 2usize;
+            let mut few = [0usize; 2];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut two, few.as_mut_ptr()), 1);
+            assert!(u.contains(page_home(few[0]).unwrap()), "a block under it has its homes in unified memory");
+            // the pages in the pool, one moved to a second place, sent home and mapped again:
+            // their bytes stay
+            assert_eq!(MapTitlePhysicalPages(pool as *mut c_void, 8, 0, 4, pages.as_mut_ptr()) as usize, pool);
+            for (i, _) in pages.iter().enumerate() {
+                *((pool + i * PHYS_PAGE + 0x40) as *mut u32) = 0xA000 + i as u32;
+            }
+            let cpu = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            let mut one = [pages[3]];
+            assert_eq!(MapTitlePhysicalPages(cpu as *mut c_void, 1, 0, 4, one.as_mut_ptr()) as usize, cpu);
+            assert_eq!(*((cpu + 0x40) as *const u32), 0xA003, "moved with its bytes");
+            let mut none = [0usize];
+            assert_eq!(MapTitlePhysicalPages(cpu as *mut c_void, 1, 0, 4, none.as_mut_ptr()) as usize, cpu);
+            let at_home = page_address(pages[3]).unwrap();
+            assert!(!u.is_sparse(at_home), "home is plain memory");
+            assert_eq!(*((at_home + 0x40) as *const u32), 0xA003, "kept at home");
+            assert_eq!(MapTitlePhysicalPages((pool + 3 * PHYS_PAGE) as *mut c_void, 1, 0, 4, one.as_mut_ptr()) as usize, pool + 3 * PHYS_PAGE);
+            for i in 0..8 {
+                assert_eq!(*((pool + i * PHYS_PAGE + 0x40) as *const u32), 0xA000 + i as u32, "page {i}");
+            }
+            assert!(
+                crate::hle::d3d12x::sparse::mapped_ranges().iter().all(|&(a, b)| b <= pool || a >= pool + 8 * PHYS_PAGE),
+                "no tile of video memory under the pool"
+            );
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 8, pages.as_mut_ptr()), 1);
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, few.as_mut_ptr()), 1);
+            TEST_SPARSE_64K_MAX.with(|c| c.set(None));
+            mem::VirtualFree(pool as *mut c_void, 0, mem::MEM_RELEASE);
+            mem::VirtualFree(cpu as *mut c_void, 0, mem::MEM_RELEASE);
+            if let Some(u) = crate::gpu::uma::get() {
+                u.sparse_release(small);
+            }
+        }
+    }
+
     /// A page the title maps at a second address is found by the first one too (a page pool
     /// maps its pages at the pool's address, then one at a time where they are used: the GPU's
     /// page mappings name them by their place in the pool).
@@ -2363,6 +3027,48 @@ mod tests {
             assert_eq!((page_of_view(pool), page_of_view(pool + PHYS_PAGE)), (None, None), "freed pages are at no address");
             mem::VirtualFree(pool as *mut c_void, 0, mem::MEM_RELEASE);
             mem::VirtualFree(cpu as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// What has its data at an address (a crash's DirectStorage lookup): the page at its home, no
+    /// page, the page where the title mapped it and the home it left; with the page map held by
+    /// another thread the crash's look gives up within its wait – no hang, no false answer – and
+    /// with a wait of its own it finds the page.
+    #[test]
+    fn a_crash_lookup_finds_the_page_at_an_address_or_gives_up_on_a_busy_map() {
+        unsafe {
+            if crate::gpu::uma::get().is_none() {
+                crate::gpu::recomp::runner::skip_config("no unified memory");
+                return;
+            }
+            let mut n = 1usize;
+            let mut one = [0usize; 1];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, one.as_mut_ptr()), 1);
+            let q = one[0];
+            let h = page_home(q).unwrap();
+            assert_eq!(page_of_address(h + 0x10), Some(PageHere::Home(q)));
+            let heap = Box::new(0u64);
+            assert_eq!(page_of_address(&*heap as *const u64 as usize), None, "no page there");
+            let r = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            assert_ne!(r, 0);
+            assert_eq!(MapTitlePhysicalPages(r as *mut c_void, 1, 0, 4, one.as_mut_ptr()) as usize, r);
+            assert_eq!(page_of_address(r + 0x10), Some(PageHere::Mapped(q)));
+            assert_eq!(page_of_address(h), Some(PageHere::HomeOf(q, r)), "its home holds something else now");
+            assert_eq!(pages_here(r, 1), [Some(PageHere::Mapped(q))]);
+            // the page map busy (a title mapping pages): the look gives up once its wait is spent
+            let hold = hold_page_map();
+            let left = AtomicU32::new(20);
+            let busy = page_of_address_within(r + 0x10, &left);
+            let spent = left.load(Ordering::Relaxed);
+            drop(hold);
+            assert_eq!(busy, Err(()));
+            assert_eq!(spent, 0, "all of the wait");
+            // (a wait of its own: other tests take the map now and then)
+            assert_eq!(page_of_address_within(r + 0x10, &AtomicU32::new(2000)), Ok(Some(PageHere::Mapped(q))));
+            // back home (the address left lazy is unmarked), freed
+            assert_eq!(MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, one.as_mut_ptr()) as usize, h);
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, one.as_mut_ptr()), 1);
+            mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
 
@@ -2434,8 +3140,8 @@ mod tests {
             assert!(!committed_page(r + 2 * PHYS_PAGE) && !committed_page(r + 4 * PHYS_PAGE), "the others are left lazy");
             assert!(!committed_page(page_home(pages[N - 1]).unwrap()), "and their homes stay reserved");
             assert_eq!(*((r + 4 * PHYS_PAGE) as *const u32), 0);
-            // back home: the pages left lazy are unmarked (a freed one stays marked, and the address
-            // is another test's later)
+            // back home: the pages left lazy are unmarked (as a freed one is: the address is another
+            // test's later)
             assert!(!MapTitlePhysicalPages(std::ptr::null_mut(), N, 0, 4, pages.as_mut_ptr()).is_null());
             assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
             mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
@@ -2473,8 +3179,8 @@ mod tests {
             let want = if i >= N / 2 { 0x100 + i as u32 } else { 0 };
             assert_eq!(*((r2 + i * PHYS_PAGE) as *const u32), want, "page {i} (same address: {same_address})");
         }
-        // back home: the pages left lazy are unmarked (a freed one stays marked, and the address
-        // is another test's later)
+        // back home: the pages left lazy are unmarked (as a freed one is: the address is another
+        // test's later)
         assert!(!MapTitlePhysicalPages(std::ptr::null_mut(), N, 0, 4, pages.as_mut_ptr()).is_null());
         assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
         mem::VirtualFree(r1 as *mut c_void, 0, mem::MEM_RELEASE);
@@ -2509,8 +3215,8 @@ mod tests {
                 let queries = VIRTUAL_QUERIES.with(|q| q.get()) - before;
                 assert!(queries <= 8, "{queries} VirtualQuery calls for {N} pages mapped again");
             }
-            // back home: the pages left lazy are unmarked (a freed one stays marked, and the address
-            // is another test's later)
+            // back home: the pages left lazy are unmarked (as a freed one is: the address is another
+            // test's later)
             assert!(!MapTitlePhysicalPages(std::ptr::null_mut(), N, 0, 4, pages.as_mut_ptr()).is_null());
             assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
             mem::VirtualFree(r1 as *mut c_void, 0, mem::MEM_RELEASE);
@@ -2677,6 +3383,20 @@ mod tests {
         }
     }
 
+    /// GetModuleHandle of a name routed to a module of XCL's that stands for a real DLL
+    /// (`HleModule::real_dll`, dbghelp) answers as the system does: NULL while that DLL is not
+    /// loaded, never XCL's pseudo handle (which knows only the functions XCL overrides).
+    #[test]
+    fn get_module_handle_of_a_real_dll_not_loaded_is_null() {
+        if !crate::hle::dbghelp::enabled() {
+            return;
+        }
+        let mut cfg = crate::config::Config::default();
+        cfg.aliases.insert("xcl_unloaded_real_dll_probe.dll".into(), crate::hle::dbghelp::DBGHELP.into());
+        let reg = crate::hle::build(&cfg);
+        assert_eq!(module_handle_in(&reg, "xcl_unloaded_real_dll_probe.dll"), 0);
+    }
+
     /// A move whose destination cannot be committed fails with the page still mapped away where
     /// it was: its bytes and both lookups are kept.
     #[test]
@@ -2684,9 +3404,10 @@ mod tests {
         unsafe {
             let old = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
             *(old as *mut u32) = 7;
-            // an address with nothing reserved: committing there fails
-            let at = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
-            mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE);
+            // an address where nothing is ever reserved (the low 64 KiB): committing there fails.
+            // (An address freed here first could be reserved by another thread before the move –
+            // a test thread suspended in between while another dumped the process.)
+            let at = 0x1000usize;
             let page = 0x7E57_0000usize;
             let mut away = Away::default();
             away.at.insert(old, page);
@@ -2748,6 +3469,51 @@ mod tests {
             assert_eq!(*(h as *const u32), 7);
             assert!(!committed_page(r));
             assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 2, pages.as_mut_ptr()), 1);
+            mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// A page freed while it is mapped where it was never used – left lazy there – takes that
+    /// address's mark with it: a page the title maps there later with its bytes is not taken for
+    /// one never used there, and moves on and goes home with them (with the mark left behind, it
+    /// arrived without them: zeros). Pages, a reservation and values (0x5A0C_000n) of its own.
+    #[test]
+    fn a_page_freed_where_it_was_left_lazy_takes_its_mark_with_it() {
+        unsafe {
+            let Some(_) = crate::gpu::uma::get() else { return };
+            let mut n = 2usize;
+            let mut pages = [0usize; 2];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let (p, q) = (pages[0], pages[1]);
+            let r = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            assert_ne!(r, 0);
+            let (a, b) = (r as *mut c_void, (r + PHYS_PAGE) as *mut c_void);
+            // (a fresh reservation: a mark there is another test's)
+            lazy::unmark(r);
+            lazy::unmark(r + PHYS_PAGE);
+            // (a home committed as a whole – the coherent window's – holds the page: not left lazy)
+            let lazy_here = lazy::enabled() && !committed_page(page_home(p).unwrap());
+            let mut one = [p as u64];
+            assert_eq!(XMemMapPhysicalPagesScatter(&a, 1, one.as_mut_ptr()), 1);
+            assert_eq!(lazy::is_marked(r), lazy_here, "never used there: left lazy where pages are committed on first use");
+            let mut freed = [p];
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, freed.as_mut_ptr()), 1);
+            assert!(!lazy::is_marked(r), "the mark goes with the freed page");
+            // the other page, used at home, mapped where the freed one was, written there, moved on
+            assert!(write_physical_pages(&[q], 0x40, &0x5A0C_0001u32.to_le_bytes()));
+            let mut other = [q as u64];
+            assert_eq!(XMemMapPhysicalPagesScatter(&a, 1, other.as_mut_ptr()), 1);
+            assert_eq!(*((r + 0x40) as *const u32), 0x5A0C_0001);
+            *((r + 0x80) as *mut u32) = 0x5A0C_0002;
+            assert_eq!(XMemMapPhysicalPagesScatter(&b, 1, other.as_mut_ptr()), 1);
+            let at = b as usize;
+            assert_eq!((*((at + 0x40) as *const u32), *((at + 0x80) as *const u32)), (0x5A0C_0001, 0x5A0C_0002), "moved with its bytes");
+            assert!(!committed_page(r), "the address it left is given up");
+            let mut home = [q];
+            let h = MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, home.as_mut_ptr()) as usize;
+            assert_eq!(h, page_home(q).unwrap());
+            assert_eq!(*((h + 0x80) as *const u32), 0x5A0C_0002, "and home with them");
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, home.as_mut_ptr()), 1);
             mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
@@ -2998,6 +3764,33 @@ mod tests {
                 assert_eq!(VirtualFree(q, 0, mem::MEM_RELEASE), 1);
                 assert!(!in_graphics_reservation(a));
             }
+        }
+    }
+
+    /// GPU-visible title memory that reaches the plain-memory fallback is known – while the census
+    /// of placed buffers is on (`d3d12x::outside`) – until its release, end excluded. A graphics
+    /// protection without MEM_GRAPHICS, 64 KiB pages or a commit: no window takes it, whether or
+    /// not a test made them.
+    #[test]
+    fn gpu_visible_plain_memory_is_known_until_released() {
+        let _g = crate::hle::d3d12x::outside::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            {
+                let _on = crate::hle::d3d12x::outside::test_on(true);
+                let q = VirtualAlloc(std::ptr::null(), 0x10_0000, mem::MEM_RESERVE, 0x2004);
+                assert!(!q.is_null(), "a GPU-visible reservation");
+                let a = q as usize;
+                assert_eq!(plain_gpu_at(a + 0x1234), Some((a, 0x10_0000)));
+                assert_eq!(plain_gpu_at(a + 0x10_0000), None, "its end is not in it");
+                assert_eq!(VirtualFree(q, 0, mem::MEM_RELEASE), 1);
+                assert_eq!(plain_gpu_at(a + 0x1234), None, "known until its release");
+            }
+            let _off = crate::hle::d3d12x::outside::test_on(false);
+            let q = VirtualAlloc(std::ptr::null(), 0x10_0000, mem::MEM_RESERVE, 0x2004);
+            assert!(!q.is_null());
+            let known = plain_gpu_at(q as usize + 0x1234);
+            assert_eq!(VirtualFree(q, 0, mem::MEM_RELEASE), 1);
+            assert_eq!(known, None, "not kept with the census off");
         }
     }
 

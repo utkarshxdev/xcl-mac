@@ -178,3 +178,8 @@ mod tests {
         }
     }
 }
+
+/// (diagnostic) Whether the page of `at` is mapped but not committed yet.
+pub fn is_marked(at: usize) -> bool {
+    LAZY.read().unwrap_or_else(|e| e.into_inner()).contains(&(at & !(PAGE - 1)))
+}

@@ -441,6 +441,15 @@ pub fn skip_test(reason: &str) {
     let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {reason}");
 }
 
+/// A test (or a part of one) this host's configuration leaves out – not a GPU it lacks:
+/// `SKIPPED <test>: <reason>` written to stderr itself as `skip_test` does (libtest captures
+/// `eprintln!`), without its `XCL_REQUIRE_GPU` failure.
+pub fn skip_config(reason: &str) {
+    use std::io::Write;
+    let thread = std::thread::current();
+    let _ = writeln!(std::io::stderr(), "SKIPPED {}: {reason}", thread.name().unwrap_or("?"));
+}
+
 /// Run a compiled kernel (DXIL) with `state` and flat memory `mem`.
 pub fn run(dxil: &[u8], state: &KernelState, mem: &[u32]) -> Result<KernelResult, String> {
     run_with(dxil, state, mem, &[], &[])

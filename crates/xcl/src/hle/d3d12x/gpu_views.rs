@@ -157,6 +157,7 @@ const MAX_BATCHES: usize = 1 << 16;
 /// XMemMapPhysicalPagesScatter got in the CPU range in the call before. The result is not
 /// looked at.
 pub(super) unsafe fn update(n: u32, batches: *const u8, pool: usize, arg: u32) {
+    let _xcl_api = crate::waitwatch::api("gpu_views::update");
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
     // `XCL_GPU_PAGE_MAPPINGS=0`: the calls are not kept – a GPU view is read by the pairing of
     // the two reservations alone (`kernelx::mirrors`), to compare the two
@@ -202,6 +203,23 @@ pub(super) unsafe fn update(n: u32, batches: *const u8, pool: usize, arg: u32) {
         .collect();
     // (the trace's distances: asked of the kernel before the table is locked)
     let places: Vec<Option<usize>> = if trace() { resolved.iter().map(|&(_, page)| page.and_then(crate::hle::kernelx::page_address)).collect() } else { Vec::new() };
+    // (diagnostic `kernelx::traced`: asked of the kernel before the table is locked)
+    for (&(view, page), &(_, pool_page)) in resolved.iter().zip(&asked) {
+        if crate::hle::kernelx::traced(view) || page.is_some_and(crate::hle::kernelx::traced) {
+            let place = page.and_then(crate::hle::kernelx::page_address);
+            crate::xlog_info!(
+                "[trace] queue #31 call #{call}: GPU view {view:#x} → pool page {pool_page:x?} (pool address {:x?}) → physical page {page:x?}, which is at {place:x?} ({:?} non-zero bytes there)",
+                pool_page.map(|p| pool + p as usize * PAGE),
+                place.and_then(crate::hle::kernelx::page_nonzero)
+            );
+            if let Some(p) = page {
+                crate::hle::kernelx::trace_add(p);
+            }
+            if let Some(a) = place {
+                crate::hle::kernelx::trace_add(a);
+            }
+        }
+    }
     let (mut mapped, mut unmapped, mut lost) = (0usize, 0usize, 0usize);
     {
         let mut g = VIEWS.lock().unwrap();
@@ -280,6 +298,11 @@ fn page_at(addr: usize) -> Option<usize> {
     VIEWS.lock().unwrap().as_ref()?.at.get(&(addr & !(PAGE - 1))).copied()
 }
 
+/// (diagnostic) The physical page the queue's mappings show at the GPU-view page of `addr`.
+pub fn physical_page_at(addr: usize) -> Option<usize> {
+    page_at(addr)
+}
+
 /// What the queue's page mappings say of `addr`: None – no page is mapped at its GPU-view page
 /// (or it is no GPU-view address); Some(place) – one is, and `place` is where the CPU has the
 /// memory the GPU sees at `addr` (None: a page with no memory yet).
@@ -327,6 +350,15 @@ pub fn views_of(addr: usize, len: usize) -> Vec<(usize, usize)> {
 /// (pages mapped in GPU views now, calls of the queue's page mapping method)
 pub fn counts() -> (usize, u64) {
     (MAPPED.load(Ordering::Relaxed), CALLS.load(Ordering::Relaxed))
+}
+
+/// (diagnostic) Whether the queue's mappings show each of `pages` in a GPU view now.
+pub fn pages_in_views(pages: &[usize]) -> Vec<bool> {
+    if !any() {
+        return vec![false; pages.len()];
+    }
+    let g = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    pages.iter().map(|p| g.as_ref().is_some_and(|v| v.of.contains_key(p))).collect()
 }
 
 #[cfg(test)]
@@ -400,6 +432,7 @@ mod tests {
             let ranges = [[1u32, 2, 1]];
             let batch: [usize; 3] = [gpu + 5 * PAGE, 1, ranges.as_ptr() as usize];
             update(1, batch.as_ptr() as *const u8, pool, 4);
+            assert_eq!(pages_in_views(&[pages[2], pages[1]]), [true, false], "the page shown in the view, not its neighbour");
             // (a texture over virtual pages 4..7 of the GPU's range, as the content comparison sees it)
             let hash = || crate::hle::d3d12x::title_textures::memory_hash_for_tests(gpu + 4 * PAGE + 0x30, 3 * PAGE - 0x50);
             let before = hash();
@@ -418,6 +451,7 @@ mod tests {
             update(1, batch.as_ptr() as *const u8, pool, 4);
             assert_eq!(memory_at(gpu + 5 * PAGE + 0x40), None);
             assert!(views_of(cpu + 5 * PAGE, PAGE).is_empty());
+            assert_eq!(pages_in_views(&[pages[2], pages[1]]), [false, false]);
             assert_ne!(written, hash(), "a page unmapped from the view shows too");
             assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 4, pages.as_mut_ptr()), 1);
             for r in [pool, cpu, gpu] {
