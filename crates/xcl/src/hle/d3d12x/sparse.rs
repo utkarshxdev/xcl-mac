@@ -26,12 +26,13 @@ use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_DECOMMIT, PAGE_GUARD,
     PAGE_NOACCESS, PAGE_READWRITE,
 };
 
-use crate::gpu::{fence, texture::UploadError};
+use crate::gpu::{adapter, fence, texture::UploadError};
 
 const TILE: usize = 0x1_0000;
 /// tiles of a video-memory pool heap (64 MiB)
@@ -107,8 +108,18 @@ impl TileEntry {
 /// and accessible (`MEM_RESERVE`, `MEM_FREE`, `PAGE_NOACCESS`, `PAGE_GUARD`, etc.).
 unsafe fn query_tile_holes(tile: usize) -> u16 {
     let mut holes = 0xFFFFu16;
-    let end = tile.saturating_add(TILE);
-    let mut cur = tile;
+    visit_committed_ranges(tile, TILE, |start, end| {
+        for page in (start..end).step_by(PAGE) {
+            holes &= !(1u16 << ((page - tile) / PAGE));
+        }
+    });
+    holes
+}
+
+/// Query each contiguous OS region once, including large reserved spans with no accessible pages.
+unsafe fn visit_committed_ranges(base: usize, size: usize, mut visit: impl FnMut(usize, usize)) {
+    let end = base.saturating_add(size);
+    let mut cur = base;
     while cur < end {
         let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         // SAFETY: `VirtualQuery` inspects process virtual memory metadata without dereferencing `cur`.
@@ -118,24 +129,19 @@ unsafe fn query_tile_holes(tile: usize) -> u16 {
         }
         let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).min(end);
         let accessible = mbi.State == MEM_COMMIT && mbi.Protect != 0 && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
-        if accessible {
-            let mut pg = cur;
-            while pg < region_end {
-                holes &= !(1u16 << ((pg - tile) / PAGE));
-                pg += PAGE;
-            }
-        }
         if region_end <= cur {
             break;
         }
+        if accessible {
+            visit(cur, region_end);
+        }
         cur = region_end;
     }
-    holes
 }
 
 /// Update `mapped`, `free`, and `to_zero` for a decommit of `[a, a + n)`.
-/// Returns the base addresses of tiles that became completely uncommitted (`holes == 0xFFFF`)
-/// and were removed from `mapped` (ready to be unmapped from their sparse window buffers).
+/// Returns the tiles that lost all CPU pages. Tiled entries are removed from the map. Shadow
+/// entries keep their backing and have their decommitted bytes queued for clearing.
 fn decommit_tiles(
     mapped: &mut FxHashMap<usize, TileEntry>,
     pinned: &FxHashMap<(u32, u32), u32>,
@@ -147,13 +153,14 @@ fn decommit_tiles(
     if n == 0 {
         return Vec::new();
     }
-    let mut unmapped: Vec<usize> = Vec::new();
+    let mut fully_decommitted = Vec::new();
     let mut pg = a & !(PAGE - 1);
     let end = a.saturating_add(n);
     while pg < end {
         let t = pg & !(TILE - 1);
         let tile_end = t.saturating_add(TILE).min(end);
         if let Some(entry) = mapped.get_mut(&t).filter(|e| e.pool.0 != SHADOW_POOL) {
+            let shadow = entry.pool.0 == SPARSE_SHADOW_POOL;
             let mut newly_holed = 0u16;
             let mut p = pg;
             while p < tile_end {
@@ -166,9 +173,12 @@ fn decommit_tiles(
                 }
                 p += PAGE;
             }
-            if entry.holes == 0xFFFF {
-                unmapped.push(t);
-            } else if newly_holed != 0 {
+            if entry.holes == u16::MAX && (!shadow || newly_holed != 0) {
+                fully_decommitted.push(t);
+            }
+            if shadow && newly_holed == u16::MAX {
+                to_zero.push((t, TILE));
+            } else if (shadow || entry.holes != u16::MAX) && newly_holed != 0 {
                 for idx in 0..PAGES_PER_TILE {
                     if newly_holed & (1u16 << idx) != 0 {
                         to_zero.push((t + idx * PAGE, PAGE));
@@ -181,8 +191,13 @@ fn decommit_tiles(
         }
         pg = tile_end;
     }
-    for &t in &unmapped {
+    let mut unmapped = false;
+    for &t in &fully_decommitted {
+        if mapped[&t].pool.0 == SPARSE_SHADOW_POOL {
+            continue;
+        }
         if let Some(entry) = mapped.remove(&t) {
+            unmapped = true;
             if !pinned.contains_key(&entry.pool) {
                 free.push(entry.pool);
             }
@@ -191,10 +206,10 @@ fn decommit_tiles(
     // (a long list is pruned where it is used, `live_zero_runs`: a title that maps a pool of
     // 99,776 pages page by page left ten thousands of partly empty tiles, and a scan of them for
     // every tile that became empty kept its loading thread here for minutes)
-    if !unmapped.is_empty() && to_zero.len() <= 256 {
+    if unmapped && to_zero.len() <= 256 {
         to_zero.retain(|&(za, _)| mapped.contains_key(&(za & !(TILE - 1))));
     }
-    unmapped
+    fully_decommitted
 }
 
 struct UploadSlot {
@@ -214,8 +229,10 @@ struct State {
     /// fence signalled on title queues so `queue` waits before copying GPU writes back to CPU
     rb_fence: ID3D12Fence,
     rb_value: u64,
-    /// (window start, reserved buffer) of each sparse window
+    /// (CPU window start, GPU buffer)
     windows: Vec<(usize, ID3D12Resource)>,
+    /// Heap backing both the window buffer and the title's aliases, indexed by `windows`.
+    shadow_heaps: FxHashMap<usize, ID3D12Heap>,
     /// video-memory pool heaps (None: given back, its index free for the next one)
     pools: Vec<Option<ID3D12Heap>>,
     free: Vec<(u32, u32)>,
@@ -470,7 +487,7 @@ fn early_remove(early: &mut BTreeMap<usize, usize>, a: usize, b: usize) {
 /// generation counter incremented whenever the set of mapped tiles changes (for watch_ranges cache)
 static MAPPED_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// Generation counter of `mapped_ranges()` (changes only when tiles are mapped or unmapped).
+/// Generation counter of `mapped_ranges()` (changes when tiles enter or leave the watch ranges).
 pub fn mapped_gen() -> u64 {
     MAPPED_GEN.load(Ordering::Acquire)
 }
@@ -499,11 +516,16 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
         let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
         list.Close()?;
+        let _ = list.SetName(windows::core::w!("xcl sparse upload list"));
+        let _ = alloc.SetName(windows::core::w!("xcl sparse upload allocator"));
         slots.push(UploadSlot { alloc, list, fence_val: 0 });
     }
     let rb_alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
     let rb_list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &rb_alloc, None)?;
     rb_list.Close()?;
+    let _ = rb_list.SetName(windows::core::w!("xcl sparse readback list"));
+    let _ = rb_alloc.SetName(windows::core::w!("xcl sparse readback allocator"));
+    let _ = queue.SetName(windows::core::w!("xcl sparse queue"));
     let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
     Ok(State {
         dev: dev.clone(),
@@ -515,6 +537,7 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         rb_fence,
         rb_value: 0,
         windows,
+        shadow_heaps: FxHashMap::default(),
         pools: Vec::new(),
         free: Vec::new(),
         retired: Vec::new(),
@@ -544,6 +567,8 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
 /// pool heap number of the tiles of a shadowed window: they are the window's own buffer, not
 /// pool tiles (never mapped, freed or pinned)
 const SHADOW_POOL: u32 = u32::MAX;
+/// Like SHADOW_POOL, but the CPU can commit and decommit pages in this window.
+const SPARSE_SHADOW_POOL: u32 = u32::MAX - 1;
 
 /// A committed window the GPU could not open as a heap (`real::open_uma`): `buf` in video
 /// memory stands for `[base, base + size)` and is kept in step like the tiles of a sparse
@@ -573,104 +598,132 @@ pub unsafe fn shadow_window(dev: &ID3D12Device, base: usize, size: usize, buf: &
     true
 }
 
+/// Why tiled buffers cannot be used for these windows.
+unsafe fn shadow_reason(dev: &ID3D12Device) -> Option<String> {
+    if std::env::var("XCL_SPARSE_TILED").is_ok_and(|v| v == "0") {
+        return Some("XCL_SPARSE_TILED=0".into());
+    }
+    if let Some(name) = adapter::name_from_device(dev) {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("amd compatibility mode") || lower.contains("d3dmetal") {
+            return Some(format!("D3DMetal adapter {name}"));
+        }
+    }
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // Tier 2 defines reads and writes to unmapped tiles, which the sparse windows rely on.
+    if dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut options as *mut _ as *mut c_void, std::mem::size_of_val(&options) as u32).is_ok()
+        && options.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
+    {
+        return Some(format!("tiled resources tier {}", options.TiledResourcesTier.0));
+    }
+    None
+}
+
 /// The sparse windows' buffers on `dev`: `(window_index, buffer_raw, gpu_va)` for each
-/// sparse window in `gpu::uma` (empty: no sparse windows).
+/// sparse window in `gpu::uma` (empty: no sparse windows were installed).
 pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
     let Some(u) = crate::gpu::uma::get() else { return Vec::new() };
-    let mut out = Vec::new();
-    let mut windows = Vec::new();
-    for k in 0..u.shader_windows() {
-        if !u.is_sparse_window(k) {
-            continue;
-        }
-        let (base, size) = u.window(k);
-        let mut r: Option<ID3D12Resource> = None;
-        if let Err(e) = dev.CreateReservedResource(&buffer_desc(size as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut r) {
-            crate::xlog_warn!("sparse window {k}: CreateReservedResource: {e}");
-            return Vec::new();
-        }
-        let Some(r) = r else { return Vec::new() };
-        out.push((k, r.clone().into_raw() as usize, r.GetGPUVirtualAddress()));
-        windows.push((base, r));
+    let layout: Vec<_> = (0..u.shader_windows())
+        .filter(|&k| u.is_sparse_window(k))
+        .map(|k| (k, u.window(k)))
+        .collect();
+    if layout.is_empty() && !crate::util::mac_host() {
+        return Vec::new();
     }
-    if out.is_empty() && !crate::util::mac_host() {
-        return out;
-    }
-    let made = (|| -> windows::core::Result<State> {
-        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())?;
-        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let rb_fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let mut slots = Vec::with_capacity(UPLOAD_SLOTS);
-        for _ in 0..UPLOAD_SLOTS {
-            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
-            list.Close()?;
-            let _ = list.SetName(windows::core::w!("xcl sparse upload list"));
-            let _ = alloc.SetName(windows::core::w!("xcl sparse upload allocator"));
-            slots.push(UploadSlot { alloc, list, fence_val: 0 });
-        }
-        let rb_alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-        let rb_list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &rb_alloc, None)?;
-        rb_list.Close()?;
-        let _ = rb_list.SetName(windows::core::w!("xcl sparse readback list"));
-        let _ = rb_alloc.SetName(windows::core::w!("xcl sparse readback allocator"));
-        let _ = queue.SetName(windows::core::w!("xcl sparse queue"));
-        let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
-        Ok(State {
-            dev: dev.clone(),
-            queue,
-            fence,
-            value: 0,
-            signalled: 0,
-            event,
-            rb_fence,
-            rb_value: 0,
-            windows,
-            pools: Vec::new(),
-            free: Vec::new(),
-            retired: Vec::new(),
-            mapped: FxHashMap::default(),
-            pinned: FxHashMap::default(),
-            parked: FxHashMap::default(),
-            buffers: FxHashMap::default(),
-            to_zero: Vec::new(),
-            staging: None,
-            ring_write: 0,
-            ring_submitted: 0,
-            ring_free: 0,
-            inflight: VecDeque::new(),
-            zero_buf: None,
-            slots,
-            next_slot: 0,
-            readback: None,
-            rb_alloc,
-            rb_list,
-            rb_last_fence: 0,
-            waited: FxHashMap::default(),
-            runs: None,
-            scratch_runs: Vec::new(),
-        })
-    })();
-    match made {
-        Ok(s) => {
-            crate::xlog_info!("D3D12.X: {} sparse window(s) for the title's own memory (tiled buffers on video memory)", out.len());
-            // a state this replaces (the windows set up again) goes after the lock: the release of
-            // its last buffers reaches `forget_buffer`, which takes the lock (#344)
-            let old = STATE.lock().unwrap().replace(s);
-            drop(old);
-            for (a, b) in std::mem::take(&mut *EARLY.lock().unwrap()) {
-                committed(a, b - a);
-            }
-            out
-        }
+    match init_windows(dev, &layout) {
+        Ok(windows) => windows,
         Err(e) => {
-            crate::xlog_warn!("sparse windows: {e}");
+            crate::xlog_warn!("D3D12.X: sparse windows unavailable: {e}");
             Vec::new()
         }
     }
 }
 
+unsafe fn init_windows(
+    dev: &ID3D12Device,
+    layout: &[(usize, (usize, usize))],
+) -> Result<Vec<(usize, usize, u64)>, String> {
+    let reason = if layout.is_empty() { None } else { shadow_reason(dev) };
+    if let Some(reason) = &reason {
+        let requested: usize = layout.iter().map(|&(_, (_, size))| size).sum();
+        let memory = adapter::from_device(dev).and_then(|a| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).ok()?;
+            Some(info)
+        });
+        if let Some(info) = memory {
+            crate::xlog_info!("D3D12.X: sparse shadow heaps request {} MiB, adapter local budget {} MiB, usage {} MiB ({reason})",
+                requested >> 20, info.Budget >> 20, info.CurrentUsage >> 20);
+        } else {
+            crate::xlog_info!("D3D12.X: sparse shadow heaps request {} MiB ({reason})", requested >> 20);
+        }
+    }
+
+    // Keep COM references local until every window and the copy queue have been created.
+    let mut shadow_heaps = FxHashMap::default();
+    let mut windows = Vec::with_capacity(layout.len());
+    for (wi, &(k, (base, size))) in layout.iter().enumerate() {
+        let mut resource: Option<ID3D12Resource> = None;
+        let desc = buffer_desc(size as u64);
+        if reason.is_some() {
+            let heap_desc = D3D12_HEAP_DESC {
+                SizeInBytes: size as u64,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                ..Default::default()
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            super::title_textures::own_work(|| dev.CreateHeap(&heap_desc, &mut heap))
+                .map_err(|e| format!("shadow window {k}: CreateHeap ({} MiB): {e}", size >> 20))?;
+            let heap = heap.ok_or_else(|| format!("shadow window {k}: CreateHeap returned no heap"))?;
+            shadow_heaps.insert(wi, heap);
+            dev.CreatePlacedResource(&shadow_heaps[&wi], 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
+                .map_err(|e| format!("shadow window {k}: CreatePlacedResource: {e}"))?;
+        } else {
+            dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource)
+                .map_err(|e| format!("sparse window {k}: CreateReservedResource: {e}"))?;
+        }
+        let resource = resource.ok_or_else(|| format!("sparse window {k}: no buffer returned"))?;
+        windows.push((base, resource));
+    }
+    let mut state = new_state(dev, windows).map_err(|e| format!("sparse copy queue: {e}"))?;
+    state.shadow_heaps = shadow_heaps;
+    let mut shared = STATE.lock().unwrap();
+    if reason.is_some() {
+        for &(_, (base, size)) in layout {
+            state.track_sparse_shadow(base, size);
+        }
+    }
+    let early = std::mem::take(&mut *EARLY.lock().unwrap());
+    for (start, end) in early {
+        state.commit_range(start, end - start);
+    }
+    let out = layout.iter().zip(&state.windows).map(|(&(k, _), (_, r))| {
+        (k, r.clone().into_raw() as usize, r.GetGPUVirtualAddress())
+    }).collect();
+    let old = shared.replace(state);
+    MAPPED_GEN.fetch_add(1, Ordering::Release);
+    drop(shared);
+    // The release hooks of the previous state can reenter STATE (#344).
+    drop(old);
+    if reason.is_some() {
+        crate::xlog_info!("D3D12.X: {} sparse window(s) in fallback mode (shadow heaps)", layout.len());
+    } else {
+        crate::xlog_info!("D3D12.X: {} sparse window(s) for the title's own memory (tiled buffers on video memory)", layout.len());
+    }
+    Ok(out)
+}
+
 impl State {
+    unsafe fn track_sparse_shadow(&mut self, base: usize, size: usize) {
+        for (i, tile) in (base..base + size).step_by(TILE).enumerate() {
+            self.mapped.insert(tile, TileEntry::with_holes((SPARSE_SHADOW_POOL, i as u32), u16::MAX));
+        }
+        visit_committed_ranges(base, size, |start, end| {
+            self.clear_holes(start, end - start);
+        });
+    }
+
     #[inline]
     fn window_index(&self, a: usize) -> Option<usize> {
         self.windows.iter().position(|(b, _)| a >= *b && a < *b + crate::gpu::uma::WINDOW)
@@ -1149,7 +1202,9 @@ impl State {
                 let Some(wi) = self.window_index(cur) else { break };
                 let b = self.windows[wi].0;
                 let to_tile_end = (tile + TILE) - cur;
-                if !self.mapped.contains_key(&tile) {
+                if self.mapped.get(&tile).is_none_or(|entry| {
+                    entry.pool.0 == SPARSE_SHADOW_POOL && entry.holes == u16::MAX
+                }) {
                     done += (n - done).min(to_tile_end);
                     continue;
                 }
@@ -1505,12 +1560,22 @@ impl State {
     /// `committed` with the state locked
     unsafe fn commit_range(&mut self, a: usize, n: usize) {
         self.ensure_mapped(a, n, |_| 0xFFFF);
+        if self.clear_holes(a, n) {
+            self.runs = None;
+            MAPPED_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Returns whether a shadow tile needs to be added back to the write-watch ranges.
+    fn clear_holes(&mut self, a: usize, n: usize) -> bool {
+        let mut watch_changed = false;
         let mut pg = a & !(PAGE - 1);
         let end = a.saturating_add(n);
         while pg < end {
             let t = pg & !(TILE - 1);
             let tile_end = t.saturating_add(TILE).min(end);
             if let Some(entry) = self.mapped.get_mut(&t) {
+                watch_changed |= entry.pool.0 == SPARSE_SHADOW_POOL && entry.holes == u16::MAX;
                 let mut p = pg;
                 while p < tile_end {
                     entry.holes &= !(1u16 << ((p - t) / PAGE));
@@ -1522,6 +1587,7 @@ impl State {
             }
             pg = tile_end;
         }
+        watch_changed
     }
 
     /// `decommitted` with the state locked: the tiles that go are parked (`flush_parked` unmaps
@@ -1546,7 +1612,7 @@ impl State {
         self.runs = None;
         for &t in &tiles {
             if let Ok(i) = pools.binary_search_by_key(&t, |p| p.0) {
-                if pools[i].1.0 != SHADOW_POOL {
+                if !matches!(pools[i].1.0, SHADOW_POOL | SPARSE_SHADOW_POOL) {
                     self.parked.insert(t, pools[i].1);
                 }
             }
@@ -1559,7 +1625,7 @@ impl State {
 
     /// a pool tile no window maps, none is parked on and no buffer uses goes back to the free list
     fn release_if_unused(&mut self, tile: (u32, u32)) {
-        if tile.0 == SHADOW_POOL {
+        if matches!(tile.0, SHADOW_POOL | SPARSE_SHADOW_POOL) {
             return;
         }
         if !self.pinned.contains_key(&tile) && !self.mapped.values().any(|e| e.pool == tile) && !self.parked.values().any(|&p| p == tile) {
@@ -1576,7 +1642,7 @@ impl State {
         }
         let mut by_window: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         for (t, tile) in std::mem::take(&mut self.parked) {
-            if tile.0 == SHADOW_POOL {
+            if matches!(tile.0, SHADOW_POOL | SPARSE_SHADOW_POOL) {
                 continue;
             }
             if let Some(wi) = self.window_index(t) {
@@ -1601,7 +1667,11 @@ pub fn mapped_ranges() -> Vec<(usize, usize)> {
     let mut g = STATE.lock().unwrap();
     let Some(s) = g.as_mut() else { return Vec::new() };
     if s.runs.is_none() {
-        let mut tiles: Vec<usize> = s.mapped.keys().copied().collect();
+        let mut tiles: Vec<usize> = s.mapped.iter()
+            .filter_map(|(&addr, entry)| {
+                (entry.pool.0 != SPARSE_SHADOW_POOL || entry.holes != u16::MAX).then_some(addr)
+            })
+            .collect();
         tiles.sort_unstable();
         let mut runs: Vec<(usize, usize)> = Vec::new();
         for t in tiles {
@@ -1731,8 +1801,8 @@ pub(super) unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize],
 }
 
 /// A buffer the title places at `va` in a sparse window (`bytes` long, `desc` the PC
-/// description): a reserved resource over the window's tiles there, starting at the 64 KiB
-/// below `va` (returned: its distance from there).
+/// description): an alias of the window's backing, starting at the 64 KiB boundary below
+/// `va` (returned: its distance from there).
 pub unsafe fn place_buffer(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, state: u32, riid: *const windows_sys::core::GUID, ppv: *mut *mut c_void) -> Option<(crate::util::HRESULT, usize)> {
     let mut g = STATE.lock().unwrap();
     let s = g.as_mut()?;
@@ -1742,8 +1812,8 @@ pub unsafe fn place_buffer(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_D
     if bytes == 0 {
         return None;
     }
-    s.window_index(start)?;
-    s.window_index(va.checked_add(bytes)?.checked_sub(1)?)?;
+    let wi = s.window_index(start)?;
+    let last_wi = s.window_index(va.checked_add(bytes)?.checked_sub(1)?)?;
     let mut d = *desc;
     d.Width = (delta + bytes) as u64;
     d.Alignment = 0;
@@ -1752,6 +1822,16 @@ pub unsafe fn place_buffer(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_D
     d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if state & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32 | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32) != 0 {
         d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+    if let Some(heap) = s.shadow_heaps.get(&wi) {
+        if last_wi != wi {
+            return None;
+        }
+        let offset = start - s.windows[wi].0;
+        let hr = super::real::dev_create_placed_resource(
+            this, heap.as_raw() as usize, offset, &d as *const _ as usize, state as usize, 0, riid, ppv,
+        );
+        return (hr >= 0 && !ppv.is_null() && !(*ppv).is_null()).then_some((hr, delta));
     }
     let hr = super::real::dev_create_reserved_resource(this, &d as *const _ as usize, state as usize, 0, riid, ppv);
     if hr < 0 || ppv.is_null() || (*ppv).is_null() {
@@ -1841,6 +1921,33 @@ mod tests {
         assert_eq!(free, [(0, 42)]);
         assert_eq!(mapped[&base].holes, 0);
         assert!(to_zero.is_empty());
+    }
+
+    #[test]
+    fn a_fully_decommitted_sparse_shadow_tile_keeps_its_backing_and_clears_its_bytes() {
+        let base = TILE;
+        let mut mapped = FxHashMap::default();
+        let mut entry = TileEntry::with_holes((SPARSE_SHADOW_POOL, 0), 0);
+        entry.sent[0] = Some(Box::new([1; CHUNKS]));
+        mapped.insert(base, entry);
+        let mut free = Vec::new();
+        let mut to_zero = Vec::new();
+
+        let decommitted = decommit_tiles(
+            &mut mapped, &FxHashMap::default(), &mut free, &mut to_zero, base, TILE,
+        );
+        assert_eq!(decommitted, [base]);
+        assert_eq!(mapped[&base].pool, (SPARSE_SHADOW_POOL, 0));
+        assert_eq!(mapped[&base].holes, u16::MAX);
+        assert!(mapped[&base].sent.iter().all(Option::is_none));
+        assert!(free.is_empty());
+        assert_eq!(to_zero, [(base, TILE)]);
+
+        let repeated = decommit_tiles(
+            &mut mapped, &FxHashMap::default(), &mut free, &mut to_zero, base, TILE,
+        );
+        assert!(repeated.is_empty());
+        assert_eq!(to_zero, [(base, TILE)]);
     }
 
     #[test]
@@ -1947,6 +2054,7 @@ mod tests {
                 rb_fence,
                 rb_value: 0,
                 windows: Vec::new(),
+                shadow_heaps: FxHashMap::default(),
                 pools: Vec::new(),
                 free: Vec::new(),
                 retired: Vec::new(),
@@ -2154,6 +2262,7 @@ mod tests {
                 rb_fence,
                 rb_value: 0,
                 windows: vec![(base, reserved)],
+                shadow_heaps: FxHashMap::default(),
                 pools: Vec::new(),
                 free: Vec::new(),
                 retired: Vec::new(),
@@ -2251,6 +2360,7 @@ mod tests {
                 rb_fence,
                 rb_value: 0,
                 windows: vec![(base, reserved)],
+                shadow_heaps: FxHashMap::default(),
                 pools: Vec::new(),
                 free: Vec::new(),
                 retired: Vec::new(),

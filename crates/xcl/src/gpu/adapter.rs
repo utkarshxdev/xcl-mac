@@ -14,6 +14,7 @@
 
 use std::fmt;
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::*;
 
 /// The environment variable that overrides `d3d12_adapter`.
@@ -119,6 +120,19 @@ pub(crate) fn select_indices<S: AsRef<str>>(names: &[S], sel: &Selector) -> Vec<
 pub fn name(desc: &DXGI_ADAPTER_DESC1) -> String {
     let n = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
     String::from_utf16_lossy(&desc.Description[..n])
+}
+
+pub(crate) fn from_device(dev: &ID3D12Device) -> Option<IDXGIAdapter3> {
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+        factory.EnumAdapterByLuid(dev.GetAdapterLuid()).ok()
+    }
+}
+
+/// The DXGI description of the adapter that created this device.
+pub fn name_from_device(dev: &ID3D12Device) -> Option<String> {
+    let desc = unsafe { from_device(dev)?.GetDesc1().ok()? };
+    Some(name(&desc))
 }
 
 /// The hardware adapters (software ones skipped) in high-performance order.

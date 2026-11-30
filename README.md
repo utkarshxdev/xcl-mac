@@ -127,6 +127,7 @@ GameInput retains half a second of recent gamepad changes for titles that read i
 | `XCL_WATCHDOG_BYPASS` | Off | — | Enables recovery for recognized watchdog sites. Unknown traps still follow normal exception handling. |
 | `XCL_DSTORAGE_BCPACK_ACCEPT` | Off | — | Set to `1` to complete eligible BCPack requests with solid placeholder blocks. Texture decompression is required for the original pixels. |
 | `XCL_TRACE_GPU_STALL` | Off | `1` | Samples slow uploads every second, including sparse upload fence progress and staging use. Also logs page-mapping waits, DispatchX flags and group sizes, and recent host queue submissions. |
+| `XCL_SPARSE_TILED` | Auto | `0` | Use placed buffers in shared shadow heaps for sparse UMA windows. Auto selects shadow heaps for recognized D3DMetal adapters or tiled resources below tier 2. The runtime layout requests 12 GiB of GPU heaps in this mode. |
 | `XCL_TEXTURE_UPLOAD_ON_CALLER` | Off | `0` | Mac diagnostic. Set to `1` to order texture uploads on the submitting direct queue when it has no known pending title wait. |
 | `XCL_PLAYSTATION_PAD` | `1` | `1` | Use a supported DualShock 4 or USB DualSense when XInput finds no controller. Set to `0` to disable. |
 | `XCL_PRESENT_PLANE` | `0` | `0` | Set to `1` to try the second PresentX plane. The log shows the requested and active planes and whether the resources can be presented. |
